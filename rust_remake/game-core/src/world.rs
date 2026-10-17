@@ -14274,6 +14274,43 @@ mod tests {
         assert!(world.players[1].hp < world.players[1].max_hp, "凤凰弹/接触应伤害敌人");
     }
 
+    /// S012B 凤凰弹数值（098c `tB`/`sB`）：速度 1000、半径 44、寿命 1.4×(1+.1ei)、伤害 4+0.5×(R+E)。
+    #[test]
+    fn s012b_phoenix_missile_matches_098c_numbers() {
+        let mut world = World::new(2, 1010);
+        world.obstacles.clear();
+        world.sandbox = true;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.players[0].team = 0;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].move_target = None;
+        world.players[0].forms[SkillId::S012.as_u32() as usize] = true;
+        world.players[0].set_skill_level(SkillId::S012, 5);
+        world.players[0].set_skill_level(SkillId::S008, 3);
+        world.players[0].mastery[2] = 4;
+        world.players[1].team = 1;
+        world.players[1].pos = Vec2::new(d60(200.0), Fix64::ZERO);
+        world.players[1].move_target = None;
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S012, Some(Vec2::new(d60(8.0), Fix64::ZERO)))), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        world.players[0].windwalk_state = Fix64::from_num(3.0);
+        world.step(vec![
+            PlayerInput { set_target: Some(Vec2::new(d60(200.0), Fix64::ZERO)), phoenix_order: true, ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        let shot = world.projectiles.iter().find_map(|p| match &p.kind {
+            ProjectileKind::W098b { speed, radius, gx, remaining, .. } => Some((*speed, *radius, *gx, *remaining)),
+            _ => None,
+        }).expect("phoenix missile should spawn");
+        assert_eq!(shot.0, Fix64::from_num(1000.0), "098c tB speed");
+        assert_eq!(shot.1, Fix64::from_num(44.0), "098c tB radius");
+        assert_eq!(shot.2, Fix64::from_num(8.0), "098c sB: 4+0.5*(R5+E3)");
+        let rem = shot.3.to_num::<f64>();
+        assert!((rem - 1.96).abs() < 0.02, "098c tB life 1.4*(1+.1*4), got {rem}");
+    }
+
     // ===== 冰面系统（098c Idki/YC，冰面批） =====
 
     /// 冰面确定性生成：同 seed 同布局；50% 概率无冰面。
