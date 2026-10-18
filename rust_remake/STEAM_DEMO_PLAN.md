@@ -112,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File publish.ps1 -SteamUser <账号> -Target
 | 待验证 1 | `run-steam.ps1 -Target demo` 能起来，日志出现 `[steam] session ready`，且 appid 是 1042120（`t.app_id()`） |
 | 待验证 2 | demo 里设置页 5 行显示 `demo 不支持`，点击给出提示；对局结束后结算画面**没有**统计/天梯块 |
 | 待验证 3 | demo 能进 Steam 大厅建厅/加入；正式版客户端**看不到** demo 大厅（反向亦然） |
-| 待验证 4 | `publish.ps1 -BuildOnly -Target demo` 的 staging 目录内容正确（exe / dll / 字体 / LICENSE / `assets/audio`，**无** appid.txt） |
+| 待验证 4 | `publish.ps1 -BuildOnly -Target demo` 的 staging 目录内容正确（exe / dll / 字体 / LICENSE，**无** appid.txt、**无** assets/audio：音频走创意工坊） |
 
 ---
 

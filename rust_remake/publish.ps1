@@ -175,27 +175,6 @@ if (Test-Path $lic) {
     Write-Host '[WARN] 未找到 assets/fonts/FONT_LICENSE.md，发布版缺少字体许可文本（OFL-1.1 合规要求）。' -ForegroundColor Yellow
 }
 
-# 音频/BGM：运行时按 exe 同目录的 assets/audio 查找（见 client/src/audio.rs）。
-# 发布包必须带上，否则替换 client/assets/audio/*.wav 不会生效。
-$audioSrc = Join-Path $PSScriptRoot 'client/assets/audio'
-if (Test-Path $audioSrc) {
-    $assetsDst = Join-Path $Content 'assets'
-    New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
-    Copy-Item $audioSrc (Join-Path $assetsDst 'audio') -Recurse -Force
-    $audioCount = (Get-ChildItem (Join-Path $assetsDst 'audio') -File).Count
-    Write-Host "[ok] assets/audio ($audioCount files)"
-} else {
-    Write-Host '[WARN] 未找到 client/assets/audio，发布包将没有音效。' -ForegroundColor Yellow
-}
-$bgmSrc = Join-Path $PSScriptRoot 'client/assets/bgm'
-if (Test-Path $bgmSrc) {
-    $assetsDst = Join-Path $Content 'assets'
-    New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
-    Copy-Item $bgmSrc (Join-Path $assetsDst 'bgm') -Recurse -Force
-    $bgmCount = (Get-ChildItem (Join-Path $assetsDst 'bgm') -File).Count
-    Write-Host "[ok] assets/bgm ($bgmCount files)"
-}
-
 # 【发布版刻意不复制 steam_appid.txt】—— 玩家从 Steam 客户端启动，无需该文件。
 
 Write-Host "`n--- staging content 内容 ---"
