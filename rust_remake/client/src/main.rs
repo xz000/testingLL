@@ -400,13 +400,24 @@ const STEAM_LOBBY_NEVER_HEARD_TIMEOUT_TICKS: u32 = 1800;
 #[cfg(feature = "steam")]
 const STEAM_PRESENCE_INTERVAL_SECS: f64 = 3.0;
 
-/// 学习页里**系统固定占用**的字符（页签 `j/k/l`、数字选行）。
-/// 若玩家把技能键改到这些字符上，**学习页固定键会优先**（选树会跳过该字符），
-/// 因此绑定时会给出一条明确提醒（见 `keybinds_update`），而不是默不作声。
+/// 学习页里**系统固定占用**的字符（页签 `k/l`、数字选行）。
+/// 技能键不再固定占用 `j`；若玩家把技能键改到 `k/l`/数字上，**学习页固定键会优先**
+/// （选树会跳过该字符），因此绑定时会给出一条明确提醒（见 `keybinds_update`）。
 /// 注：`b/n/m` 已不再是“固定键”，而是 **学习期动作的默认绑定**（形态切换 / 商店三类）；
 /// 它们与技能键的重叠由 `learn_key_taken` 动态判断。
 const LEARN_RESERVED: &[char] =
-    &['j', 'k', 'l', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    &['k', 'l', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+/// 学习期字符 → 技能树（纯函数，供输入路由与单测共用）。
+/// `K/L` 与数字是固定页签/选行键；`J` 已不再保留，可自由绑定为技能键。
+fn learn_tree_for_letter(c: char, skill_keys: &[char; 8]) -> Option<game_core::skill::CastKey> {
+    if LEARN_RESERVED.contains(&c) {
+        return None;
+    }
+    game_core::skill::CastKey::ALL
+        .into_iter()
+        .find(|key| skill_keys.get(key.as_u32() as usize).copied() == Some(c))
+}
 
 /// 联网多局：学习阶段结束后、进入下一局前的“配置同步”阶段。
 #[derive(Clone, Copy, PartialEq)]
@@ -916,7 +927,8 @@ struct Game {
     /// 成长页当前选中（0..3=精通类；None=未选）。单击只选中，`=`/回车 才购买。
     /// （技能上限突破已移到「技能」页详情的乔丹之石按钮，不再占成长页的一行。）
     learn_growth_sel: Option<usize>,
-    /// 学习界面分页（U0）：0=技能页 1=商店页 2=属性页；数字键只在当前页生效。
+    /// 学习界面分页（U0）：0=技能详情 1=商店 2=成长；技能详情不是页签，
+    /// 由技能键 / 左栏技能槽进入；数字键只在当前页生效。
     learn_page: u8,
     /// 商店页当前选中大类（§3）：0=机动 1=防御续航 2=攻击特殊（B/N/M 切换）。
     shop_category: u8,
@@ -2388,18 +2400,15 @@ impl Game {
         use ggez::input::keyboard::Key;
         let me = self.self_index();
 
-        // J/K/L：直达 技能 / 商店 / 成长 三页。
-        // 选它们是因为：① 三键相邻好按；② 在本界面内全部空闲（`J` 只在主菜单、`L` 只在房间编辑）；
-        // ③ 不与施法键 c/r/e/d/y/t/f/g（本页用来选树）冲突。F1-F3 保留为等价别名。
-        for (lp, ch) in [(0u8, "j"), (1u8, "k"), (2u8, "l")] {
+        // K/L：直达商店 / 成长。技能页不再是页签，由技能键或左栏技能槽进入。
+        for (lp, ch) in [(1u8, "k"), (2u8, "l")] {
             if Self::char_just(ctx, ch) {
                 self.learn_page = lp;
             }
         }
 
-        // F1/F2/F3：同上的把别名（习惯用功能键的玩家也能直达）。
+        // F2/F3：K/L 的隐藏别名；F1 已随技能页一起移除。
         for (lp, named) in [
-            (0u8, winit::keyboard::NamedKey::F1),
             (1u8, winit::keyboard::NamedKey::F2),
             (2u8, winit::keyboard::NamedKey::F3),
         ] {
@@ -2408,26 +2417,26 @@ impl Game {
             }
         }
 
-        // Tab：仍可循环切换三页（J/K/L 直达）。
-        if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(winit::keyboard::NamedKey::Tab)) {
-            self.learn_page = (self.learn_page + 1) % 3;
-        }
-
-        if self.learn_page != 0 {
-            return;
-        }
-
-        // 字母键：选中技能树（**跟随自定义技能键**；与学习页固定键/学习期动作重叠时跳过 → 固定/动作优先）
+        // 技能键：**任意页**直接切到对应技能树详情（不再需要先按 J）。
+        // 与学习页固定键/学习期动作重叠时跳过 → 固定/动作优先（自定义键仍遵守此规则）。
         for key in game_core::skill::CastKey::ALL {
             let letter = self.local_settings.skill_key(key.as_u32() as usize);
             if self.learn_key_taken(letter) {
                 continue;
             }
             if Self::char_just(ctx, &letter.to_string()) {
-                eprintln!("[learn] select tree '{letter}' (key=Key::Character)");
-                self.learn_tree_key = Some(key);
+                let Some(quick) = learn_tree_for_letter(letter, &self.local_settings.skill_keys) else {
+                    continue;
+                };
+                eprintln!("[learn] quick select tree '{letter}' (key=Key::Character)");
+                self.learn_page = 0;
+                self.learn_tree_key = Some(quick);
                 self.learn_skill_index = None;
             }
+        }
+
+        if self.learn_page != 0 {
+            return;
         }
 
         let learn_key = self.learn_tree_key;
@@ -5797,8 +5806,8 @@ impl Game {
                 // `0.16` 而非 `0.145`：上方信息行在 `sh*0.10`（字号 19），页签顶边 = tab_y-16，
                 // 0.145 时两者几乎贴在一起，下移后与上方文字拉开距离且仍远高于面板（`sh*0.20`）。
                 let tab_y = sh * 0.16;
-                // 页签标签写**实际按键**（J/K/L；F1-F3 为别名）——此前写 [1]/[2]/[3] 与实际按键不符。
-                let pages = [("[J]技能", 0u8), ("[K]商店", 1u8), ("[L]成长", 2u8)];
+                // 技能详情不是页签：由技能键 / 左栏技能槽进入；这里只保留商店/成长。
+                let pages = [("[K]商店", 1u8), ("[L]成长", 2u8)];
                 let tab_w = 150.0;
                 let total_w = tab_w * pages.len() as f32;
                 let mut tx = sw / 2.0 - total_w / 2.0 + tab_w / 2.0;
@@ -5836,7 +5845,7 @@ impl Game {
 
                 // ============ 左栏：配装总览 ============
                 let mut ly = panel_y + 42.0;
-                ui::text_left(canvas, ctx, "技能槽", ui::theme::SMALL, ui::theme::text_dim(), left_x + pad, ly)?;
+                ui::text_left(canvas, ctx, "技能槽（点击查看）", ui::theme::SMALL, ui::theme::text_dim(), left_x + pad, ly)?;
                 ly += 22.0;
                 for key in game_core::skill::CastKey::ALL {
                     let bound = me.bound_skill(key);
@@ -5927,7 +5936,7 @@ impl Game {
                 let content_w = right_w - pad * 2.0;
                 match self.learn_page {
                     0 => {
-                        // 技能页：点技能查看详情（描述/二形态/数值）→ 再点「购买/升级」按钮
+                        // 技能详情：点技能查看详情（描述/二形态/数值）→ 再点「购买/升级」按钮
                         match self.learn_tree_key {
                             Some(key) => {
                                 ui::text_left(
@@ -6339,9 +6348,9 @@ impl Game {
                     .collect::<Vec<_>>()
                     .join("/");
                 let hint = match self.learn_page {
-                    0 => format!("字母选树 · 数字选技能看详情 · {hi} 购买/升级/乔丹突破 · {form} 切形态 · J/K/L 翻页"),
-                    1 => format!("{cats} 选分类 · 数字选中 · {hi} 购买/升级 · {si} 卖出 · 滚轮/↑↓ 滚动 · J/K/L 翻页"),
-                    _ => format!("数字选精通 · {hi} 购买 · J/K/L 翻页（技能上限突破在「技能」页）"),
+                    0 => format!("技能键 / 左侧技能槽 选树 · 数字选技能看详情 · {hi} 购买/升级/乔丹突破 · {form} 切形态 · K/L 商店/成长"),
+                    1 => format!("{cats} 选分类 · 数字选中 · {hi} 购买/升级 · {si} 卖出 · 滚轮/↑↓ 滚动 · K/L 商店/成长"),
+                    _ => format!("数字选精通 · {hi} 购买 · K/L 商店/成长（技能上限突破在技能详情）"),
                 };
                 ui::text_center(
                     canvas, ctx, &hint,
@@ -11517,7 +11526,7 @@ impl Game {
         format!("[{}]", key.label())
     }
 
-    /// 该字符在学习页是否已被它用（页签 `J/K/L`、数字、或学习期动作的当前绑定）。
+    /// 该字符在学习页是否已被它用（页签 `K/L`、数字、或学习期动作的当前绑定）。
     fn learn_key_taken(&self, c: char) -> bool {
         self.learn_key_taken_excluding(None, c)
     }
@@ -13647,7 +13656,7 @@ fn keybind_group_title(a: local_settings::BindAction) -> &'static str {
         Skill(_) => "战斗 · 技能",
         Stop | CamCenter | CamSelf | CamFollow | Pause => "战斗 · 镜头与停止",
         Buy | Sell => "学习期 · 通用",
-        FormSwitch => "学习期 · 技能页",
+        FormSwitch => "学习期 · 技能详情",
         ShopCat(_) => "学习期 · 商店页",
         Mute => "系统",
     }
@@ -14212,6 +14221,24 @@ fn main() -> GameResult {
 
 #[cfg(test)]
 mod tests {
+    /// 学习期技能键是全局快捷选树；J 已释放，K/L 仍为固定页签。
+    #[test]
+    fn learning_skill_keys_are_global_and_j_is_free() {
+        use game_core::skill::CastKey;
+        let keys = super::local_settings::DEFAULT_SKILL_KEYS;
+        assert_eq!(super::learn_tree_for_letter('c', &keys), Some(CastKey::C));
+        assert_eq!(super::learn_tree_for_letter('r', &keys), Some(CastKey::R));
+        assert_eq!(super::learn_tree_for_letter('g', &keys), Some(CastKey::G));
+        assert_eq!(super::learn_tree_for_letter('j', &keys), None, "J 未绑定技能时应无动作");
+        assert_eq!(super::learn_tree_for_letter('k', &keys), None, "K 是固定页签");
+        assert_eq!(super::learn_tree_for_letter('l', &keys), None, "L 是固定页签");
+        assert!(!super::LEARN_RESERVED.contains(&'j'), "J 不再保留");
+        assert!(super::LEARN_RESERVED.contains(&'k'));
+        let mut custom = keys;
+        custom[0] = 'j';
+        assert_eq!(super::learn_tree_for_letter('j', &custom), Some(CastKey::C), "自定义 J 应能选 C 树");
+    }
+
     /// 退格卖出的**目标解析**（纯函数）：三种情形都要对 ——
     /// ① 未选中 → 回退到第一件可卖物；② 选中"已持有家族的购买行" → 卖**当前持有**那件；
     /// ③ 选中"满级行" → 卖它自己。
