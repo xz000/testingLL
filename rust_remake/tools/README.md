@@ -180,6 +180,8 @@ python tools/dump_tooltips.py S008 S009
 
 ## 联机 soak 报告（真机验收用）
 
+真实 Steam 无图形锁步入口、600/3600 帧实测及启动/回收命令见 [STEAM_LOCKSTEP_3A1.md](STEAM_LOCKSTEP_3A1.md)。它复用正式 HostLockstep/ClientLockstep，按 seq 独立比较三端完整输入帧，并分别判定协议与自动化结果。
+
 `tools/soak-report.ps1`——只读日志，把多台机器的 `console-*.log` 汇总成三张表：
 
 - **Health**：`!IsLocked` / `interfacemap` 断言、`[steam] session ready`、`adopt`、`NO frames`、`ClientWait` 超时、`AUTO-DROP`、`DESYNC/panic`、`Phase-B STALL`；

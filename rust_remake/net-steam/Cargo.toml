@@ -21,3 +21,22 @@ game-core = { path = "../game-core" }
 # `raw-bindings`：仅把已编译进去的 `steamworks_sys` 设为 `pub`（feature = []，无额外依赖/开销），
 # 以便调用安全层未封装的 API（`RequestLobbyData` 刷新大厅状态）。
 steamworks = { version = "0.13", optional = true, features = ["raw-bindings"] }
+
+[[example]]
+name = "headless_steam_probe"
+required-features = ["steam"]
+
+[[example]]
+name = "steam_phase1"
+required-features = ["steam"]
+
+[[example]]
+name = "steam_role_probe"
+required-features = ["steam"]
+
+[[example]]
+name = "steam_lockstep"
+required-features = ["steam"]
+
+[dev-dependencies]
+serde_json = "1"

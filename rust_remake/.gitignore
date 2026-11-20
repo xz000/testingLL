@@ -26,3 +26,7 @@
 
 # \u626b\u63cf\u4ea7\u7269\uff08\u53ef\u91cd\u8dd1 tools/scan_skill_dispatch.py\uff09
 /tools/skill_dispatch.txt
+
+# 本地 Python 字节码缓存与 Steam 锁步审查包
+__pycache__/
+/testingLL-steam-lockstep-*-review.zip
