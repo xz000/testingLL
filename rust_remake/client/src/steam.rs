@@ -49,6 +49,24 @@ pub(crate) fn elect_new_host(owner: u64, old_host: u64, online: &[u64]) -> u64 {
     }
 }
 
+#[cfg_attr(not(feature = "steam"), allow(dead_code))]
+fn migration_owner_valid(owner: u64, selected: u64, online: &[u64]) -> bool {
+    owner != 0 && owner == selected && online.contains(&owner)
+}
+
+/// Feed trusted SDK ownership into the transport-independent Host state machine.
+/// An assigned game participant is necessary, but only the current owner is authorized.
+#[cfg(feature = "steam")]
+pub(crate) fn refresh_takeover_authority(
+    host: &mut net::lockstep::HostLockstep<net_steam::SteamTransport>,
+    lobby: Option<u64>,
+) {
+    let me = host.transport_ref().steam_id();
+    let owner = lobby.map(|lid| net_steam::session::lobby_owner(host.transport_ref(), lid)).unwrap_or(0);
+    let successor = elect_new_host(owner, me, &host.participant_ids(me));
+    host.set_takeover_authority((successor != 0).then_some(net::transport::Peer::Steam { id: successor, conn: None }));
+}
+
 /// R4②：host 是否应自栅栏退位。
 /// host 正常情况下就是 Steam 的 lobby owner；一旦 `owner` 变成别人（且是本局参与成员），
 /// 说明本端已被取代（可能因 P2P 隔离而没收到 `Takeover`）→ 应退位，避免“僵尸 host”。
@@ -156,6 +174,13 @@ impl Game {
             self.accumulator = 0.0;
             return Ok(None); // 不归还 cli（reset_to_main_menu 已清 steam_cli_ls），避免呆cli被重新存回。
         }
+        // Election results can expire while waiting for the handoff. Never
+        // promote ourselves or accept the selected peer after SDK ownership changes.
+        let owner = self.steam_lobby_id
+            .map(|lid| net_steam::session::lobby_owner(cli.transport_ref(), lid)).unwrap_or(0);
+        if !migration_owner_valid(owner, self.steam_new_host_id, &self.steam_online) {
+            return Ok(Some(cli)); // existing bounded migration timeout still applies
+        }
         if self.steam_new_host_id == self.steam_my_id {
             self.steam_do_takeover(cli, rcv)?;
             Ok(None)
@@ -175,12 +200,12 @@ impl Game {
             // (2) 兜底：X 广播的 `Takeover`（带接管基线 seq）+ 紧随的 Snapshot。**来源必须 == X**。
             let takeover = cli
                 .take_latest_takeover()
-                .filter(|(from, _, _)| *from == want)
+                .filter(|(from, seq, participants)| *from == want && net::lockstep::takeover_payload_valid(*from, *seq, participants))
                 .or_else(|| {
                     cli.recv_takeover(rcv)
                         .ok()
                         .flatten()
-                        .filter(|(from, _, _)| *from == want)
+                        .filter(|(from, seq, participants)| *from == want && net::lockstep::takeover_payload_valid(*from, *seq, participants))
                 });
             if let Some((from, seq, online)) = takeover {
                 // 收到新 host 的 Takeover → 重定向 + 用其快照重建 + 对齐续打；并同步更新在线参与集。
@@ -226,37 +251,19 @@ impl Game {
         tag: &str,
     ) -> bool {
         let mut got: Option<(Vec<u8>, u64, u8)> = None;
-        loop {
-            match cli.recv_packet(rcv) {
-                Ok(Some((from, pkt))) => {
-                    if from != want {
-                        continue; // 非目标 peer 的包：忽略
-                    }
-                    match pkt {
-                        net::Packet::Snapshot { world_bytes, seq, your_index } => {
-                            if your_index == 0xFF {
-                                continue; // 广播快照：不能用来“恢复”（见本函数注释）
-                            }
-                            // 忽略“更早阶段”的迟到快照：本端已进对局(Fighting)，收到的却是学习期(Learning)快照
-                            // （迁移后配置同步期间频繁出现的在途静态快照）→ 采纳会把自己打回学习期并循环。
-                            if snapshot_phase_is_learning(&world_bytes)
-                                && self.meta.phase == game_core::meta::MatchPhase::Fighting
-                            {
-                                continue;
-                            }
-                            got = Some((world_bytes, seq, your_index));
-                            break;
-                        }
-                        // 扫包时遇到的 `Takeover`：**存回缓存**，供紧随其后的兜底路径使用（否则会被本次扫描丢掉）。
-                        net::Packet::Takeover { seq, participants } => {
-                            cli.cache_takeover(from, seq, participants);
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => break,
+        // Typed access preserves configuration, frames, Resync and Takeover in
+        // ClientLockstep's common inbox even while migration waits for a snapshot.
+        while let Ok(Some((world_bytes, seq, your_index))) = cli.recv_snapshot(rcv) {
+            if cli.host_peer() != want || your_index == 0xFF {
+                continue;
             }
+            if snapshot_phase_is_learning(&world_bytes)
+                && self.meta.phase == game_core::meta::MatchPhase::Fighting
+            {
+                continue;
+            }
+            got = Some((world_bytes, seq, your_index));
+            break;
         }
         let Some((world_bytes, seq, your_index)) = got else {
             return false;
@@ -902,6 +909,14 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_authorization_requires_current_owner_not_merely_membership() {
+        assert!(super::migration_owner_valid(200, 200, &[100, 200, 300]));
+        assert!(!super::migration_owner_valid(300, 200, &[100, 200, 300]), "the selected member lost ownership");
+        assert!(!super::migration_owner_valid(200, 300, &[100, 200, 300]), "another member is not authorized");
+        assert!(!super::migration_owner_valid(0, 0, &[100, 200, 300]));
+        assert!(!super::migration_owner_valid(999, 999, &[100, 200, 300]), "a lobby owner outside the game participants cannot take over this game");
+    }
     use super::elect_new_host;
 
     /// R3'：owner 合法（是参与成员且非旧 host）时优先选 owner——即使它不是最小 SteamID。

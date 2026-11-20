@@ -191,6 +191,188 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "audit: resync can consume the final frame without a later frame to expose the gap"]
+    fn audit_resync_preserves_last_buffered_frame_without_successor() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+        let mail = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let mut host = FakeSteamTransport { myself: 200, mail: mail.clone() };
+        let mut cli = ClientLockstep::new(
+            FakeSteamTransport { myself: 300, mail }, 2, Peer::Steam { id: 200, conn: None });
+        let destination = Peer::Steam { id: 300, conn: None };
+        let world = World::new(3, 21);
+        let meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+        let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
+        let input = encode_player_input(&PlayerInput::default());
+        for packet in [
+            Packet::Snapshot { world_bytes: snapshot, seq: 80, your_index: 2 },
+            Packet::Frame { seq: 80, entries: vec![(0, input.clone()), (1, input.clone()), (2, input)] },
+            Packet::Resync { seq: 80 },
+        ] {
+            host.send_to(&packet.encode(), &destination).unwrap();
+        }
+        let mut rcv = vec![0u8; 65536];
+        assert_eq!(cli.recv_snapshot(&mut rcv).unwrap().unwrap().1, 80);
+        assert!(cli.apply_resync(&mut rcv).unwrap());
+        assert_eq!(cli.expect_seq(), 80);
+        let requests = cli.frame_requests_sent();
+        for _ in 0..30 { let _ = cli.step_frame(&mut rcv).unwrap(); }
+        assert_eq!(cli.frame_requests_sent(), requests, "an empty pending queue does not request the expected frame");
+        assert_eq!(cli.expect_seq(), 81,
+            "AUDIT_FINAL_FRAME_RESYNC: frame 80 was consumed while scanning for Resync and no successor exposed the gap");
+    }
+
+    #[test]
+    #[ignore = "audit: another peer's reconnect broadcasts resync after a frame"]
+    fn audit_other_peer_reconnect_discards_final_frame() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+        let mail = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let peer = |id| Peer::Steam { id, conn: None };
+        let source = ClientLockstep::new(
+            FakeSteamTransport { myself: 200, mail: mail.clone() }, 1, peer(900));
+        let mut slow = ClientLockstep::new(
+            FakeSteamTransport { myself: 300, mail: mail.clone() }, 2, peer(200));
+        let mut other = FakeSteamTransport { myself: 100, mail };
+        let mut world = World::new(3, 21);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+        world.players[2].pos = Vec2::new(Fix64::from_num(-1800), Fix64::ZERO);
+        world.players[1].hp = Fix64::from_num(0.05);
+        world.players[2].hp = Fix64::from_num(0.05);
+        assert!(!world.round_over());
+        let snapshot = pack_snapshot(&world_to_bytes(&world),
+            &MatchState::new(MatchConfig::default(), &[0, 1, 2], 8));
+        let mut host = HostLockstep::takeover(source, 1, 3,
+            vec![0, 2], vec![Some(peer(100)), Some(peer(300))], vec![false, false],
+            vec![Some(100), Some(300)], Some((snapshot.clone(), 80)));
+        host.broadcast_snapshot(snapshot, 80, 0xff);
+        slow.send_input(&encode_player_input(&PlayerInput::default())).unwrap();
+        let mut rcv = vec![0u8; 65536];
+        host.poll(&mut rcv);
+        host.set_local_input(Some(encode_player_input(&PlayerInput::default())));
+        let (seq, frame) = host.try_emit().unwrap();
+        assert_eq!(seq, 80);
+        let mut sim_inputs = vec![PlayerInput::default(); 3];
+        for (id, bytes) in frame { sim_inputs[id as usize] = decode_player_input(&bytes).unwrap(); }
+        world.step(sim_inputs, Fix64::from_num(1.0 / 60.0));
+        assert!(world.round_over(), "frame 80 ends the controlled round");
+        other.send_to(&Packet::ReconnectReq { identity: 100, last_known_seq: 80 }.encode(), &peer(200)).unwrap();
+        host.poll(&mut rcv);
+        let (_, seq, index) = slow.rejoin_step(&mut rcv, 300, 0, 15).unwrap().expect("broadcast snapshot");
+        assert_eq!((seq, index), (80, 0xff));
+        assert!(slow.apply_resync(&mut rcv).unwrap());
+        // The slow player's own request arrives after it has already left
+        // the handshake. Normal frame polling handles the later reply.
+        host.poll(&mut rcv);
+        let requests = slow.frame_requests_sent();
+        for _ in 0..30 { let _ = slow.step_frame(&mut rcv).unwrap(); }
+        assert_eq!(slow.frame_requests_sent(), requests);
+        assert_eq!(slow.expect_seq(), 81,
+            "AUDIT_OTHER_RECONNECT_FINAL_FRAME: another peer caused resync to discard the final frame");
+    }
+
+    #[test]
+    fn takeover_slow_peer_can_resume_from_snapshot_baseline() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
+        let mail = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let peer = |id| Peer::Steam { id, conn: None };
+        let new_host_client = ClientLockstep::new(
+            FakeSteamTransport { myself: 200, mail: mail.clone() }, 1, peer(100));
+        let mut slow = ClientLockstep::new(
+            FakeSteamTransport { myself: 300, mail: mail.clone() }, 2, peer(200));
+        let mut world = World::new(3, 21);
+        world.obstacles.clear();
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for _ in 0..80 { world.step(vec![PlayerInput::default(); 3], dt); }
+        let meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+        let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
+        let mut host = HostLockstep::takeover(new_host_client, 1, 3,
+            vec![0, 2], vec![None, Some(peer(300))], vec![true, false],
+            vec![Some(100), Some(300)], Some((snapshot.clone(), 80)));
+        assert_eq!(host.next_seq(), 80);
+        slow.set_start_seq(79);
+        let mut rcv = vec![0u8; 65536];
+        let input = encode_player_input(&PlayerInput::default());
+        slow.send_input(&input).unwrap();
+        host.poll(&mut rcv);
+        host.set_local_input(Some(input));
+        let (seq, frame) = host.try_emit().unwrap();
+        assert_eq!(seq, 80);
+        assert!(slow.step_frame(&mut rcv).unwrap().is_none());
+        assert_eq!(slow.expect_seq(), 79);
+        host.poll(&mut rcv);
+        assert!(slow.step_frame(&mut rcv).unwrap().is_none(),
+            "new host has no pre-takeover frame 79 to retransmit");
+        // Controlled recovery: deliver the selected valid snapshot and matching
+        // Resync as two packets, as the reconnect path expects.
+        slow.send_reconnect_req(300).unwrap();
+        host.poll(&mut rcv);
+        let (bytes, baseline, _) = slow.recv_snapshot(&mut rcv).unwrap().expect("reconnect snapshot");
+        assert_eq!(baseline, 80);
+        let (mut recovered, _) = snapshot_from_bytes(&bytes).unwrap();
+        assert!(slow.apply_resync(&mut rcv).unwrap());
+        assert_eq!(slow.expect_seq(), baseline);
+        // Frame 80 was cleared by resync, so a later frame exposes the gap
+        // and the new host must retransmit frame 80 from its own buffer.
+        host.set_local_input(Some(encode_player_input(&PlayerInput::default())));
+        let (_, next) = host.try_emit().unwrap();
+        assert!(slow.step_frame(&mut rcv).unwrap().is_none());
+        host.poll(&mut rcv);
+        let replay = slow.step_frame(&mut rcv).unwrap().expect("retransmitted frame 80");
+        let decode = |entries: FrameData| {
+            let mut inputs = vec![PlayerInput::default(); 3];
+            for (id, bytes) in entries { inputs[id as usize] = decode_player_input(&bytes).unwrap(); }
+            inputs
+        };
+        world.step(decode(frame), dt);
+        recovered.step(decode(replay), dt);
+        assert_eq!(world_to_bytes(&world), world_to_bytes(&recovered));
+        world.step(decode(next), dt);
+        recovered.step(decode(slow.step_frame(&mut rcv).unwrap().unwrap()), dt);
+        assert_eq!(world_to_bytes(&world), world_to_bytes(&recovered));
+    }
+
+    #[test]
+    fn three_steam_peers_match_worlds_with_missing_input() {
+        use game_core::world_ser::state_hash;
+        let mail = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let peer = |id| Peer::Steam { id, conn: None };
+        let mut host = HostLockstep::new(FakeSteamTransport { myself: 100, mail: mail.clone() }, 3, true);
+        host.set_client_identities(&[Some(200), Some(300), Some(400)][..host.expected_clients()]);
+        let mut a = ClientLockstep::new(FakeSteamTransport { myself: 200, mail: mail.clone() }, 1, peer(100));
+        let mut b = ClientLockstep::new(FakeSteamTransport { myself: 300, mail }, 2, peer(100));
+        let mut worlds = [World::new(3, 55), World::new(3, 55), World::new(3, 55)];
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut rcv = [0u8; 8192];
+        for tick in 0..300u32 {
+            let input = |player: u32| PlayerInput {
+                set_target: Some(Vec2::new(Fix64::from_num(((tick / 30 + player) % 7) as i32 * 50), Fix64::from_num((player as i32 - 1) * 75))),
+                ..Default::default()
+            };
+            a.send_input(&encode_player_input(&input(1))).unwrap();
+            if !(100..130).contains(&tick) { b.send_input(&encode_player_input(&input(2))).unwrap(); }
+            host.poll(&mut rcv);
+            host.set_local_input(Some(encode_player_input(&input(0))));
+            let (seq, frame) = host.try_emit().expect("host emits even when a client is silent");
+            let frames = [frame, a.step_frame(&mut rcv).unwrap().expect("client A frame"), b.step_frame(&mut rcv).unwrap().expect("client B frame")];
+            for (world, entries) in worlds.iter_mut().zip(frames) {
+                let mut inputs = vec![PlayerInput::default(); 3];
+                for (idx, bytes) in entries { inputs[idx as usize] = decode_player_input(&bytes).unwrap(); }
+                world.step(inputs, dt);
+            }
+            assert_eq!(a.expect_seq(), seq + 1);
+            assert_eq!(b.expect_seq(), seq + 1);
+            if tick % 30 == 29 {
+                assert_eq!(state_hash(&worlds[0]), state_hash(&worlds[1]), "client A diverged at tick {tick}");
+                assert_eq!(state_hash(&worlds[0]), state_hash(&worlds[2]), "client B diverged at tick {tick}");
+            }
+        }
+    }
+
     /// Steam-向前证明：host + client 用 `Peer::Steam` 端点跑 HostLockstep/ClientLockstep，
     /// 两端按序推进、逐位一致 —— 说明“换 Transport 底层（UDP→Steam）不动 lockstep 逻辑”。
     #[test]
@@ -203,6 +385,7 @@ mod tests {
         let h_local = Peer::Steam { id: host_id, conn: None };
 
         let mut host = HostLockstep::new(FakeSteamTransport { myself: host_id, mail: mail.clone() }, 2, true); // host=0+client1
+        host.set_client_identities(&[Some(200), Some(300), Some(400)][..host.expected_clients()]);
         let mut cli = ClientLockstep::new(FakeSteamTransport { myself: cli_id, mail: mail.clone() }, 1, h_local);
         let mut whost = World::new(2, 55);
         let mut wcli = World::new(2, 55);

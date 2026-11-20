@@ -5159,6 +5159,7 @@ impl Game {
     #[cfg(feature = "steam")]
     fn steam_learning_net_tick(&mut self, now: f64) -> GameResult<()> {
         if let Some(mut host) = std::mem::take(&mut self.steam_host_ls) {
+            steam::refresh_takeover_authority(&mut host, self.steam_lobby_id);
             let mut rcv = vec![0u8; 256 * 1024];
             // 收心跳 / Leave / ReconnectReq / 配置。
             host.poll(&mut rcv);
@@ -7735,6 +7736,7 @@ impl event::EventHandler for Game {
                     // 对局中也刷新 ping（HUD 显示到对端的延迟，卡顿来源一眼可辨）。
                     self.steam_refresh_network_info(ctx);
                     if let Some(mut host) = std::mem::take(&mut self.steam_host_ls) {
+                        steam::refresh_takeover_authority(&mut host, self.steam_lobby_id);
                         // 注：**不再因“所有客户端都掉线”而自动退出**——host 继续单人对桩子打下去（用户定调）。
                         // 真正的“被取代/P2P 隔离”由下方**自栅栏**（按 Steam `lobby_owner`）处理。
                         // R4②：host 自栅栏——定期查 Steam 仲裁的 lobby owner；若已不是自己 → 判定被取代，退位。
@@ -9635,6 +9637,7 @@ impl Game {
                 }
             }
         } else if let Some(host) = self.steam_host_ls.as_mut() {
+            steam::refresh_takeover_authority(host, self.steam_lobby_id);
             // host：每帧 poll 收客户端（持续在场 + PlayerReady）；要求所有 client 在场 && 全体就绪。
             let mut rcv = [0u8; 256 * 1024];
             host.poll(&mut rcv);
