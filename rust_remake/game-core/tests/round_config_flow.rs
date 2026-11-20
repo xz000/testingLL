@@ -356,3 +356,89 @@ fn lightning_fireball_splash_records_damage_and_commits_death_before_regen() {
         }
     }
 }
+
+#[test]
+fn s015_stream_keeps_actual_owner_and_does_not_self_kill() {
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let setup = |caster: usize| {
+        let mut world = World::new(3, 996);
+        world.configure_mode(2);
+        world.configure_shrink(1000.0, 90.0);
+        world.base_regen = 0.0;
+        world.obstacles.clear();
+        world.ice.clear();
+        let mut meta = MatchState::new(MatchConfig { game_mode: 2, starting_gold: 100, ..Default::default() }, &[0, 1, 2], 8);
+        meta.begin_first_round_config();
+        assert!(meta.profiles[caster].purchase_skill(CastKey::T, SkillId::S015));
+        world.players[caster].apply_profile_sync(&meta.profiles[caster]);
+        for (i, p) in world.players.iter_mut().enumerate() {
+            p.pos = if i == caster { Vec2::ZERO } else { Vec2::new(Fix64::from_num(-400), Fix64::from_num(i as i32 * 150)) };
+        }
+        world.players[caster].hp = Fix64::from_num(5);
+        world
+    };
+    let fire = |world: &mut World, caster: usize| {
+        let mut inputs = vec![PlayerInput::default(); 3];
+        inputs[caster].cast = Some((SkillId::S015, Some(Vec2::new(Fix64::from_num(500), Fix64::ZERO))));
+        world.step(inputs, dt);
+        let mut saw_projectile = false;
+        for _ in 0..60 {
+            world.step(vec![PlayerInput::default(); 3], dt);
+            for projectile in &world.projectiles {
+                saw_projectile = true;
+                assert_eq!(projectile.owner, caster as u32);
+            }
+        }
+        assert!(saw_projectile, "a real cast must spawn a stream projectile");
+    };
+    for caster in 0..3 {
+        let mut world = setup(caster);
+        let enemy = (caster + 1) % 3;
+        world.players[enemy].pos = Vec2::new(Fix64::from_num(100), Fix64::ZERO);
+        world.players[enemy].hp = Fix64::ONE;
+        fire(&mut world, caster);
+        assert!(world.players[caster].alive);
+        assert_eq!(world.players[caster].hp, Fix64::from_num(5));
+        assert_eq!(world.players[caster].last_hit_by, None);
+        assert_eq!(world.players[enemy].last_hit_by, Some(caster as u32));
+        assert!(world.damage_matrix[caster][enemy] > Fix64::ZERO);
+        assert_eq!(world.take_kills(), vec![(caster as u32, enemy as u32)]);
+    }
+}
+
+#[test]
+fn s015_stream_does_not_damage_teammate() {
+    let mut world = World::new(3, 997);
+    world.configure_mode(1);
+    world.configure_shrink(1000.0, 90.0);
+    world.obstacles.clear();
+    world.ice.clear();
+    world.base_regen = 0.0;
+    let mut meta = MatchState::new(MatchConfig { starting_gold: 100, ..Default::default() }, &[0, 1, 2], 8);
+    meta.begin_first_round_config();
+    assert!(meta.profiles[1].purchase_skill(CastKey::T, SkillId::S015));
+    world.players[1].apply_profile_sync(&meta.profiles[1]);
+    world.players[0].team = 0;
+    world.players[1].team = 0;
+    world.players[2].team = 1;
+    world.players[0].pos = Vec2::new(Fix64::from_num(100), Fix64::ZERO);
+    world.players[1].pos = Vec2::ZERO;
+    world.players[2].pos = Vec2::new(Fix64::from_num(-300), Fix64::ZERO);
+    let mut enemy_control = world.clone();
+    enemy_control.players[0].team = 1;
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let mut input = vec![PlayerInput::default(); 3];
+    input[1].cast = Some((SkillId::S015, Some(Vec2::new(Fix64::from_num(500), Fix64::ZERO))));
+    world.step(input.clone(), dt);
+    enemy_control.step(input, dt);
+    for _ in 0..60 {
+        world.step(vec![PlayerInput::default(); 3], dt);
+        enemy_control.step(vec![PlayerInput::default(); 3], dt);
+    }
+    assert!(enemy_control.players[0].hp < enemy_control.players[0].max_hp, "enemy control must be hit");
+    assert_eq!(enemy_control.players[0].last_hit_by, Some(1));
+    assert!(enemy_control.damage_matrix[1][0] > Fix64::ZERO);
+    assert_eq!(world.players[0].hp, world.players[0].max_hp);
+    assert_eq!(world.players[0].last_hit_by, None);
+    assert_eq!(world.damage_matrix[1][0], Fix64::ZERO);
+}

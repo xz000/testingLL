@@ -129,4 +129,5 @@ pub fn version() -> &'static str {
 // tags configuration uploads and broadcasts with their target round.
 // v73 records explosion damage in the authoritative damage ledger.
 // v74 records lightning splash damage and commits lethal hits before regeneration.
-pub const PROTOCOL_VERSION: u32 = 74;
+// v75 preserves sweep projectile ownership and applies team filtering to straight bullets.
+pub const PROTOCOL_VERSION: u32 = 75;

@@ -1623,7 +1623,6 @@ impl World {
 
     /// T2 扇扫连射：每个带 `sweep` 状态的玩家按心率发射一枚扇形弹，发射完清状态。
     fn step_sweep(&mut self, dt: Fix64) {
-        let mut spawn: Vec<(Vec2, Vec2, Fix64, Fix64, Fix64)> = Vec::new(); // (pos, dir, speed, damage, range)
         for p in self.players.iter_mut() {
             if !p.alive {
                 continue;
@@ -1633,7 +1632,18 @@ impl World {
                 let cad = s.cadence.max(1e-3);
                 while s.elapsed >= cad && s.remaining > 0 {
                     s.elapsed -= cad;
-                    spawn.push((p.pos, s.dir, s.bullet_speed, s.damage, s.range));
+                    self.projectiles.push(Projectile {
+                        owner: p.id,
+                        kind: ProjectileKind::Bullet {
+                            dir: s.dir,
+                            speed: s.bullet_speed,
+                            damage: s.damage,
+                            radius: Fix64::from_num(0.5),
+                            remaining: s.range,
+                        },
+                        pos: p.pos,
+                        alive: true,
+                    });
                     s.remaining -= 1;
                     s.dir = crate::fix::rotate_ccw(s.dir, Fix64::from_num(s.turn_step));
                 }
@@ -1641,20 +1651,6 @@ impl World {
                     p.sweep = None;
                 }
             }
-        }
-        for (pos, dir, speed, damage, range) in spawn {
-            self.projectiles.push(Projectile {
-                owner: 0,
-                kind: ProjectileKind::Bullet {
-                    dir,
-                    speed,
-                    damage,
-                    radius: Fix64::from_num(0.5),
-                    remaining: range,
-                },
-                pos,
-                alive: true,
-            });
         }
     }
 
@@ -2835,24 +2831,11 @@ impl World {
             }
             match &pr.kind {
                 ProjectileKind::Bullet { damage, radius, .. } => {
-                    // 直射弹：命中最近的目标 → 若无反弹护盾则消耗弹体并结算伤害；有护盾则反射弹体。
-                    let mut best: Option<(Fix64, u32, bool)> = None; // (d_sq, victim, has_reflect)
-                    for j in 0..n {
-                        let p = &self.players[j];
-                        if !p.alive || p.id == pr.owner {
-                            continue;
-                        }
-                        let rr = radius + p.radius;
-                        let d_sq = (p.pos - pr.pos).length_squared();
-                        if d_sq <= rr * rr && best.map(|(bd, _, _)| d_sq < bd).unwrap_or(true) {
-                            best = Some((d_sq, p.id, p.shield()));
-                        }
-                    }
-                    if let Some((_, victim, has_reflect)) = best {
-                        if has_reflect {
+                    // 直射弹只碰敌人，与其他普通投射物共用敌友过滤和最近目标判定。
+                    if let Some((victim, delta)) = nearest_hit(&self.players, pr.pos, pr.owner, *radius) {
+                        if self.players[victim as usize].shield() {
                             // 反射：法线 = 从弹体指向受害者（盾心）= 098c `fC` 的 `dx,dy`。
-                            let normal = self.players[victim as usize].pos - pr.pos;
-                            reflect_bullets.push((pi, victim, normal));
+                            reflect_bullets.push((pi, victim, delta));
                         } else {
                             pr.alive = false;
                             events.push((victim, *damage, Some(pr.owner)));
