@@ -14,7 +14,7 @@
 
 use crate::proto::{FrameData, Packet};
 use crate::transport::{Peer, Transport};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
 /// Stable transport identity, independent of a replaceable Steam connection handle.
@@ -36,6 +36,71 @@ pub fn takeover_payload_valid(from: Peer, seq: u64, participants: &[u64]) -> boo
 /// 掉线客户端用的“默认输入”占位（玩家原地不动）。
 fn default_input_bytes() -> Vec<u8> {
     game_core::netcode::encode_player_input(&game_core::world::PlayerInput::default())
+}
+
+/// One action sample per authority tick, in arrival order. Keep only the newest
+/// continuous sample that followed those actions. Never recreate an action while holding input.
+#[derive(Clone, Default)]
+struct InputBuffer {
+    actions: VecDeque<game_core::world::PlayerInput>,
+    latest: Option<Vec<u8>>,
+    held_target: Option<game_core::fix::Vec2>,
+    overflow_reported: bool,
+}
+
+impl InputBuffer {
+    const ACTION_LIMIT: usize = 64;
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        use game_core::netcode::decode_player_input;
+        if let Ok(input) = decode_player_input(&bytes) {
+            if input.phoenix_order || input.stop_move || input.clear_queue || !input.queued.is_empty() {
+                if self.actions.len() < Self::ACTION_LIMIT {
+                    self.actions.push_back(input);
+                    self.latest = None;
+                    self.overflow_reported = false;
+                    return;
+                }
+                if !self.overflow_reported {
+                    eprintln!("[net] input action buffer full; dropping new discrete actions");
+                    self.overflow_reported = true;
+                }
+                // Keep fresh movement and cast intent even when the action buffer is full.
+                self.latest = Some(game_core::netcode::encode_player_input(&game_core::world::PlayerInput {
+                    set_target: input.set_target,
+                    cast: input.cast,
+                    ..Default::default()
+                }));
+                return;
+            }
+        }
+        self.latest = Some(bytes);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.latest.is_some() || !self.actions.is_empty()
+    }
+
+    fn take_for_frame(&mut self) -> Vec<u8> {
+        use game_core::netcode::{decode_player_input, encode_player_input};
+        if let Some(mut action) = self.actions.pop_front() {
+            if self.has_pending() {
+                // Cast is sent as current intent until World accepts it. Older
+                // action samples must not extend a cast the player has withdrawn.
+                action.cast = None;
+            }
+            self.held_target = action.set_target;
+            return encode_player_input(&action);
+        }
+        if let Some(bytes) = self.latest.take() {
+            self.held_target = decode_player_input(&bytes).ok().and_then(|input| input.set_target);
+            return bytes;
+        }
+        encode_player_input(&game_core::world::PlayerInput {
+            set_target: self.held_target,
+            ..Default::default()
+        })
+    }
 }
 
 /// 从两份世界基线（`(world_bytes, seq)`）里取 **seq 更大** 的一份；某一侧为 `None` 则取另一侧。
@@ -105,14 +170,8 @@ pub struct HostLockstep<T: Transport> {
     participants_orig: Vec<u8>,
     /// 各 client peer（下标=client 序号 - local_base）。
     client_peers: Vec<Option<Peer>>,
-    /// 各 client 最新输入（下标=client 序号 - local_base）。
-    latest_input: Vec<Option<Vec<u8>>>,
-    /// 各 client **上一条**输入（held-continuous：本 tick 无新输入时复用其连续量）。
-    last_input: Vec<Option<Vec<u8>>>,
-    /// host 自身上一条输入（一般用不到，因为主循环每 iteration 都会 set）。
-    last_local: Option<Vec<u8>>,
-    /// host 自身本地输入（参与时）。
-    local: Option<Vec<u8>>,
+    client_inputs: Vec<InputBuffer>,
+    local_input: InputBuffer,
     /// 下一帧 seq。
     next_seq: u64,
     /// 最近若干帧（含全部玩家输入），供补发。
@@ -125,6 +184,7 @@ pub struct HostLockstep<T: Transport> {
     cfgs_dirty: Vec<bool>,
     /// host 自身（player 0）上报的配置（学习阶段结束时设定）。
     local_cfg: Option<Vec<u8>>,
+    config_round: u32,
     /// 各 client 是否已判定掉线（不再要求其输入；其帧用默认输入占位）。
     dropped: Vec<bool>,
     /// 在线集自上次取用后是否变化（离开/掉线/重连）→ 上层据此重新广播。
@@ -204,16 +264,15 @@ impl<T: Transport> HostLockstep<T> {
             active: None,
             participants_orig: Vec::new(),
             client_peers: vec![None; expected],
-            latest_input: vec![None; expected],
-            last_input: vec![None; expected],
-            last_local: None,
-            local: None,
+            client_inputs: vec![InputBuffer::default(); expected],
+            local_input: InputBuffer::default(),
             next_seq: 0,
             frame_buf: VecDeque::new(),
             frame_buf_capacity: 60,
             cfgs: vec![None; expected],
             cfgs_dirty: vec![false; expected],
             local_cfg: None,
+            config_round: 0,
             dropped: vec![false; expected],
             online_dirty: false,
             client_addr: vec![None; expected],
@@ -417,7 +476,7 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 换主机系统暂停期间的“就绪度”：`(已联系上的玩家数, 应到玩家数)`，两者**均含 host 自己**。
     /// “已联系上” = 该 client 槽位既没被丢弃、又有 peer（说明接管后它已经向我们发过包）。
-    /// 注：不能用 `present_clients_count()` —— 它数 `latest_input.is_some()`，而 `mark_dropped` 会塞入默认
+    /// 注：不能用 `present_clients_count()` —— `mark_dropped` 会塞入默认
     /// 输入，掉线者也会计为“在场”（这正是日志里暂停期间一直是 `present=2` 的原因）。
     pub fn handover_readiness(&self) -> (u8, u8) {
         let (mut ready, mut total) = (1u8, 1u8); // host 自己
@@ -560,8 +619,10 @@ impl<T: Transport> HostLockstep<T> {
         // 若两者都有，取 **seq 更新** 的一份：低频/无周期广播时，本端自己的 World 可能反而更新，
         // 用 max 可避免接管时无谓地回滚到旧快照（旧逻辑无条件优先 cached）。
         let snapshot = newer_snapshot(client.cached_snapshot(), fallback_snapshot);
+        let round = client.config_round;
         let transport = client.into_transport();
         let mut host = HostLockstep::new(transport, total_players, true); // host 参与（占 my_index）
+        host.set_config_round(round);
         host.host_index = my_index;
         host.client_indices = other_indices;
         host.client_peers = peers;
@@ -571,7 +632,7 @@ impl<T: Transport> HostLockstep<T> {
         // 掉线的端（如原 host player 0）用默认输入占位，否则产帧会缺输入卡住。
         for c in 0..host.expected {
             if host.dropped[c] {
-                host.latest_input[c] = Some(default_input_bytes());
+                host.client_inputs[c].push(default_input_bytes());
             }
         }
         if let Some((wb, seq)) = snapshot {
@@ -654,12 +715,12 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 已上行过输入（在场信号）的 client 数。
     pub fn present_clients_count(&self) -> usize {
-        self.latest_input.iter().filter(|x| x.is_some()).count()
+        self.client_inputs.iter().filter(|input| input.has_pending()).count()
     }
 
     /// 各 client 槽位当前是否在场（有输入），返回长度=expected 的掩码。供开启一局前 `set_participants` 用。
     pub fn present_mask(&self) -> Vec<bool> {
-        (0..self.expected).map(|c| self.latest_input[c].is_some()).collect()
+        self.client_inputs.iter().map(InputBuffer::has_pending).collect()
     }
 
     /// 已就绪（收到 PlayerReady(true)）的 client 数。
@@ -747,8 +808,7 @@ impl<T: Transport> HostLockstep<T> {
                 // or keep authorizing its old endpoint after a roster refresh.
                 self.client_peers[i] = None;
                 self.client_addr[i] = None;
-                self.latest_input[i] = None;
-                self.last_input[i] = None;
+                self.client_inputs[i] = InputBuffer::default();
                 self.cfgs[i] = None;
                 self.cfgs_dirty[i] = false;
                 self.clients_ready[i] = false;
@@ -798,7 +858,8 @@ impl<T: Transport> HostLockstep<T> {
     pub fn mark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
             self.dropped[c] = true;
-            self.latest_input[c] = Some(default_input_bytes());
+            self.client_inputs[c] = InputBuffer::default();
+            self.client_inputs[c].push(default_input_bytes());
             self.client_peers[c] = None; // 不再向它广播
             self.online_dirty = true;
         }
@@ -808,7 +869,8 @@ impl<T: Transport> HostLockstep<T> {
     pub fn unmark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
             self.dropped[c] = false;
-            self.latest_input[c] = None; // 等重连端重新上行，poll 会重记 peer
+            self.idle_ticks[c] = 0;
+            self.client_inputs[c] = InputBuffer::default(); // 等重连端重新上行
             self.online_dirty = true;
         }
     }
@@ -895,6 +957,14 @@ impl<T: Transport> HostLockstep<T> {
         self.local_cfg = Some(enc);
     }
 
+    pub fn set_config_round(&mut self, round: u32) {
+        if self.config_round != round {
+            self.reset_cfgs();
+            self.cfgs_dirty.fill(false);
+            self.config_round = round;
+        }
+    }
+
     /// 收 client 上报的配置（`PlayerCfg`），按来源去重保存最新。
     pub fn poll_cfg(&mut self, rcv: &mut [u8]) {
         self.receive_inbox(rcv, false);
@@ -952,6 +1022,7 @@ impl<T: Transport> HostLockstep<T> {
             self.participants_orig.clone()
         };
         let pkt = Packet::PlayerCfgAll {
+            round: self.config_round,
             entries: entries.to_vec(),
             participants: parts,
         };
@@ -1002,12 +1073,25 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 交给 host 自身的本地输入（参与对局时）。`None` 表示本 tick 不提供。
     pub fn set_local_input(&mut self, enc: Option<Vec<u8>>) {
-        self.local = enc;
+        if let Some(bytes) = enc {
+            self.local_input.push(bytes);
+        } else {
+            self.local_input.latest = None;
+        }
+    }
+
+    /// Called when starting a new round. Keep connections and frame history;
+    /// the new World must start with fresh actions and movement.
+    pub fn reset_round_inputs(&mut self) {
+        self.local_input = InputBuffer::default();
+        for input in &mut self.client_inputs {
+            *input = InputBuffer::default();
+        }
     }
 
     /// host 是否已见过所有【参与本局】的 client 的输入至少一次（未参与的 vacant 槽位不要求）。
     pub fn saw_all_clients(&self) -> bool {
-        (0..self.expected).all(|c| !self.is_active(c) || self.latest_input[c].is_some())
+        (0..self.expected).all(|c| !self.is_active(c) || self.client_inputs[c].has_pending())
     }
 
     /// 统一处理配置、心跳、输入、补帧和控制消息，然后驱动一次 host tick 计数。
@@ -1018,7 +1102,7 @@ impl<T: Transport> HostLockstep<T> {
             if self.reconnect_cooldown[c] > 0 {
                 self.reconnect_cooldown[c] -= 1; // S5：重连应答限速冷却递减。
             }
-            if !self.dropped[c] && self.latest_input[c].is_none() {
+            if !self.dropped[c] && !self.client_inputs[c].has_pending() {
                 self.idle_ticks[c] += 1;
             }
         }
@@ -1061,7 +1145,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 始终记下端点（即使已掉线重连），用于广播/补发；也更新稳定端点映射。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
-                                    self.latest_input[c] = Some(bytes);
+                                    self.client_inputs[c].push(bytes);
                                     self.idle_ticks[c] = 0; // 收到输入 → 清零空闲计数
                                 }
                             }
@@ -1070,7 +1154,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // F2：收到该槽位的**正常心跳**（`RoomState`）＝“他还活着” → 解除掉线。
                                     // 此前只有 `ReconnectReq` 能解除掉线，导致“被 drop 但仍在每帧上行的端”永久卡在
                                     // 「已离开（不在在线集）+ 输入被默认值替代」——真机表现为：能看到别人动、自己无法操作。
-                                    // 注：`unmark_dropped` 会把 `latest_input` 置 None，故必须在写入本帧输入**之前**调用。
+                                    // 恢复在线会先清空旧输入，再写入当前样本。
                                     if self.dropped[c] {
                                         let idx = self.client_indices[c];
                                         self.unmark_dropped(idx);
@@ -1078,7 +1162,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 房间阶段合包：一次更新「在场 + 就绪 + 配好 + 端点 + 空闲」。可靠的输入在场通道。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
-                                    self.latest_input[c] = Some(input_bytes);
+                                    self.client_inputs[c].push(input_bytes);
                                     self.clients_ready[c] = ready;
                                     self.clients_build_done[c] = build_done;
                                     self.idle_ticks[c] = 0;
@@ -1093,7 +1177,7 @@ impl<T: Transport> HostLockstep<T> {
                                     self.clients_ready[c] = ready;
                                 }
                             }
-                            Packet::PlayerCfg { index, bytes } => {
+                            Packet::PlayerCfg { index, round, bytes } if round == self.config_round => {
                                 // 配置同步（HostGather/ClientWait）期间，client 会把 PlayerCfg 与心跳（RoomState）混在同一
                                 // 批次上行；这里若把 PlayerCfg 当无关包丢弃，随后调用的 `poll_cfg` 就什么都收不到 → host 永远
                                 // 收不齐配置 → 卡在配置同步。故 poll 也必须把 PlayerCfg 记进 `cfgs`（与 `poll_cfg` 语义一致）。
@@ -1125,7 +1209,7 @@ impl<T: Transport> HostLockstep<T> {
                             }
                             Packet::ReconnectReq { identity, .. } => {
                                 // Steam 按经过验证的实际身份归队；UDP 要求已有端点绑定。
-                                // 找回后恢复为活跃、重记 peer、把当前快照回给它，并广播 Resync(seq) 让全员对齐基线。
+                                // 找回后恢复为活跃、重记 peer，只给归队端发送恢复基线。
                                 let c = self.sender_slot(from, identity);
                                 if let Some(c) = c {
                                     let idx = self.client_indices[c];
@@ -1157,11 +1241,7 @@ impl<T: Transport> HostLockstep<T> {
                                     let rseq = self.snapshot.as_ref().map(|(_, s)| *s);
                                     if let Some(seq) = rseq {
                                         let resync_pkt = Packet::Resync { seq };
-                                        let enc = resync_pkt.encode();
-                                        // 广播到已知 peer（含刚重连回来的）。
-                                        for peer in self.client_peers.iter().flatten() {
-                                            let _ = self.transport.send_to(&enc, peer);
-                                        }
+                                        let _ = self.transport.send_to(&resync_pkt.encode(), &from);
                                     }
                                     // R7d：重连/归队者即时获知当前暂停状态（否则暂停中归队者会误以为未暂停）。
                                     let pv = self.pause_view();
@@ -1244,12 +1324,7 @@ impl<T: Transport> HostLockstep<T> {
         let mut entries: FrameData = Vec::new();
         // host local = 本局 new index（host_index 在 participants_orig 中的位置，通常 0）。
         if self.local_base > 0 {
-            let b = self
-                .local
-                .take()
-                .or_else(|| self.last_local.clone())
-                .unwrap_or_else(default_input_bytes);
-            self.last_local = Some(b.clone());
+            let b = self.local_input.take_for_frame();
             entries.push((self.orig_to_new(self.host_index), b));
         }
         for c in 0..self.expected {
@@ -1259,16 +1334,8 @@ impl<T: Transport> HostLockstep<T> {
             let bytes = if self.dropped[c] {
                 // 掉线：持续用默认输入推进（原语义）。
                 default_input_bytes()
-            } else if let Some(b) = self.latest_input[c].take() {
-                // 本 tick 有新输入：采用，并记为上一条。
-                self.last_input[c] = Some(b.clone());
-                b
-            } else if let Some(b) = &self.last_input[c] {
-                // 无新输入：held-continuous（只保留移动目标，丢离散）。
-                self.held_input(b)
             } else {
-                // 从未收到过：默认占位。
-                default_input_bytes()
+                self.client_inputs[c].take_for_frame()
             };
             // 参与玩家收缩为本局连续 index：new index = 在 participants_orig 中该 orig index 的位置。
             let orig = self.client_indices[c];
@@ -1289,25 +1356,8 @@ impl<T: Transport> HostLockstep<T> {
         while self.frame_buf.len() > self.frame_buf_capacity {
             self.frame_buf.pop_front();
         }
-        // 注：`latest_input` 已在上方 `take()`；不再把它们回填为默认/None——
-        // 无新输入时下一 tick 会走 held（上一条）或默认。
         self.bump_alive();
         Some((seq, entries))
-    }
-
-    /// held-continuous：复用上一条输入但**只保留连续量**（移动目标 `set_target`），
-    /// 丢弃离散动作（施法/队列/清队/停手）——避免重复施法，同时不让 host 停摆。
-    fn held_input(&self, bytes: &[u8]) -> Vec<u8> {
-        match game_core::netcode::decode_player_input(bytes) {
-            Ok(mut pi) => {
-                pi.cast = None;
-                pi.queued.clear();
-                pi.clear_queue = false;
-                pi.stop_move = false;
-                game_core::netcode::encode_player_input(&pi)
-            }
-            Err(_) => default_input_bytes(),
-        }
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -1359,6 +1409,7 @@ pub struct ClientLockstep<T: Transport> {
     latest_all_participants: Option<Vec<u64>>,
     /// All entries below belong to `host`; retarget invalidates them together.
     inbox: ClientInbox,
+    config_round: u32,
     arrival: u64,
     /// Fix1：补帧请求的节流状态——上一次已请求的 `expect_seq`（`None` = 无进行中的缺口）。
     /// 同一缺口每 `REQ_FRAME_EVERY` 次 `try_advance` 最多请求一次（原为每次 step 都发 → ~60/s）。
@@ -1379,7 +1430,7 @@ const PENDING_MAX: usize = 512;
 /// Latest-value inboxes are bounded independently; no catch-all packet history.
 #[derive(Default)]
 struct ClientInbox {
-    cfg: Option<(Vec<(u8, Vec<u8>)>, Vec<u8>)>,
+    cfg: BTreeMap<u32, (Vec<(u8, Vec<u8>)>, Vec<u8>)>,
     start: bool,
     roster: Option<(Vec<(u8, bool)>, u16)>,
     broadcast_snapshot: Option<ReceivedSnapshot>,
@@ -1395,6 +1446,13 @@ struct ReceivedSnapshot {
     bytes: Vec<u8>,
     seq: u64,
     index: u8,
+}
+
+pub struct RejoinedWorld {
+    pub world: game_core::world::World,
+    pub meta: game_core::meta::MatchState,
+    pub seq: u64,
+    pub index: u8,
 }
 
 impl<T: Transport> ClientLockstep<T> {
@@ -1414,6 +1472,7 @@ impl<T: Transport> ClientLockstep<T> {
             latest_participants: None,
             latest_all_participants: None,
             inbox: ClientInbox::default(),
+            config_round: 0,
             arrival: 0,
             req_frame_seq: None,
             req_frame_wait: 0,
@@ -1599,7 +1658,14 @@ impl<T: Transport> ClientLockstep<T> {
                     self.inbox.resync.push_back((seq, self.arrival));
                 }
             }
-            Packet::PlayerCfgAll { entries, participants } => self.inbox.cfg = Some((entries, participants)),
+            Packet::PlayerCfgAll { round, entries, participants } if round >= self.config_round => {
+                // A legitimate next-round broadcast can arrive before a restored
+                // client applies its snapshot. Retain a bounded set of rounds.
+                self.inbox.cfg.insert(round, (entries, participants));
+                if self.inbox.cfg.len() > 4 {
+                    self.inbox.cfg.pop_last();
+                }
+            }
             Packet::StartConfig { .. } => self.inbox.start = true,
             Packet::RosterReady { entries, manual_ms } => self.inbox.roster = Some((entries, manual_ms)),
             Packet::Leave { identity } => {
@@ -1630,6 +1696,21 @@ impl<T: Transport> ClientLockstep<T> {
     /// 读缓存的最新媒体快照（不消费，迁移接管用）。
     pub fn cached_snapshot(&self) -> Option<(Vec<u8>, u64)> {
         self.latest_snapshot.clone()
+    }
+
+    /// Select and consume a cached takeover baseline. The caller's already
+    /// applied World is the fallback when this snapshot cannot be installed.
+    pub fn take_takeover_world(&mut self) -> Option<RejoinedWorld> {
+        let (bytes, seq) = self.latest_snapshot.take()?;
+        if seq < self.expect_seq || seq == u64::MAX {
+            return None;
+        }
+        let (world, meta) = game_core::world_ser::snapshot_from_bytes(&bytes)?;
+        let index = self.my_index;
+        if usize::from(index) >= world.players.len() {
+            return None;
+        }
+        Some(RejoinedWorld { world, meta, seq, index })
     }
 
     /// 取出底层 transport（迁移：原 client 转新 host 时把 transport 移交给 HostLockstep）。
@@ -1740,7 +1821,7 @@ impl<T: Transport> ClientLockstep<T> {
 
     /// 向 host 上报本玩家最终配置（`PlayerCfg`，载荷为 `PlayerConfig::encode()` 字节）。
     pub fn send_cfg(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let pkt = Packet::PlayerCfg { index: self.my_index, bytes: bytes.to_vec() };
+        let pkt = Packet::PlayerCfg { index: self.my_index, round: self.config_round, bytes: bytes.to_vec() };
         self.transport.send_to(&pkt.encode(), &self.host)?;
         Ok(())
     }
@@ -1749,7 +1830,17 @@ impl<T: Transport> ClientLockstep<T> {
     /// 返回 `(entries, participants)`。
     pub fn recv_cfg_all(&mut self, rcv: &mut [u8]) -> io::Result<Option<(Vec<(u8, Vec<u8>)>, Vec<u8>)>> {
         self.pump_inbox(rcv)?;
-        Ok(self.inbox.cfg.take())
+        Ok(self.inbox.cfg.remove(&self.config_round))
+    }
+
+    /// Select the round for this client's configuration upload and wait.
+    pub fn set_config_round(&mut self, round: u32) -> bool {
+        let changed = self.config_round != round;
+        if changed {
+            self.config_round = round;
+            self.inbox.cfg.retain(|&cached, _| cached >= round);
+        }
+        changed
     }
 
 
@@ -1787,6 +1878,59 @@ impl<T: Transport> ClientLockstep<T> {
             self.send_reconnect_req(identity)?;
         }
         self.recv_snapshot(rcv)
+    }
+
+    /// Steam recovery step. The game can install the returned World without a
+    /// second fallible decode. Until it is ready, keep polling on the old baseline.
+    pub fn rejoin_world_step(
+        &mut self,
+        rcv: &mut [u8],
+        identity: u64,
+        tick: u32,
+        interval: u32,
+    ) -> io::Result<Option<RejoinedWorld>> {
+        if tick % interval.max(1) == 0 {
+            self.send_reconnect_req(identity)?;
+        }
+        self.recv_rejoined_world(rcv, true)
+    }
+
+    pub fn recv_rejoined_world(
+        &mut self,
+        rcv: &mut [u8],
+        allow_learning: bool,
+    ) -> io::Result<Option<RejoinedWorld>> {
+        self.recv_rejoined_world_if(rcv, |_, meta, _| {
+            allow_learning || meta.phase != game_core::meta::MatchPhase::Learning
+        })
+    }
+
+    /// Apply the caller's phase policy before committing the frame baseline or slot.
+    pub fn recv_rejoined_world_if(
+        &mut self,
+        rcv: &mut [u8],
+        accepts: impl FnOnce(&game_core::world::World, &game_core::meta::MatchState, u64) -> bool,
+    ) -> io::Result<Option<RejoinedWorld>> {
+        self.pump_inbox(rcv)?;
+        let Some(snapshot) = self.inbox.targeted_snapshot.as_ref() else { return Ok(None); };
+        let seq = snapshot.seq;
+        let index = snapshot.index;
+        let Some(&(_, barrier)) = self.inbox.resync.iter().find(|(baseline, _)| *baseline == seq) else {
+            return Ok(None);
+        };
+        let decoded = game_core::world_ser::snapshot_from_bytes(&snapshot.bytes);
+        self.inbox.targeted_snapshot = None;
+        let Some((world, meta)) = decoded.filter(|(world, meta)| {
+            usize::from(index) < world.players.len()
+                && accepts(world, meta, seq)
+        }) else {
+            // A corrected reply at the same sequence needs a new barrier.
+            self.inbox.resync.retain(|(baseline, _)| *baseline != seq);
+            return Ok(None);
+        };
+        self.commit_resync(seq, barrier);
+        self.set_my_index(index);
+        Ok(Some(RejoinedWorld { world, meta, seq, index }))
     }
 
     /// 尝试收 host 回给重连者的整场快照：返回 `Some((world_bytes, seq))`；当前没有则 None。
@@ -1843,6 +1987,11 @@ impl<T: Transport> ClientLockstep<T> {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "Resync baseline does not match the delivered snapshot"));
         };
+        self.commit_resync(seq, barrier);
+        Ok(true)
+    }
+
+    fn commit_resync(&mut self, seq: u64, barrier: u64) {
         // Only post-barrier frames belong to the recovery chain, even if an old
         // frame has the same seq. The transport carries no explicit epoch.
         self.pending.retain(|(s, _, arrival)| *s >= seq && *arrival > barrier);
@@ -1855,9 +2004,10 @@ impl<T: Transport> ClientLockstep<T> {
         if !self.pending.iter().any(|(s, _, _)| *s == seq) {
             // No successor is required to reveal a missing final frame.
             self.req_frame_seq = Some(seq);
-            self.request_frame(seq)?;
+            // The baseline is committed. A failed send must not prevent the
+            // caller from installing the matching World. step_frame retries.
+            let _ = self.request_frame(seq);
         }
-        Ok(true)
     }
 
     fn try_advance(&mut self) -> Option<FrameData> {
@@ -2059,7 +2209,77 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: held client input repeats phoenix edge"]
+    fn room_state_preserves_action_before_new_movement() {
+        use game_core::{fix::{Fix64, Vec2}, netcode::{decode_player_input, encode_player_input}, world::PlayerInput};
+        let (ht, ct) = pair();
+        let mut host = HostLockstep::new(ht, 2, true);
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let click = Vec2::new(Fix64::from_num(7), Fix64::ZERO);
+        let newer = Vec2::new(Fix64::from_num(9), Fix64::ZERO);
+        for input in [
+            PlayerInput { set_target: Some(click), phoenix_order: true, ..Default::default() },
+            PlayerInput { set_target: Some(newer), ..Default::default() },
+        ] {
+            client.send_room_state(true, false, &encode_player_input(&input)).unwrap();
+        }
+        host.poll(&mut [0; 4096]);
+        for (target, phoenix) in [(click, true), (newer, false), (newer, false)] {
+            let (_, frame) = host.try_emit().unwrap();
+            let input = decode_player_input(&frame[1].1).unwrap();
+            assert_eq!((input.set_target, input.phoenix_order), (Some(target), phoenix));
+        }
+    }
+
+    #[test]
+    fn room_state_actions_keep_order_and_local_actions_are_not_held() {
+        use game_core::{fix::{Fix64, Vec2}, netcode::{decode_player_input, encode_player_input}, player::Cmd, world::PlayerInput};
+        let (ht, ct) = pair();
+        let mut host = HostLockstep::new(ht, 2, true);
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let point = Vec2::new(Fix64::from_num(7), Fix64::ZERO);
+        let stop = PlayerInput { clear_queue: true, stop_move: true, ..Default::default() };
+        let queue = PlayerInput { queued: vec![Cmd::Move(point)], ..Default::default() };
+        host.set_local_input(Some(encode_player_input(&stop)));
+        for input in [&stop, &queue, &queue] {
+            client.send_room_state(true, false, &encode_player_input(input)).unwrap();
+        }
+        host.poll(&mut [0; 4096]);
+        for (seq, expected) in [&stop, &queue, &queue, &PlayerInput::default()].into_iter().enumerate() {
+            let (_, frame) = host.try_emit().unwrap();
+            assert_eq!(frame[1].1, encode_player_input(expected));
+            let local = decode_player_input(&frame[0].1).unwrap();
+            assert_eq!((local.clear_queue, local.stop_move), (seq == 0, seq == 0));
+            let mut rcv = [0; 4096];
+            assert_eq!(client.step_frame(&mut rcv).unwrap(), Some(frame));
+            assert_eq!(client.expect_seq(), seq as u64 + 1);
+        }
+    }
+
+    #[test]
+    fn buffered_actions_do_not_carry_into_a_new_round_or_rejoin() {
+        use game_core::{netcode::encode_player_input, world::PlayerInput};
+        let (ht, ct) = pair();
+        let mut host = HostLockstep::new(ht, 2, true);
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let stop = encode_player_input(&PlayerInput { stop_move: true, ..Default::default() });
+        client.send_room_state(true, false, &stop).unwrap();
+        host.poll(&mut [0; 4096]);
+        host.mark_dropped(1);
+        client.send_room_state(true, false, &default_input_bytes()).unwrap();
+        host.poll(&mut [0; 4096]);
+        assert_eq!(host.try_emit().unwrap().1[1].1, default_input_bytes());
+
+        host.set_local_input(Some(stop.clone()));
+        client.send_room_state(true, false, &stop).unwrap();
+        host.poll(&mut [0; 4096]);
+        host.reset_round_inputs();
+        assert_eq!(host.try_emit().unwrap().1, vec![(0, default_input_bytes()), (1, default_input_bytes())]);
+    }
+
+    #[test]
     fn audit_held_input_does_not_repeat_phoenix_order() {
         use game_core::fix::{Fix64, Vec2};
         use game_core::world::PlayerInput;
@@ -2365,6 +2585,7 @@ mod tests {
         host.set_snapshot(snapshot, 0);
 
         let configs = vec![(0, vec![1]), (1, vec![2])];
+        host.set_config_round(2);
         host.broadcast_cfgs(&configs);
         // 归队端先扫到配置，重连请求随后由 host 处理并应答快照。
         assert!(cli.rejoin_step(&mut rcv, 42, 0, 15).unwrap().is_none());
@@ -2375,6 +2596,7 @@ mod tests {
         assert_eq!(restored.phase, game_core::meta::MatchPhase::Learning);
         assert!(restored.tick_learning(0.02), "恢复的学习状态可进入战斗阶段");
         assert_eq!(restored.phase, game_core::meta::MatchPhase::Fighting);
+        cli.set_config_round(restored.round);
         assert_eq!(cli.recv_cfg_all(&mut rcv).unwrap().map(|v| v.0), Some(configs), "AUDIT_REJOIN_CFG_LOST: 归队扫描不应丢弃配置广播");
     }
 
@@ -2540,7 +2762,7 @@ mod tests {
             host.set_client_identities(&[Some(101), Some(202)]);
             let mut rcv = [0u8; 4096];
             // Player B's normal exit sends its config followed by Leave.
-            sender.send_to(&Packet::PlayerCfg { index: 1, bytes: vec![11] }.encode(), &peer).unwrap();
+            sender.send_to(&Packet::PlayerCfg { index: 1, round: 0, bytes: vec![11] }.encode(), &peer).unwrap();
             sender.send_to(&Packet::Leave { identity: 101 }.encode(), &peer).unwrap();
             if process_before_boundary { host.poll(&mut rcv); }
             // The Steam HostGather entry does these before polling for fresh packets.
@@ -2548,7 +2770,7 @@ mod tests {
             host.drain_cfg();
             host.set_local_cfg(vec![10]);
             // Player C remains active and supplies its current config after the drain.
-            sender.send_to(&Packet::PlayerCfg { index: 2, bytes: vec![12] }.encode(), &peer).unwrap();
+            sender.send_to(&Packet::PlayerCfg { index: 2, round: 0, bytes: vec![12] }.encode(), &peer).unwrap();
             host.poll(&mut rcv);
             (host.all_cfgs(), host.client_cfg_ready(1), host.client_cfg_ready(2))
         }
@@ -2894,39 +3116,23 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: rejoin applies resync before validating the accompanying world snapshot"]
     fn audit_rejoin_invalid_world_does_not_advance_frame_baseline() {
-        use game_core::world::World;
-        use game_core::world_ser::{snapshot_from_bytes, world_to_bytes};
         let (_, (bad_snapshot, source_seq)) = repeated_death_snapshot_pair();
-        let mut current_world = World::new(2, 42);
-        let before = world_to_bytes(&current_world);
         let (mut host, ct) = pair();
         let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
         let mut cli = ClientLockstep::new(ct, 1, host_peer);
         let mut rcv = vec![0u8; 256 * 1024];
         host.send_to(&Packet::Snapshot { world_bytes: bad_snapshot, seq: source_seq, your_index: 2 }.encode(), &host_peer).unwrap();
         host.send_to(&Packet::Resync { seq: source_seq }.encode(), &host_peer).unwrap();
-        let (bytes, _, your_index) = cli.rejoin_step(&mut rcv, 100, 1, 15).unwrap().expect("snapshot received");
-        // Reproduce the order used by the Steam rejoin caller, without constructing Game.
-        assert!(cli.apply_resync(&mut rcv).unwrap());
-        if let Some((restored, _)) = snapshot_from_bytes(&bytes) { current_world = restored; }
-        cli.set_my_index(your_index);
-        cli.send_input(&[42]).unwrap();
-        let (len, _) = host.recv_from(&mut rcv).unwrap().expect("input after failed restore");
-        assert!(matches!(Packet::decode(&rcv[..len]), Some(Packet::Input { index: 2, .. })), "rejoin caller changes the outgoing input index despite the failed restore");
-        assert_eq!(world_to_bytes(&current_world), before);
-        assert_eq!(cli.expect_seq(), source_seq);
+        assert!(cli.rejoin_world_step(&mut rcv, 100, 1, 15).unwrap().is_none());
         assert_eq!(cli.expect_seq(), 0, "AUDIT_REJOIN_INVALID_WORLD_BASELINE: a rejected world should not commit a new frame baseline");
+        assert_eq!(cli.my_index, 1, "a rejected world should not change the outgoing input index");
     }
 
     #[test]
-    #[ignore = "audit: takeover selects an undecodable cached snapshot by sequence alone"]
     fn audit_takeover_rejects_undecodable_cached_snapshot() {
-        use game_core::world_ser::{snapshot_from_bytes, world_to_bytes};
+        use game_core::world_ser::snapshot_from_bytes;
         let (own, cached) = repeated_death_snapshot_pair();
-        let (mut current_world, _) = snapshot_from_bytes(&own.0).unwrap();
-        let old_world = world_to_bytes(&current_world);
         assert!(cached.1 > own.1);
         let (mut old_host, ct) = pair();
         let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
@@ -2936,13 +3142,10 @@ mod tests {
         old_host.send_to(&Packet::Snapshot { world_bytes: cached.0.clone(), seq: cached.1, your_index: 0xff }.encode(), &host_peer).unwrap();
         cli.pump_frames(&mut rcv).unwrap();
         assert_eq!(cli.cached_snapshot(), Some(cached.clone()));
-        // Mirror steam_do_takeover's selection and conditional world replacement.
-        let effective = newer_snapshot(cli.cached_snapshot(), Some(own.clone())).unwrap();
-        assert_eq!(effective.1, cached.1);
-        if let Some((restored, _)) = snapshot_from_bytes(&effective.0) { current_world = restored; }
-        assert_eq!(world_to_bytes(&current_world), old_world);
-        let host = HostLockstep::takeover(cli, 1, 3, vec![0, 2], vec![None, None], vec![true, true], vec![None, None], Some(effective));
-        assert_eq!(host.next_seq(), cached.1);
+        assert!(cli.take_takeover_world().is_none());
+        let host = HostLockstep::takeover(cli, 1, 3, vec![0, 2], vec![None, None], vec![true, true], vec![None, None], Some(own.clone()));
+        assert_eq!(host.next_seq(), own.1);
+        assert_eq!(host.current_snapshot(), Some(&own));
         assert!(snapshot_from_bytes(&host.current_snapshot().unwrap().0).is_some(), "AUDIT_TAKEOVER_INVALID_SNAPSHOT: takeover must not adopt an undecodable baseline");
     }
 
@@ -3580,7 +3783,7 @@ mod tests {
         host.set_client_identities(&[Some(55502)]);
         let mut cli = ClientLockstep::new(ct, 1, Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000))));
         let mut rcv = [0u8; 16384];
-        // 先建立联系，并让 host 消费一次输入（之后 latest_input 为 None，idle 才会开始累积）
+        // 先建立联系，并让 host 消费一次输入（之后没有待取输入，idle 才会开始累积）
         cli.send_room_state(false, false, &encode_input(1)).unwrap();
         host.poll(&mut rcv);
         host.set_local_input(Some(vec![9]));

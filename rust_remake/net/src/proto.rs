@@ -87,11 +87,11 @@ pub enum Packet {
     ReqFrame { seq: u64 },
     /// client→host：上报本玩家最终配置快照（编码后的 `game_core::progress::PlayerConfig` 字节）。
     /// 学习阶段结束/就绪时发送。
-    PlayerCfg { index: u8, bytes: Vec<u8> },
+    PlayerCfg { index: u8, round: u32, bytes: Vec<u8> },
     /// host→所有端：广播下一局所有玩家的完整配置快照（各端据此确定性初始化下一局）。
     /// `participants`=本局参与玩家的【原 index】有序列表（host=0 在首；new/本局 index = 在列表中的位置），
     /// 供各端把参与玩家收缩成连续 0..P-1 并知道自身 new index（不满员时对齐角色数量）。
-    PlayerCfgAll { entries: Vec<(u8, Vec<u8>)>, participants: Vec<u8> },
+    PlayerCfgAll { round: u32, entries: Vec<(u8, Vec<u8>)>, participants: Vec<u8> },
     /// client→host：请求重连，附本端稳定身份（Steam=SteamID；局域网=握手时登记的身份）
     /// 与已知的最后 seq（校验用）。host 按身份找回槽位，而非只靠来源端点。
     ReconnectReq { identity: u64, last_known_seq: u64 },
@@ -126,6 +126,17 @@ pub enum Packet {
     PauseState { paused: bool, by: u64, resume_in: u16, present: u8, total: u8, remaining: Vec<(u64, u8)> },
     /// 主动离场广播（见 `TAG_LEAVE`）。
     Leave { identity: u64 },
+}
+
+// Round zero preserves the existing LAN wire encoding. Scoped Steam games
+// send a nonzero round on both the upload and the authoritative broadcast.
+fn cfg_round(trailing: &[u8]) -> Option<u32> {
+    if trailing.is_empty() {
+        Some(0)
+    } else {
+        let round = u32::from_be_bytes(trailing.try_into().ok()?);
+        (round != 0).then_some(round)
+    }
 }
 
 impl Packet {
@@ -173,15 +184,18 @@ impl Packet {
                 v.extend_from_slice(&seq.to_be_bytes());
                 v
             }
-            Packet::PlayerCfg { index, bytes } => {
+            Packet::PlayerCfg { index, round, bytes } => {
                 let mut v = Vec::with_capacity(1 + 1 + 2 + bytes.len());
                 v.push(TAG_SKILL);
                 v.push(*index);
                 v.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                 v.extend_from_slice(bytes);
+                if *round != 0 {
+                    v.extend_from_slice(&round.to_be_bytes());
+                }
                 v
             }
-            Packet::PlayerCfgAll { entries, participants } => {
+            Packet::PlayerCfgAll { round, entries, participants } => {
                 let mut v = Vec::with_capacity(1 + 2 + participants.len() + 2 + entries.iter().map(|(_, b)| 1 + 2 + b.len()).sum::<usize>());
                 v.push(TAG_SKILL_ALL);
                 // 顺序：participants(count u16 + 逐 u8)，再 entries。
@@ -192,6 +206,9 @@ impl Packet {
                     v.push(*idx);
                     v.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                     v.extend_from_slice(bytes);
+                }
+                if *round != 0 {
+                    v.extend_from_slice(&round.to_be_bytes());
                 }
                 v
             }
@@ -355,7 +372,8 @@ impl Packet {
                 if end > buf.len() {
                     return None;
                 }
-                Some(Packet::PlayerCfg { index, bytes: buf[4..end].to_vec() })
+                let round = cfg_round(&buf[end..])?;
+                Some(Packet::PlayerCfg { index, round, bytes: buf[4..end].to_vec() })
             }
             TAG_SKILL_ALL if buf.len() >= 3 => {
                 // 顺序：participants(count u16 + 逐 u8)，再 entries。
@@ -385,7 +403,8 @@ impl Packet {
                     entries.push((idx, buf[pos..pos + len].to_vec()));
                     pos += len;
                 }
-                Some(Packet::PlayerCfgAll { entries, participants })
+                let round = cfg_round(&buf[pos..])?;
+                Some(Packet::PlayerCfgAll { round, entries, participants })
             }
             TAG_SNAPSHOT if buf.len() >= 14 => {
                 let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
@@ -544,8 +563,9 @@ mod tests {
                 entries: vec![(0, vec![9; 4]), (1, vec![8]), (2, vec![7, 7])],
             },
             Packet::ReqFrame { seq: 41 },
-            Packet::PlayerCfg { index: 2, bytes: vec![1, 2, 3, 4] },
+            Packet::PlayerCfg { index: 2, round: 1, bytes: vec![1, 2, 3, 4] },
             Packet::PlayerCfgAll {
+                round: 2,
                 entries: vec![(0, vec![10, 20]), (1, vec![30]), (2, vec![])],
                 participants: vec![0, 1, 2, 3],
             },

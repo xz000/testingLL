@@ -874,7 +874,9 @@ impl MatchState {
     /// 化身模式计分（098c L12055：Ln += 本轮伤害/20，B3）。
     pub fn register_damage_score(&mut self, player_id: u32, damage: f64) {
         if let Some(p) = self.profiles.iter_mut().find(|pr| pr.player_id == player_id) {
-            p.score += (damage / 20.0) as u32;
+            if self.config.game_mode == 3 {
+                p.score += (damage / 20.0) as u32;
+            }
             // 098c `Rn[i]`：本回合伤害累计（回合结算判"最高伤害"，见 `finish_round`）。
             p.damage_this_round += damage;
         }

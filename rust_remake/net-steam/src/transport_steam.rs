@@ -13,7 +13,7 @@
 //!   真机日志显示 sockets 连接 ESTABLISHED 后又 DISCONNECTED、反复断连重连——因为 sockets 需要你自己
 //!   维护 listen/accept/connect + 连接状态，极易在握手/回调解耦处出错或随网络波动断掉。messages 接口
 //!   隐式管理会话、`k_nSteamNetworkingSend_AutoRestartBrokenSession` 断后自动重启，天然消除此类卡点。
-//! 可靠语义：RELIABLE 消息只要 send 成功就保证送达（同 host 同 channel 有序恰好一次）；会话尚未建立时
+//! 可靠语义：send 成功只代表 SDK 接受或本地入队，应用层仍须用应答与超时确认送达；会话尚未建立时
 //!   send 会返回错误——所以配合一个补发队列（`pending_sends`），失败不丢、会话建立后自动补发。
 
 use net::transport::{Peer, Transport};
@@ -23,10 +23,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::session::JoinRequest;
+#[path = "steam_diagnostics.rs"]
+pub mod diagnostics;
+
+fn record_session_event(queue: &Arc<Mutex<VecDeque<String>>>, event: String) {
+    let mut queue = queue.lock().unwrap();
+    if queue.len() >= 256 { queue.pop_front(); }
+    queue.push_back(event);
+}
 
 /// Steam 消息传输：持有已初始化 Client。
 pub struct SteamTransport {
     client: steamworks::Client,
+    lobby_scope: Option<u64>,
+    diagnostic_events: diagnostics::Events,
+    /// Bounded diagnostic callback history; does not consume network messages.
+    session_events: Arc<Mutex<VecDeque<String>>>,
     /// 本端与 **Steam 服务器**的连接是否在线（`SteamServersConnected/Disconnected` 回调维护）。
     /// 用于“自己掉线”判定（区别于“对方掉线”）：离线时不据空的成员表/停帧误判。
     servers_online: Arc<AtomicBool>,
@@ -36,7 +48,7 @@ pub struct SteamTransport {
     /// 已注册的 Steam 回调句柄（`CallbackHandle` 被 drop 即注销，故必须持有）。
     callback_handles: Vec<steamworks::CallbackHandle>,
     /// 可靠发送补发队列：`send_to` 因「会话尚未建立 / 暂不可发」而失败时，不丢包而是入队，
-    /// 待会话可用后在 `flush_pending` 里按序重发（RELIABLE send 成功即保证送达）。
+    /// 待会话可用后在 `flush_pending` 里按序重发；发送成功不证明对方已收到。
     /// 键=peer SteamID；值=按发送顺序的待发消息。
     pending_sends: HashMap<u64, VecDeque<Vec<u8>>>,
     /// 诊断：本运输已打的 send 失败日志数（节流，避免刷屏）。
@@ -94,23 +106,25 @@ impl SteamTransport {
     pub fn init(app_id: u32, _virtual_port: i32) -> io::Result<SteamTransport> {
         let client = steamworks::Client::init_app(app_id).map_err(|e| {
             io::Error::other(format!(
-                "Steam init failed: 请确认 Steam 客户端在运行且已登录、AppID({app_id}) 有效。({e})"
+                "Steam init failed: 请确认 Steam 客户端在运行且已登录、AppID({app_id}) 有效。({e:?})"
             ))
         })?;
         // 自动接受所有入站会话（SendMessageToUser 会隐式建会话；对端需 accept，否则消息进不来）。
-        client.networking_messages().session_request_callback(|req| {
-            req.accept();
+        let session_events = Arc::new(Mutex::new(VecDeque::new()));
+        let requests = session_events.clone();
+        client.networking_messages().session_request_callback(move |req| {
+            let remote = req.remote().debug_string();
+            record_session_event(&requests, format!("request remote={remote}"));
+            let accepted = req.accept();
+            record_session_event(&requests, format!("accept remote={remote} result={accepted}"));
         });
-        // 会话失败/对端关闭时打日志（含 end_reason/state，定位为何连不上；实际由 AutoRestartBrokenSession 自动重启）。
-        client.networking_messages().session_failed_callback(|info| {
-            let reason = info.end_reason();
-            let state = info.state().ok();
-            let remote = info.identity_remote().map(|i| i.debug_string()).unwrap_or_else(|| "?".into());
-            eprintln!("[steam-p2p] networking session failed: state={state:?} end_reason={reason:?} remote={remote}");
-        });
+        let diagnostic_events = Arc::new(Mutex::new(VecDeque::new()));
+        let failure_handle = diagnostics::install_failure(&client, session_events.clone(), diagnostic_events.clone());
         Ok(SteamTransport {
             client,
-            callback_handles: Vec::new(),
+            session_events,
+            callback_handles: vec![failure_handle],
+            diagnostic_events,
             servers_online: Arc::new(AtomicBool::new(true)),
             lobby_refresh_requested: Arc::new(AtomicBool::new(false)),
             pending_sends: HashMap::new(),
@@ -121,6 +135,7 @@ impl SteamTransport {
             recv_tag_skill: 0,
             recv_tag_room: 0,
             recv_queue: VecDeque::new(),
+            lobby_scope: None,
             join_requests: Arc::new(Mutex::new(VecDeque::new())),
             lobby_data_updates: Arc::new(Mutex::new(VecDeque::new())),
         })
@@ -136,30 +151,26 @@ impl SteamTransport {
         self.lobby_data_updates.clone()
     }
 
-    /// E2：复用 transport 回菜单时清掉「上一局的在途残包 / 待补发队列」。
+    /// E2：复用 transport 回菜单时清掉本 transport 已接收的缓冲和待补发队列。
     /// 为何必要：残留 `Frame` 会被下一局的 `ClientLockstep` 当成 `seq >= expect_seq` 插入 `pending`，
     /// 若下一局打得足够长（`expect_seq` 涨到那个陈旧 seq）就会被当成真帧消费 → 潜在 desync。
     /// 待补发队列同理（避免把上一局的输入/帧发给新一局的 peer）。
+    /// 这里只清理本地队列；不排空 Steam SDK 内尚未读取的消息，也不能撤回已提交给 SDK 的消息。
     pub fn reset_inflight(&mut self) {
         self.recv_queue.clear();
         self.pending_sends.clear();
     }
 
+    pub(crate) fn set_lobby_scope(&mut self, lobby: Option<u64>) {
+        if self.lobby_scope != lobby {
+            self.reset_inflight();
+            self.lobby_scope = lobby;
+        }
+    }
+
     /// 注册 `SteamServersConnected/Disconnected` 回调（维护 `servers_online`）。初始化后调用一次。
     pub fn register_server_callbacks(&mut self) {
-        let flag = self.servers_online.clone();
-        self.register_callback(move |_cb: steamworks::SteamServersDisconnected| {
-            flag.store(false, Ordering::Relaxed);
-            eprintln!("[steam] SteamServersDisconnected → 本地与 Steam 服务器断连");
-        });
-        let flag2 = self.servers_online.clone();
-        let refresh = self.lobby_refresh_requested.clone();
-        self.register_callback(move |_cb: steamworks::SteamServersConnected| {
-            flag2.store(true, Ordering::Relaxed);
-            // 重连后置位：上层会调 `RequestLobbyData` 刷新大厅状态（补离线期间错过的推送）。
-            refresh.store(true, Ordering::Relaxed);
-            eprintln!("[steam] SteamServersConnected → 本地与 Steam 服务器恢复连接");
-        });
+        diagnostics::install_backend(self);
         // 诊断：把每次 `LobbyEnter` 的**响应码**打出来。
         // 安全层的 `join_lobby` 只回 `Err(())`，吞掉了具体原因；而“房间还有空位却加入被拒”
         // 常见于速率限制（`RatelimitExceeded`）或名额未释放（`Full`），必须靠这个区分。
@@ -198,6 +209,16 @@ impl SteamTransport {
         self.client.run_callbacks();
     }
 
+    /// Diagnostic events only. The sole SDK message receive path remains recv_from.
+    pub fn drain_session_events(&self) -> Vec<String> {
+        self.session_events.lock().unwrap().drain(..).collect()
+    }
+
+    /// Passive, bounded diagnostics. No message queue reads or session changes.
+    pub fn drain_diagnostic_events(&self) -> Vec<diagnostics::DiagnosticEvent> {
+        self.diagnostic_events.lock().unwrap().drain(..).collect()
+    }
+
     /// 本机 SteamID（u64）。
     pub fn steam_id(&self) -> u64 {
         self.client.user().steam_id().raw()
@@ -208,14 +229,15 @@ impl SteamTransport {
         use steamworks::networking_types::{NetworkingIdentity, SendFlags};
         let flags = SendFlags::RELIABLE_NO_NAGLE | SendFlags::AUTO_RESTART_BROKEN_SESSION;
         let identity = NetworkingIdentity::new_steam_id(steamworks::SteamId::from_raw(id));
-        self.client
+        let result = self.client
             .networking_messages()
-            .send_message_to_user(identity, flags, data, 0)
-            .is_ok()
+            .send_message_to_user(identity, flags, data, 0);
+        record_session_event(&self.session_events, format!("sdk_send peer={id} bytes={} result={result:?}", data.len()));
+        result.is_ok()
     }
 
     /// 把可靠补发队列里、且会话当前可发（send 成功）的消息按序补发。
-    /// 用 AUTO_RESTART_BROKEN_SESSION 后无需自行判断“已建立”——send 成功即送达；失败则留在队首等下一帧。
+    /// 用 AUTO_RESTART_BROKEN_SESSION 后无需自行判断“已建立”——send 成功不等于对端已收到；失败则留在队首等下一帧。
     ///
     /// 注（E1）：这里**不再** `run_callbacks()` —— 回调泵由 `update` 顶部统一每帧一次（`main.rs:6924`）。
     /// 原先在这里（以及 `recv_messages_into_queue`）也泵，导致“**在收/发路径中间分发 SDK 回调**”
@@ -262,12 +284,15 @@ impl SteamTransport {
         let msgs = self.client.networking_messages().receive_messages_on_channel(0, batch);
         for m in msgs {
             self.recv_msgs += 1;
-            if let Some(sid) = m.identity_peer().steam_id() {
+            if let (Some(sid), Some(data)) = (
+                m.identity_peer().steam_id(),
+                lobby_payload(self.lobby_scope, m.data()),
+            ) {
                 // 诊断（本轮加）：快照到达时机/大小 —— 用于判定“~1s 一卡”是否与快照包相关。
-                if m.data().first() == Some(&10) {
-                    eprintln!("[steam-p2p] recv Snapshot {} bytes from {}", m.data().len(), sid.raw());
+                if data.first() == Some(&10) {
+                    eprintln!("[steam-p2p] recv Snapshot {} bytes from {}", data.len(), sid.raw());
                 }
-                self.recv_queue.push_back((sid.raw(), m.data().to_vec()));
+                self.recv_queue.push_back((sid.raw(), data.to_vec()));
             }
         }
     }
@@ -468,6 +493,24 @@ impl SteamTransport {
     }
 }
 
+const LOBBY_HEADER: &[u8; 4] = b"LLM\x01";
+
+fn lobby_packet(lobby: u64, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(12 + payload.len());
+    packet.extend_from_slice(LOBBY_HEADER);
+    packet.extend_from_slice(&lobby.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn lobby_payload(scope: Option<u64>, wire: &[u8]) -> Option<&[u8]> {
+    match (scope, wire.strip_prefix(LOBBY_HEADER)) {
+        (Some(lobby), Some(rest)) => rest.strip_prefix(lobby.to_be_bytes().as_slice()),
+        (None, None) => Some(wire),
+        _ => None,
+    }
+}
+
 impl Transport for SteamTransport {
     /// 传输收发统计（诊断，判定包是否直发/入队/被收）：`(direct_sends, queued_sends, recv_msgs)`。
     fn send_stats(&self) -> (u64, u64, u64) {
@@ -484,14 +527,21 @@ impl Transport for SteamTransport {
         self.flush_pending();
         match peer {
             Peer::Steam { id, .. } => {
+                let packet;
+                let wire = if let Some(lobby) = self.lobby_scope {
+                    packet = lobby_packet(lobby, buf);
+                    packet.as_slice()
+                } else {
+                    buf
+                };
                 // 若该 peer 还有未补发成功的历史可靠消息，此刻直接发新 buf 会乱序（RELIABLE 有序）；
                 // 统一追加到队尾，让 flush 按 FIFO 顺序发出。
                 if self.pending_sends.get(id).is_some_and(|q| !q.is_empty()) {
                     self.queued_sends += 1;
-                    self.push_pending(*id, buf);
+                    self.push_pending(*id, wire);
                     return Ok(buf.len());
                 }
-                match self.send_reliable(*id, buf) {
+                match self.send_reliable(*id, wire) {
                     true => {
                         self.direct_sends += 1;
                         Ok(buf.len())
@@ -503,7 +553,7 @@ impl Transport for SteamTransport {
                             eprintln!("[steam-p2p] send_to {id}: not sendable yet (session establishing?) -> queued for re-send");
                         }
                         self.queued_sends += 1;
-                        self.push_pending(*id, buf);
+                        self.push_pending(*id, wire);
                         Ok(buf.len())
                     }
                 }
@@ -552,6 +602,22 @@ impl Transport for SteamTransport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn steam_lobby_scope_discards_old_seq_zero_before_dispatch() {
+        use super::{lobby_packet, lobby_payload};
+        use net::Packet;
+        let old = Packet::Frame { seq: 0, entries: vec![(1, vec![1])] };
+        let fresh = Packet::Frame { seq: 0, entries: vec![(1, vec![2])] };
+        let old = lobby_packet(11, &old.encode());
+        let new = lobby_packet(22, &fresh.encode());
+        assert!(lobby_payload(Some(22), &old).is_none());
+        assert!(lobby_payload(None, &old).is_none()); // Session adopted by menu.
+        assert!(lobby_payload(Some(22), &fresh.encode()).is_none());
+        assert_eq!(Packet::decode(lobby_payload(Some(22), &new).unwrap()).unwrap().encode(), fresh.encode());
+        // A change of authority *within* Lobby 22 does not alter the transport scope.
+        let takeover = Packet::Takeover { seq: 5, participants: vec![200] }.encode();
+        assert_eq!(lobby_payload(Some(22), &lobby_packet(22, &takeover)), Some(takeover.as_slice()));
+    }
     use super::*;
 
     #[test]

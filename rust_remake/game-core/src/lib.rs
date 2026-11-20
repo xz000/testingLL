@@ -124,4 +124,7 @@ pub fn version() -> &'static str {
 /// 速度/位置复用现有普通地面/冰面移动模型（地形自然区分）。
 /// v69（2026-10-17）：**冷却按技能等级/形态**——`Caster::begin_cooldown` 改取 `stats_at(level).cooldown`（原固定 growth.cooldown_base），
 /// 修“购买菜单冷却变短但对局不变”。
-pub const PROTOCOL_VERSION: u32 = 69;
+// Steam FFA commits the round at the terminal simulation frame starting in v70.
+// v71 aligns FFA settlement. v72 scopes Steam game traffic to its Lobby and
+// tags configuration uploads and broadcasts with their target round.
+pub const PROTOCOL_VERSION: u32 = 72;

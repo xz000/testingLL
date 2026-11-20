@@ -665,7 +665,8 @@ impl SteamSession {
     pub fn adopt(mut transport: SteamTransport) -> SteamSession {
         let join_requests = transport.join_requests();
         let lobby_data_updates = transport.lobby_data_updates();
-        // 清掉上一局的在途残包/待补发队列（防污染下一局，见 `reset_inflight` 注释）。
+        // SDK 内尚未读取的旧包由 transport 的房号过滤。
+        transport.set_lobby_scope(None);
         transport.reset_inflight();
         SteamSession {
             transport,
@@ -1173,9 +1174,11 @@ impl SteamSession {
         self.table = Some(LobbyPlayerTable::new(SteamID(host_id), members));
     }
 
-    /// 在 messages 接口下为“无”需额外准备：`SendMessageToUser` 会隐式建立会话、`AutoRestartBrokenSession`
-    /// 断后自动重启，收发直接按 SteamID 走，无需 listen/connect。保留此空操作以兼容旧调用点。
+    /// Bind game messages to the joined Lobby. Transport ownership changes
+    /// during migration retain the same scope; creating a new Lobby replaces it.
     pub fn prepare_transport(&mut self) -> io::Result<()> {
+        let lobby = self.lobby.ok_or_else(|| io::Error::other("no Steam Lobby for game transport"))?;
+        self.transport.set_lobby_scope(Some(lobby.raw()));
         Ok(())
     }
 

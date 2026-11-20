@@ -21,14 +21,52 @@
 
 use super::*;
 
-/// 快照的 `meta.phase` 是否 = `Learning`（用于“拒绝迟到的更早阶段快照”）。解码失败 → false。
-/// 只解 meta（跳过长 world 字节）：本函数在**迁移期间每帧**被调用，不为此反序列化整个 World。
-#[cfg_attr(not(feature = "steam"), allow(dead_code))]
-fn snapshot_phase_is_learning(world_bytes: &[u8]) -> bool {
-    matches!(
-        game_core::world_ser::snapshot_meta_from_bytes(world_bytes).map(|m| m.phase),
-        Some(game_core::meta::MatchPhase::Learning)
-    )
+#[cfg(any(feature = "steam", test))]
+fn accepts_same_host_recovery(
+    current: &MatchState,
+    current_seq: u64,
+    world: &World,
+    restored: &MatchState,
+    seq: u64,
+) -> bool {
+    if current.phase != MatchPhase::Fighting || restored.phase != MatchPhase::Learning {
+        return true;
+    }
+    // A client that missed the FFA terminal frame can recover from an already
+    // settled World. A first-shop or previous-round snapshot cannot move it back.
+    seq > current_seq
+        && restored.round >= current.round
+        && !restored.is_first_config()
+        && restored.round_placements.len() >= restored.round as usize
+        && uses_steam_ffa_boundary(true, world, restored)
+        && world.round_over()
+}
+
+#[cfg(any(feature = "steam", test))]
+fn preserve_local_learning_config(
+    current: &MatchState,
+    current_seq: u64,
+    current_slot: u8,
+    recovery: &mut net::lockstep::RejoinedWorld,
+) {
+    let restored = &mut recovery.meta;
+    if current_seq != recovery.seq
+        || current_slot != recovery.index
+        || current.phase != MatchPhase::Learning
+        || restored.phase != MatchPhase::Learning
+        || current.round != restored.round
+        || current.is_first_config() != restored.is_first_config()
+    {
+        return;
+    }
+    let id = u32::from(current_slot);
+    let Some(local) = current.profiles.iter().find(|profile| profile.player_id == id) else { return; };
+    let Some(profile) = restored.profiles.iter_mut().find(|profile| profile.player_id == id) else { return; };
+    // Learning purchases are made by the slot owner. Preserve that slot's
+    // newest local config and keep the authoritative snapshot's team and stats.
+    let mut config = game_core::progress::PlayerConfig::from_profile(local);
+    config.team = profile.team;
+    config.apply_to(profile);
 }
 
 /// R3'：确定性选举新 host = Steam 仲裁的当前 `lobby_owner`（`owner`），全员从后端读到同一值。
@@ -82,7 +120,7 @@ impl Game {
     ///  A) 探测 host 是否还在：发 `ReconnectReq` 等 Snapshot 应答；收到则（host 还在）恢复对局；超时则判定 host 掉线。
     ///  B) 判定 host 掉线后：用 `steam_participants`（排除旧 host、SteamID 最小者）确定性选举同一新 host。
     ///     - 本端是新 host → `steam_do_takeover`（ClientLockstep 转 HostLockstep，广播 Takeover+Snapshot 接管）。
-    ///     - 本端不是 → 等待新 host 的 `Takeover`，收到后重定向 + 用其快照重建 + `apply_resync` 对齐续打。
+    ///     - 本端不是 → 向新 host 请求定向快照及匹配的 Resync。
     #[cfg(feature = "steam")]
     pub(crate) fn poll_steam_migration(
         &mut self,
@@ -106,7 +144,7 @@ impl Game {
             // 表现为“显示重连、操作无反应，但输入仍上行到 host（host 用 held 输入让角色继续动）”。
             // 本端在阶段 A 每 ~0.25s 重发 ReconnectReq，host 会回 Snapshot（限速≤0.5s）；
             // 且 host 还有周期快照广播——取定向 Snapshot，取到即恢复。
-            if self.finish_migration_with_snapshot(&mut cli, rcv, old_host, now, "resume") {
+            if self.finish_migration_with_snapshot(&mut cli, rcv, old_host, now, false) {
                 return Ok(Some(cli));
             }
             if self.steam_migrate_ticks >= MIGRATE_PROBE_TICKS {
@@ -137,6 +175,7 @@ impl Game {
                     // 就会变成“给自己发 supersede 通知” → Steam 自会话疯狂断言/会话失败（真机 2026-10-17 坐实）。
                     if new_host_id != self.steam_my_id {
                         cli.retarget_host(net::transport::Peer::Steam { id: new_host_id, conn: None });
+                        self.steam_last_sent_cfg.clear();
                     }
                     // S6：进入阶段 B 重新计时，使 MIGRATE_BAIL_TICKS 的“接管窗口”名副其实。
                     self.steam_migrate_ticks = 0;
@@ -159,13 +198,13 @@ impl Game {
             }
             return Ok(Some(cli));
         }
-        // —— 阶段 B：已决定新 host。我是新 host → 接管（消费 cli）；否则等 Takeover。
-        // S3：阶段 B 超时保护——已选出新 host 却迟迟收不到 Takeover（如新 host 也掉线）→ 放弃迁移，
+        // —— 阶段 B：已决定新 host。本端接管，或向新 host 请求恢复基线。
+        // S3：阶段 B 超时保护——新 host 迟迟未提供可用快照时放弃迁移，
         // 退回主菜单，避免永久冻结在「已冻结世界」状态。阈值远大于探测超时，给足重连窗口。
         const MIGRATE_BAIL_TICKS: u64 = 600;
         if self.steam_migrate_ticks >= MIGRATE_BAIL_TICKS {
             eprintln!(
-                "[steam-client] migration Phase-B STALL: 收不到新 host 的 Takeover（{MIGRATE_BAIL_TICKS} 帧），放弃并退回主菜单"
+                "[steam-client] migration Phase-B STALL: 收不到新 host 的有效恢复基线（{MIGRATE_BAIL_TICKS} 帧），放弃并退回主菜单"
             );
             // 迁移迟迟收不到 Takeover：保留会话（可重试归队）。
             self.reset_to_main_menu(true);
@@ -182,58 +221,18 @@ impl Game {
             return Ok(Some(cli)); // existing bounded migration timeout still applies
         }
         if self.steam_new_host_id == self.steam_my_id {
-            self.steam_do_takeover(cli, rcv)?;
+            self.steam_do_takeover(cli)?;
             Ok(None)
         } else {
-            // F3'：只认「我们选出的新宿主 X」的交接信息，并**主动定向探测**（不等广播）。
-            // 背景（真机 2026-10-16）：旧实现不限来源，结果把**缓存里**学习期旧宿主 B 的 `Takeover`
-            // 当成了权威 → `retarget_host(B)` + `set_start_seq(0)` → 白白绕了 ~5.5s（且被新宿主误掉线）。
+            // F3'：主动向 Steam 认可的继任房主请求定向快照。
             let want = cli.host_peer(); // 阶段 A→B 交界已早 retarget 到 X
             if self.steam_migrate_ticks % RECONNECT_REQ_EVERY == 0 {
                 let _ = cli.send_reconnect_req(self.steam_my_id);
             }
-            // (1) 首选：X 对 `ReconnectReq` 的**定向 `Snapshot` 应答**（带 `your_index`）→ 重建 world + 恢复。
-            //     这条路不依赖“广播是否被收到”，也不再需要 Takeover 来告知“谁是房主”。
-            if self.finish_migration_with_snapshot(&mut cli, rcv, want, now, "resume-new-host") {
-                return Ok(Some(cli));
-            }
-            // (2) 兜底：X 广播的 `Takeover`（带接管基线 seq）+ 紧随的 Snapshot。**来源必须 == X**。
-            let takeover = cli
-                .take_latest_takeover()
-                .filter(|(from, seq, participants)| *from == want && net::lockstep::takeover_payload_valid(*from, *seq, participants))
-                .or_else(|| {
-                    cli.recv_takeover(rcv)
-                        .ok()
-                        .flatten()
-                        .filter(|(from, seq, participants)| *from == want && net::lockstep::takeover_payload_valid(*from, *seq, participants))
-                });
-            if let Some((from, seq, online)) = takeover {
-                // 收到新 host 的 Takeover → 重定向 + 用其快照重建 + 对齐续打；并同步更新在线参与集。
-                self.steam_online = online; // 排除掉线 host 后的在线参与集（供下一次迁移选举）
-                cli.retarget_host(from);
-                // S7：用 Takeover 携带的基线 seq 把本端期望帧对齐到新 host（接管基线），
-                // 避免各端因帧序不一致在接管后卡在缺口处反复请求重传（包括无缓存快照的早期接管）。
-                cli.set_start_seq(seq);
-                if let Ok(Some((wb, _, _))) = cli.recv_snapshot(rcv) {
-                    // 同样：不要把已进对局的本端用一份学习期快照打回去。
-                    if !(snapshot_phase_is_learning(&wb)
-                        && self.meta.phase == game_core::meta::MatchPhase::Fighting)
-                    {
-                        self.apply_snapshot_world(&wb);
-                        self.log_migration_consistency("migrated");
-                    }
-                }
-                cli.apply_resync(rcv).ok();
-                self.steam_migrating = false;
-                self.steam_migrate_ticks = 0;
-                self.steam_new_host_id = 0;
-                // 迁移结束（重定向到新 host）＝“刚收到新 host 的 Takeover”——同样**两本账一起复位**。
-                self.steam_note_host_alive(now);
-                eprintln!("[steam-client] migrated to new host (seq={seq}), resuming lockstep");
-                Ok(Some(cli))
-            } else {
-                Ok(Some(cli))
-            }
+            // Steam Lobby ownership authorizes X. A Takeover notice alone
+            // cannot install a World or change the client's frame baseline.
+            self.finish_migration_with_snapshot(&mut cli, rcv, want, now, true);
+            Ok(Some(cli))
         }
     }
 
@@ -248,35 +247,30 @@ impl Game {
         rcv: &mut [u8],
         want: net::transport::Peer,
         now: f64,
-        tag: &str,
+        migrated: bool,
     ) -> bool {
-        let mut got: Option<(Vec<u8>, u64, u8)> = None;
-        // Typed access preserves configuration, frames, Resync and Takeover in
-        // ClientLockstep's common inbox even while migration waits for a snapshot.
-        while let Ok(Some((world_bytes, seq, your_index))) = cli.recv_snapshot(rcv) {
-            if cli.host_peer() != want || your_index == 0xFF {
-                continue;
-            }
-            if snapshot_phase_is_learning(&world_bytes)
-                && self.meta.phase == game_core::meta::MatchPhase::Fighting
-            {
-                continue;
-            }
-            got = Some((world_bytes, seq, your_index));
-            break;
+        if cli.host_peer() != want {
+            return false;
         }
-        let Some((world_bytes, seq, your_index)) = got else {
+        let previous_seq = cli.expect_seq();
+        let Ok(Some(mut rejoin)) = cli.recv_rejoined_world_if(rcv, |world, meta, seq| {
+            migrated || accepts_same_host_recovery(&self.meta, previous_seq, world, meta, seq)
+        }) else {
             return false;
         };
-        cli.apply_resync(rcv).ok();
-        if self.apply_snapshot_world(&world_bytes) {
-            cli.set_my_index(your_index);
-            self.steam_my_index = your_index;
-            // E2：只有"首局配置"才是 pre_game_config（=配置同步的 stage_first，会重建世界！）。
-            self.pre_game_config = self.meta.is_first_config();
-            eprintln!("[steam-client] host alive, resumed from snapshot seq={seq} ({tag})");
-            self.log_migration_consistency(tag);
+        if migrated {
+            preserve_local_learning_config(&self.meta, previous_seq, self.steam_my_index, &mut rejoin);
         }
+        let seq = rejoin.seq;
+        self.install_rejoined_world(rejoin);
+        if migrated {
+            if let Some(online) = cli.take_online_participants() {
+                self.steam_online = online;
+            }
+        }
+        let tag = if migrated { "resume-new-host" } else { "resume" };
+        eprintln!("[steam-client] host alive, resumed from snapshot seq={seq} ({tag})");
+        self.log_migration_consistency(tag);
         self.steam_migrating = false;
         self.steam_migrate_ticks = 0;
         self.steam_new_host_id = 0;
@@ -290,25 +284,26 @@ impl Game {
     /// 用**原始** `steam_participants` 定位 world index（对局开始时确定、迁移不变）与掉线旧 host 的 index；
     /// 用 `steam_online`（排除掉线 host）作为选举/广播的新在线集，保证下一次迁移仍能正确选新 host。
     #[cfg(feature = "steam")]
-    pub(crate) fn steam_do_takeover(&mut self, cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>, _rcv: &mut [u8]) -> GameResult {
-        // 取本端缓存的快照重建 world（迁移基线）。
-        // S7：若原 host 在首个 `SNAPSHOT_EVERY` 周期前掉线（从未广播过快照），`cached_snapshot()` 为 None，
-        // 则用本端已回放的最新 world（self.world）+ 当前期望帧 seq 作为接管基线，保证仍能广播 Takeover + 快照接管。
-        // 本端自己的 World 基线（期望帧 seq）。
+    fn steam_do_takeover(&mut self, mut cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>) -> GameResult {
+        // Consume the cache once. HostLockstep cannot reselect it after
+        // the game and frame sequence have been bound to the same baseline.
+        let seq = if let Some(mut baseline) = cli.take_takeover_world() {
+            let seq = baseline.seq;
+            preserve_local_learning_config(&self.meta, cli.expect_seq(), self.steam_my_index, &mut baseline);
+            self.install_rejoined_world(baseline);
+            seq
+        } else {
+            self.clear_transient_input();
+            cli.expect_seq()
+        };
         let wb = game_core::world_ser::world_to_bytes(&self.world);
-        let own = (game_core::world_ser::pack_snapshot(&wb, &self.meta), cli.expect_seq());
-        let cached = cli.cached_snapshot();
-        // 取「本端 world」与「缓存快照」中 seq 更新的一份作为接管基线：
-        // 低频/无周期广播快照时，本端自己可能反而更新，用 max 避免无谓回滚到旧缓存。
-        let effective_snap: (Vec<u8>, u64) = net::lockstep::newer_snapshot(cached.clone(), Some(own))
-            .expect("own 基线必然存在");
+        let effective_snap = (game_core::world_ser::pack_snapshot(&wb, &self.meta), seq);
         // S2：接管前先记下旧 host 的 peer，接管后单发 `Takeover` 通知它已被取缔（防脑裂/孤儿 host 续产帧）。
         let old_host_peer = cli.host_peer();
         let old_host_id = match old_host_peer {
             net::transport::Peer::Steam { id, .. } => id,
             _ => 0,
         };
-        self.apply_snapshot_world(&effective_snap.0);
         // 修复：`steam_participants` 可能**短于真实对局人数**（学习期早于配置同步时靠大厅 roster 兜底，
         // 后加入者可能不在里面）→ 接管时构建的 `client_peers` 会漏掉在线端，对端收不到 `Takeover`/帧 →
         // Phase-B STALL。以「快照重建后的世界人数」为准，缺的槽位用 `steam_online` 里尚未出现的 id（升序）补齐。
@@ -377,6 +372,7 @@ impl Game {
         // ① 供 `HostLockstep::poll` 的自会话防御用（忽略“来自自己”的 Takeover）；
         // ② 供暂停额度列表 / 自暂停用。放在广播之前，保证第一帧就生效。
         host.set_local_identity(self.steam_my_id);
+        host.set_config_round(self.steam_config_round());
         // 广播 Takeover（带更新后的在线参与集）+ Snapshot（接管基线）给其余在线端。
         // S7：即便没有缓存快照也必广播（基线取自本端 world），否则其余端收不到 Takeover → 零 host。
         let seq = host.next_seq();
@@ -431,17 +427,13 @@ impl Game {
         }
     }
 
-    /// C1/R5b：用快照字节（含 world+meta）重建世界与对局状态；重连/迁移/归队共用。成功返回 true。
     #[cfg(feature = "steam")]
-    pub(crate) fn apply_snapshot_world(&mut self, world_bytes: &[u8]) -> bool {
-        if let Some((w, m)) = game_core::world_ser::snapshot_from_bytes(world_bytes) {
-            self.world = w;
-            self.meta = m;
-            self.clear_transient_input();
-            true
-        } else {
-            false
-        }
+    pub(crate) fn install_rejoined_world(&mut self, rejoin: net::lockstep::RejoinedWorld) {
+        self.world = rejoin.world;
+        self.meta = rejoin.meta;
+        self.steam_my_index = rejoin.index;
+        self.pre_game_config = self.meta.is_first_config();
+        self.clear_transient_input();
     }
 
     /// 清空本机临时的输入/目标残留（重连/迁移重建世界后用，避免把掉线期间的输入误带到接回后）。
@@ -454,6 +446,7 @@ impl Game {
         self.pending_shift_skill = None;
         self.pending_clear_signal = false;
         self.pending_stop_signal = false;
+        self.pending_phoenix_order = false;
     }
 
     /// 读取当前房间名与备注，host 从 matchmaking 读，无房间或非 host 时返回默认，返回二元组。
@@ -910,6 +903,48 @@ impl Game {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn learning_migration_keeps_local_purchase_and_other_players_authoritative_config() {
+        use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World};
+        use net::lockstep::RejoinedWorld;
+
+        let mut local = MatchState::new(MatchConfig { starting_gold: 100, ..Default::default() }, &[0, 1, 2], 8);
+        local.begin_first_round_config();
+        let mut old_host = local.clone();
+        assert!(local.profiles[1].buy_item(ItemId::Boots1));
+        assert!(old_host.profiles[2].buy_item(ItemId::Boots1));
+        old_host.profiles[1].score = 3;
+        old_host.profiles[1].team = 7;
+        let prepare = |seq| RejoinedWorld {
+            world: World::new(3, 42),
+            meta: old_host.clone(),
+            seq,
+            index: 1,
+        };
+        let mut same = prepare(40);
+        super::preserve_local_learning_config(&local, 40, 1, &mut same);
+        assert_eq!((same.meta.profiles[1].gold, same.meta.profiles[2].gold), (95, 95));
+        assert!(same.meta.profiles[1].items.contains(&ItemId::Boots1));
+        assert!(same.meta.profiles[2].items.contains(&ItemId::Boots1));
+        assert_eq!((same.meta.profiles[1].score, same.meta.profiles[1].team), (3, 7));
+
+        let mut other_frame = prepare(41);
+        super::preserve_local_learning_config(&local, 40, 1, &mut other_frame);
+        assert!(other_frame.meta.profiles[1].items.is_empty());
+        let mut other_round = prepare(40);
+        other_round.meta.round += 1;
+        super::preserve_local_learning_config(&local, 40, 1, &mut other_round);
+        assert!(other_round.meta.profiles[1].items.is_empty());
+
+        let mut after_first_round = prepare(40);
+        after_first_round.meta.finish_first_round_config();
+        after_first_round.meta.finish_round(vec![0, 1, 2]);
+        assert_eq!(after_first_round.meta.phase, game_core::meta::MatchPhase::Learning);
+        assert_eq!(after_first_round.meta.round, local.round);
+        super::preserve_local_learning_config(&local, 40, 1, &mut after_first_round);
+        assert!(after_first_round.meta.profiles[1].items.is_empty());
+    }
+
+    #[test]
     fn migration_authorization_requires_current_owner_not_merely_membership() {
         assert!(super::migration_owner_valid(200, 200, &[100, 200, 300]));
         assert!(!super::migration_owner_valid(300, 200, &[100, 200, 300]), "the selected member lost ownership");
@@ -918,6 +953,72 @@ mod tests {
         assert!(!super::migration_owner_valid(999, 999, &[100, 200, 300]), "a lobby owner outside the game participants cannot take over this game");
     }
     use super::elect_new_host;
+
+    #[test]
+    fn learning_snapshots_before_and_after_first_round_have_distinct_metadata() {
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
+        let world = World::new(3, 21);
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+        meta.begin_first_round_config();
+        let before = pack_snapshot(&world_to_bytes(&world), &meta);
+        assert!(meta.tick_learning(41.0));
+        assert_eq!((meta.round, meta.phase), (1, MatchPhase::Fighting));
+        meta.finish_round(vec![0, 1, 2]);
+        let after = pack_snapshot(&world_to_bytes(&world), &meta);
+        let (_, before_meta) = snapshot_from_bytes(&before).unwrap();
+        let (_, after_meta) = snapshot_from_bytes(&after).unwrap();
+        assert_eq!((before_meta.round, before_meta.phase), (after_meta.round, after_meta.phase));
+        assert!(before_meta.is_first_config());
+        assert!(!after_meta.is_first_config());
+        assert!(meta.tick_learning(41.0));
+        assert_eq!((meta.round, meta.phase), (2, MatchPhase::Fighting));
+        assert_eq!(after_meta.round + 1, meta.round);
+    }
+
+    #[test]
+    fn audit_current_learning_snapshot_can_recover_missing_final_frame() {
+        use game_core::fix::{Fix64, Vec2};
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::world::{PlayerInput, World};
+        use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
+        let mut world = World::new(3, 21);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+        world.players[2].pos = Vec2::new(Fix64::from_num(-1800), Fix64::ZERO);
+        world.players[1].hp = Fix64::from_num(0.05);
+        world.players[2].hp = Fix64::from_num(0.05);
+        let client_world = world.clone();
+        let client_meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+        let mut host_meta = client_meta.clone();
+        world.step(vec![PlayerInput::default(); 3], Fix64::from_num(1.0 / 60.0));
+        assert!(world.round_over() && !client_world.round_over());
+        for winner in world.round_winners() { host_meta.register_round_win(winner); }
+        host_meta.finish_round(world.placement());
+        assert_eq!(host_meta.phase, MatchPhase::Learning);
+        let snapshot = pack_snapshot(&world_to_bytes(&world), &host_meta);
+        let (mut restored, mut restored_meta) = snapshot_from_bytes(&snapshot).unwrap();
+        assert!(restored.round_over());
+        assert_eq!(restored_meta.phase, MatchPhase::Learning);
+        assert_eq!(restored_meta.round, client_meta.round);
+        assert!(super::accepts_same_host_recovery(&client_meta, 39, &restored, &restored_meta, 40));
+        assert!(!super::accepts_same_host_recovery(&client_meta, 40, &restored, &restored_meta, 40));
+        let mut next_round = client_meta.clone();
+        next_round.round += 1;
+        assert!(!super::accepts_same_host_recovery(&next_round, 39, &restored, &restored_meta, 40));
+        let mut first_shop = client_meta.clone();
+        first_shop.begin_first_round_config();
+        assert!(!super::accepts_same_host_recovery(&client_meta, 39, &restored, &first_shop, 40));
+
+        #[cfg(feature = "steam")]
+        {
+            let before = restored_meta.to_bytes();
+            assert!(!super::super::settle_steam_ffa_frame(&mut restored, &mut restored_meta, 39));
+            assert_eq!(restored_meta.to_bytes(), before, "installing the settled World must not award score or placements twice");
+        }
+    }
 
     /// R3'：owner 合法（是参与成员且非旧 host）时优先选 owner——即使它不是最小 SteamID。
     #[test]
