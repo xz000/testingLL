@@ -131,4 +131,5 @@ pub fn version() -> &'static str {
 // v74 records lightning splash damage and commits lethal hits before regeneration.
 // v75 preserves sweep projectile ownership and applies team filtering to straight bullets.
 // v76 keeps bounce hits from removing another projectile's damage.
-pub const PROTOCOL_VERSION: u32 = 76;
+// v77 preserves skill-specific projectile state after shield reflection.
+pub const PROTOCOL_VERSION: u32 = 77;

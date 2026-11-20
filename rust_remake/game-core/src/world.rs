@@ -3724,33 +3724,26 @@ impl World {
         //   · 推出重叠 `K[Vr]=K[nr]-r*dx`；
         //   · 改归属 `Vv[Vr]=Vv[nr]`（回旋镖 Ev==2 → 转回程；岩浆/链弹/双生弹保留归属）。
         for (pi, shield_owner, normal) in reflect_projs {
-            let sp = self.players[shield_owner as usize].pos;
-            let sh_radius = self.players[shield_owner as usize].radius;
-            let (proj_r, is_boomerang, transfer) = match &ps[pi].kind {
-                ProjectileKind::W098b { radius, class, proj, .. } => (
-                    *radius,
-                    *proj == crate::skill::W098bProjKind::Boomerang || *class == ProjClass::Boomerang,
-                    *class == ProjClass::ReflectTransfer,
-                ),
-                _ => continue,
+            let shield = &self.players[shield_owner as usize];
+            let projectile = &mut ps[pi];
+            let ProjectileKind::W098b {
+                radius, class, proj, vel, bob_phase, remaining, target, on_hit, ..
+            } = &mut projectile.kind else {
+                continue;
             };
-            let n = normal.normalized();
-            if let ProjectileKind::W098b { vel, bob_phase, remaining, .. } = &mut ps[pi].kind {
-                if is_boomerang {
-                    // 098c `fC` Ev==2：`U=w=0; jv=ci=Tb; ev=0; Gv=null` → 转入回程、不再带伤害。
-                    *vel = Vec2::new(Fix64::ZERO, Fix64::ZERO);
-                    *bob_phase = BoomerangPhase::Home;
-                    *remaining = Fix64::ZERO;
-                } else {
-                    *vel = crate::fix::bounce_off(*vel, normal, Fix64::ONE);
-                }
+            *vel = crate::fix::bounce_off(*vel, normal, Fix64::ONE);
+            if *proj == crate::skill::W098bProjKind::Boomerang || *class == ProjClass::Boomerang {
+                // 098c `fC` 先反射 Q/S，只清 U/w（加速度），再切到 `Tb` 回程。
+                *bob_phase = BoomerangPhase::Home;
+                *remaining = Fix64::ZERO;
             }
             // 推出重叠：把弹体放回盾面外（避免下一帧贴着盾反复触发）。
-            ps[pi].pos = sp - n * (sh_radius + proj_r);
-            if transfer {
-                ps[pi].owner = shield_owner;
-                // 归属改变后清掉旧的追踪/跳过目标，避免立刻又追回盾主一方。
-                if let ProjectileKind::W098b { target, .. } = &mut ps[pi].kind {
+            projectile.pos = shield.pos - normal.normalized() * (shield.radius + *radius);
+            if *class == ProjClass::ReflectTransfer {
+                projectile.owner = shield_owner;
+                // S003 的 target 是制导目标，换归属后重新选敌。S016A / S014A
+                // 的同一字段记录上一跳或已转向，反射不能恢复已消费的状态。
+                if *proj == crate::skill::W098bProjKind::Homing && *on_hit == crate::skill::W098bOnHit::Ki {
                     *target = None;
                 }
             }
