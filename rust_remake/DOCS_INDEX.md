@@ -1,15 +1,28 @@
 # 文档索引（DOCS_INDEX）
 
 > 用途：本表给出**每份 `.md` 的角色与权威性**，避免新会话把**历史/过时**文档当真值。
-> 入口是 **`HANDOFF.md`**；真值永远是 **098c 代码**（`098c/out/war3map.j`）。
+> 当前复核入口是 **`CURRENT_AUDIT.md`**；`HANDOFF.md` 用于历史交接。098c 原版行为以 `098c/out/war3map.j` 为依据，当前游戏行为以 Rust 代码为依据；原版差异可以是有意设计。
 >
-> **2026-10-17 整理**：根目录只留 **A（真值）+ B（在办）**；已完成/被取代的一律移入 **`archive/`**（顶部带历史横幅）。
+> **2026-11-20 整理**：近期有证据的结论从[已校核文档](docs/reviewed/README.md)进入。根目录现存专题与计划保留原路径，较早的归档仍位于 **`archive/`**。
 > 检索 098c 用 `tools/jass_find.py <regex>` 等（见 `tools/README.md` §7：`jass_find`/`jass_where`/`jass_func`/`dump_tooltips`）。
 
-## A. 权威 / 真值（活，改动须同步）
+## A. 复核记录与既有台账
+
+这些文档是代码分析和历史结论，不替代代码。除明确注明本轮已核实的条目外，既有“已对齐”状态尚未重新审计；原版行为以原始 JASS 为依据，当前实现以 Rust 代码为依据。复核范围见 `CURRENT_AUDIT.md`。
 
 | 文档 | 角色 |
 |---|---|
+| [已校核文档](docs/reviewed/README.md) | 近期已核结论及适用范围 |
+| [CURRENT_AUDIT.md](CURRENT_AUDIT.md) | **当前审计台账**：证据规则、覆盖状态和待办 |
+| [ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md) | **架构梳理（进行中）**：现状调用链、状态边界、问题归组及分步工作顺序 |
+| [MOVEMENT_PHOENIX_AUDIT.md](MOVEMENT_PHOENIX_AUDIT.md) | **2026-11-10 复核**：原版移动、冰面与凤凰；公式输入差异和待验证项 |
+| [PLAYER_COLLISION_AUDIT.md](PLAYER_COLLISION_AUDIT.md) | **2026-11-10 复核**：原版与 Rust 的玩家重叠、碰撞与测试缺口 |
+| [NETWORK_DETERMINISM_AUDIT.md](NETWORK_DETERMINISM_AUDIT.md) | **2026-11-10 复核**：帧同步输入、确定性与网络测试基线 |
+| [SKILL_ITEM_REVIEW.md](SKILL_ITEM_REVIEW.md) | **2026-11-10 复核**：回溯、疾风步与守护之盾的持续时间 |
+| [STEAM_THREE_ACCOUNT_TESTS.md](STEAM_THREE_ACCOUNT_TESTS.md) | **2026-11-11 测试清单**：三账号准备、复现步骤与记录模板 |
+| `tools/STEAM_LOCKSTEP_3A1.md` | **2026-11-18 真实 Steam 锁步实测**：600/3600 帧逐帧一致、API 调用链、构建/回收命令、验证边界 |
+| [Steam 历史实验索引](docs/reviewed/STEAM_LOCKSTEP.md#历史实验索引) | 各轮构建、实测边界及后续复盘 |
+| [统一消息分派](LOCKSTEP_RECEIVE_DISPATCH.md) · [Host 授权](HOST_AUTHORIZATION.md) | 阶段二及 2B 的实现依据和原始离线回归 |
 | `SKILL_ALIGNMENT_LEDGER.md` | **主台账（活）**：逐技能 098c 事实表 + 状态列；§11 基准审计；§12/§13 A2 移动；**§14 JASS↔Rust 全量对齐矩阵**；§15 缺口/近似深挖；§16 F5/F6 规划；§17 血剑 & F 槽；**§18 技能描述审计**；**§19 弹体回调集复核**；**§20 S016A 弹跳弹深挖**；**§21 第二轮逐回调深挖+修复**；**§22 近似/遗留复核结论**；协议史 |
 | `SKILL_CODE_AUDIT_098c.md` | **代码基准审计**：逐技能从 098c 代码抽 damage/duration/cooldown/range/speed + 生成标志，与 def 对照 |
 | `JASS_FIELDS_098c.md` | 098c 两字母字段/回调语义（`Q/S`、`mI.lI`、`yO,oR`、`Jv`≠`Gv`、`kv` vs `Kv`、`jn`、`Hr`…）|
@@ -58,4 +71,4 @@
 | `archive/PORT_098B_DECISIONS.md` | **098b 时期**的移植决策（历史；勿按 098b 行事）|
 | `archive/RISK_ANALYSIS.md` / `archive/WORKFLOW_NOTES.md` / `archive/DEAD_CODE_CLEANUP.md` | 早期流程/风险/清理 |
 
-> 冲突时：**以 A 类 + `HANDOFF.md` 为准**。
+> 冲突时先检查对应代码和证据；`HANDOFF.md` 和旧台账不是独立的行为真值。

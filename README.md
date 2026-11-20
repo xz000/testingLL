@@ -11,8 +11,8 @@
 
 ## 特性
 
-- **确定性逻辑核心**：`game-core` 无引擎依赖，使用定点数（`fixed`）、确定性三角函数与整数 RNG；
-  dev 与 release 强制一致的溢出/断言行为，保证各端逐帧计算结果完全一致。
+- **帧同步逻辑核心**：`game-core` 无引擎依赖，使用定点数（`fixed`）、确定性三角函数与整数 RNG；
+  dev 与 release 统一溢出/断言行为。核心仍含部分浮点运算，跨平台逐帧一致性正在复核，见 `rust_remake/NETWORK_DETERMINISM_AUDIT.md`。
 - **帧同步网络**：`net` 提供与传输无关的 lockstep（主机权威采集 + 客户端按序号对齐步进），
   支持房间就绪、快照、掉线重连与主机迁移。
 - **多平台联机**：局域网 UDP（`net`）与 Steam 大厅 / P2P（`net-steam`，可选 feature）。
@@ -127,16 +127,16 @@ powershell -ExecutionPolicy Bypass -File install-hooks.ps1
 
 ## 文档
 
-`rust_remake/HANDOVER.md` 是**状态与下一步的总入口**；以下为专题文档：
+[`rust_remake/DOCS_INDEX.md`](rust_remake/DOCS_INDEX.md) 是文档索引；[`rust_remake/HANDOFF.md`](rust_remake/HANDOFF.md) 保留历史交接状态。最新代码复核的范围和待办见 [`rust_remake/CURRENT_AUDIT.md`](rust_remake/CURRENT_AUDIT.md)。已校核的结论见[专题目录](rust_remake/docs/reviewed/README.md)。以下为专题文档：
 
-- `FRAME_SYNC_ANALYSIS.md` / `FRAME_SYNC_INPUT_DELAY_DESIGN.md` / `FRAME_SYNC_OPTIONS_COMPARE.md` —— 帧同步设计与取舍
+- `archive/FRAME_SYNC_ANALYSIS.md` / `archive/FRAME_SYNC_INPUT_DELAY_DESIGN.md` / `archive/FRAME_SYNC_OPTIONS_COMPARE.md` —— 历史帧同步设计与取舍
 - `RECONNECT.md` —— 掉线与重连设计
-- `STEAM_MULTIPLAYER_PLAN.md` / `STEAM_UI_REDESIGN.md` —— Steam 联机与大厅
-- `RISK_ANALYSIS.md` —— 健壮性/正确性风险复核
-- `UI_MASTER_PLAN.md` / `UI_AUDIT.md` / `LOBBY_UI_PLAN.md` —— 界面
+- `archive/STEAM_MULTIPLAYER_PLAN.md` / `archive/STEAM_UI_REDESIGN.md` —— 历史 Steam 联机与大厅设计
+- `archive/RISK_ANALYSIS.md` —— 历史健壮性/正确性风险复核
+- `archive/UI_MASTER_PLAN.md` / `archive/UI_AUDIT.md` / `archive/LOBBY_UI_PLAN.md` —— 历史界面设计
 - `I18N.md` —— 多语言
-- `AUDIO_PLAN.md` —— 音效
-- `WORKFLOW_NOTES.md` —— 开发约定与验证纪律
+- `archive/AUDIO_PLAN.md` —— 历史音效计划
+- `archive/WORKFLOW_NOTES.md` —— 历史开发约定
 
 ---
 
