@@ -4520,6 +4520,53 @@ impl World {
         best_t.map(|t| origin + dir * t) // 命中点（圆表面）
     }
 
+    /// 闪电溅射保留原伤害公式，记账并在本帧自然回血前提交死亡。
+    fn lightning_splash_damage(
+        &mut self,
+        center: Vec2,
+        owner: u32,
+        base: Fix64,
+        radius: Fix64,
+        floor: f64,
+        exclude_victim: Option<u32>,
+    ) -> u32 {
+        let mut damage_row = self.damage_matrix.get_mut(owner as usize);
+        let mut dealt = Fix64::ZERO;
+        let mut deaths = Vec::new();
+        let hits = splash_damage_ex(
+            &mut self.players,
+            center,
+            owner,
+            base,
+            radius,
+            floor,
+            self.damage_mult,
+            exclude_victim,
+            |player, damage| {
+                if let Some(total) = damage_row
+                    .as_deref_mut()
+                    .and_then(|row| row.get_mut(player.id as usize))
+                {
+                    *total += damage;
+                }
+                dealt += damage;
+                if player.hp == Fix64::ZERO {
+                    player.alive = false;
+                    deaths.push(player.id);
+                }
+            },
+        );
+        if self.mode == 3 {
+            if let Some(score) = self.avatar_score.get_mut(owner as usize) {
+                *score += dealt;
+            }
+        }
+        for victim in deaths {
+            self.record_death(victim);
+        }
+        hits
+    }
+
     /// 在 (pos) 处半径 `radius` 的爆炸：对范围内玩家造成伤害并按中心连线击退。
     /// `exclude_owner`：以自身为中心的 nova（098b S001/S020/S021）不伤施法者。
     /// `denied`：天罚系 nova（S001/S020/S021）的「Denied 断链」模式（098c `mC`/`qC`/`QC`）。
@@ -6004,7 +6051,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         if xi_aoe > 0.0 {
                             let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi_aoe));
                             let qi = 0.15 * xi_aoe;
-                            if splash_damage_ex(&mut w.players, seg_end, idx, gx, radius, qi, w.damage_mult, victim) > 0 {
+                            if w.lightning_splash_damage(seg_end, idx, gx, radius, qi, victim) > 0 {
                                 w.combat_events.push(CombatEvent::Splash { pos: seg_end, radius });
                             }
                         }
@@ -6040,7 +6087,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                             let fbd = fbdmg.to_num::<f64>();
                             let dmg = Fix64::from_num((2.0 * (cxf + fbd) / 3.0).max(0.0));
                             let r = Fix64::from_num(230.0);
-                            splash_damage(&mut world.players, ppos, idx, dmg, r, 0.6, world.damage_mult);
+                            world.lightning_splash_damage(ppos, idx, dmg, r, 0.6, None);
                             world.combat_events.push(CombatEvent::Splash { pos: ppos, radius: r });
                             world.projectiles[pi].alive = false;
                             // `uI=false` → 不再做末端 AoE
@@ -7107,7 +7154,7 @@ fn splash_damage(
     qi: f64,
     damage_mult: Fix64,
 ) -> u32 {
-    splash_damage_ex(players, center, owner, base, radius, qi, damage_mult, None)
+    splash_damage_ex(players, center, owner, base, radius, qi, damage_mult, None, |_, _| {})
 }
 
 /// `splash_damage` 内核（§21.1）：额外 `exclude_victim` = **排除直击者**（098c `sI`→`pI` 的 `Iv` 位集语义）。
@@ -7121,6 +7168,7 @@ fn splash_damage_ex(
     qi: f64,
     damage_mult: Fix64,
     exclude_victim: Option<u32>,
+    mut after_hit: impl FnMut(&mut Player, Fix64),
 ) -> u32 {
     let mut hits: u32 = 0;
     let owner_team = players.get(owner as usize).map(|p| p.team);
@@ -7141,6 +7189,7 @@ fn splash_damage_ex(
         let dmg = base * Fix64::from_num(factor) * damage_mult;
         p.hp = (p.hp - p.soak_boost(dmg)).max(Fix64::ZERO);
         p.last_hit_by = Some(owner);
+        after_hit(p, dmg);
         hits += 1;
     }
     hits
@@ -10655,6 +10704,8 @@ mod tests {
         // **不再**叠同点 AoE（否则 ≈2×7=14）。§21.1
         let d1 = (hp1 - world.players[1].hp).to_num::<f64>();
         assert!(d1 > 4.0 && d1 < 10.0, "直击者应只吃直伤（≈7，不含同点 AoE）：{d1}");
+        assert_eq!(world.damage_matrix[0][1], hp1 - world.players[1].hp);
+        assert_eq!(world.damage_matrix[0][2], hp2 - world.players[2].hp);
     }
 
     /// S018B 力场弹（098c `Mc`）：**850/s 飞行弹**到点才生成力场（非立即），且飞行弹不参与碰撞。

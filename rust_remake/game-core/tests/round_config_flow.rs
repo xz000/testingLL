@@ -289,3 +289,70 @@ fn fireball_blast_contribution_in_default_round() {
     assert_eq!(meta.profiles[1].gold - before_gold[1], 3, "only the kill reward belongs to B");
     assert_eq!(meta.profiles[2].gold, before_gold[2]);
 }
+
+#[test]
+fn lightning_fireball_splash_records_damage_and_commits_death_before_regen() {
+    use game_core::world::CombatEvent;
+
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+    let aim = point(1000, 0);
+    let idle = vec![PlayerInput::default(); 3];
+    let mut base = World::new(3, 2102);
+    base.sandbox = true;
+    base.obstacles.clear();
+    base.ice.clear();
+    base.players[0].pos = Vec2::ZERO;
+    base.players[1].pos = point(250, 350);
+    base.players[2].pos = point(250, 100);
+
+    let mut expected_damage = None;
+    for (hp, regen) in [(100, 0.0), (5, 0.0), (5, 0.5)] {
+        let mut world = base.clone();
+        world.configure_regen(regen);
+        world.players[2].hp = Fix64::from_num(hp);
+
+        let mut inputs = idle.clone();
+        inputs[0].cast = Some((SkillId::S000, Some(aim)));
+        world.step(inputs, dt);
+        for _ in 0..36 {
+            if !world.players[0].caster.is_busy()
+                && world.projectiles.iter().any(|p| p.owner == 0 && p.pos.x >= Fix64::from_num(130))
+            {
+                break;
+            }
+            world.step(idle.clone(), dt);
+        }
+        assert!(!world.players[0].caster.is_busy());
+        assert_eq!(world.projectiles.len(), 1);
+
+        let mut inputs = idle.clone();
+        inputs[0].cast = Some((SkillId::S002, Some(aim)));
+        world.step(inputs, dt);
+        for _ in 0..12 {
+            if world.combat_events.iter().any(|event| matches!(event, CombatEvent::Splash { .. })) {
+                break;
+            }
+            world.step(idle.clone(), dt);
+        }
+        assert!(world.combat_events.iter().any(|event| matches!(event, CombatEvent::Splash { .. })));
+        assert!(world.projectiles.is_empty());
+        assert_eq!(world.players[2].last_hit_by, Some(0));
+        assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+        let damage = world.damage_matrix[0][2];
+
+        if hp == 100 {
+            assert_eq!(damage, Fix64::from_num(100) - world.players[2].hp);
+            assert!(damage > Fix64::from_num(5));
+            assert_eq!(world.assist_damager_of(2, 1), Some(0));
+            expected_damage = Some(damage);
+        } else {
+            assert_eq!(Some(damage), expected_damage);
+            assert!(!world.players[2].alive);
+            assert_eq!(world.players[2].hp, Fix64::ZERO);
+            assert_eq!(world.take_kills(), vec![(0, 2)]);
+            world.step(idle.clone(), dt);
+            assert!(world.take_kills().is_empty(), "death must be committed only once");
+        }
+    }
+}

@@ -128,4 +128,5 @@ pub fn version() -> &'static str {
 // v71 aligns FFA settlement. v72 scopes Steam game traffic to its Lobby and
 // tags configuration uploads and broadcasts with their target round.
 // v73 records explosion damage in the authoritative damage ledger.
-pub const PROTOCOL_VERSION: u32 = 73;
+// v74 records lightning splash damage and commits lethal hits before regeneration.
+pub const PROTOCOL_VERSION: u32 = 74;
