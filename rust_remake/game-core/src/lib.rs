@@ -130,4 +130,5 @@ pub fn version() -> &'static str {
 // v73 records explosion damage in the authoritative damage ledger.
 // v74 records lightning splash damage and commits lethal hits before regeneration.
 // v75 preserves sweep projectile ownership and applies team filtering to straight bullets.
-pub const PROTOCOL_VERSION: u32 = 75;
+// v76 keeps bounce hits from removing another projectile's damage.
+pub const PROTOCOL_VERSION: u32 = 76;

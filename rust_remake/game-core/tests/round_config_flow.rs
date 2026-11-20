@@ -442,3 +442,61 @@ fn s015_stream_does_not_damage_teammate() {
     assert_eq!(world.players[0].last_hit_by, None);
     assert_eq!(world.damage_matrix[1][0], Fix64::ZERO);
 }
+
+#[test]
+fn s016a_return_does_not_remove_another_attackers_hit() {
+    use game_core::skill::W098bProjKind;
+    use game_core::world::ProjectileKind;
+
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let x = |n: i32| Vec2::new(Fix64::from_num(n), Fix64::ZERO);
+    let mut world = World::new(3, 1016);
+    world.sandbox = true;
+    world.obstacles.clear();
+    world.ice.clear();
+    world.configure_regen(0.0);
+    world.knockback_mult = Fix64::ZERO;
+    for (player, pos) in world.players.iter_mut().zip([0, 62, -190]) {
+        player.pos = x(pos);
+        player.move_target = None;
+    }
+    for (slot, skill, aim) in [(2, SkillId::S000, 0), (0, SkillId::S016, 62)] {
+        let mut inputs = vec![PlayerInput::default(); 3];
+        inputs[slot].cast = Some((skill, Some(x(aim))));
+        world.step(inputs, dt);
+    }
+    for _ in 2..8 {
+        world.step(vec![PlayerInput::default(); 3], dt);
+    }
+    let [fireball, bounce] = world.projectiles.as_slice() else {
+        panic!("expected both projectiles immediately before impact");
+    };
+    assert_eq!(fireball.owner, 2);
+    assert!(matches!(bounce.kind, ProjectileKind::W098b {
+        proj: W098bProjKind::Bounce, gx, blast_dmg, target: Some(1), remaining, ..
+    } if gx <= blast_dmg * Fix64::from_num(0.2) && remaining > Fix64::from_num(0.77)));
+
+    for hp in [100, 5] {
+        for fireball_first in [true, false] {
+            let mut impact = world.clone();
+            impact.players[0].hp = Fix64::from_num(hp);
+            if !fireball_first {
+                impact.projectiles.swap(0, 1);
+            }
+
+            impact.step(vec![PlayerInput::default(); 3], dt);
+
+            assert!(!impact.projectiles.iter().any(|p| p.owner == 2));
+            assert!(impact.projectiles.iter().any(|p| matches!(p.kind, ProjectileKind::W098b {
+                proj: W098bProjKind::Bounce, target: Some(0), ..
+            })));
+            assert_eq!(impact.players[0].hp, Fix64::from_num((hp - 7).max(0)));
+            assert_eq!(impact.players[0].last_hit_by, Some(2));
+            assert_eq!(impact.damage_matrix[2][0], Fix64::from_num(7));
+            assert_eq!(impact.damage_matrix[0][0], Fix64::ZERO);
+            assert_eq!(impact.players[0].alive, hp > 7);
+            let kills = if hp <= 7 { vec![(2, 0)] } else { vec![] };
+            assert_eq!(impact.take_kills(), kills);
+        }
+    }
+}

@@ -3179,9 +3179,15 @@ impl World {
                             same_team && *on_hit == crate::skill::W098bOnHit::Weaken;
                         // R7 复核⑥（098c `gc`）：弹跳弹仅 `cn[Vv[nr]]!=cn[Vv[Vr]]`（**异队**）才 `mI/MI`；
                         // 命中同队/自己只弹跳 + 衰减 gv，**不伤害也不击退**。
-                        let bounce_same_team =
-                            *proj == crate::skill::W098bProjKind::Bounce && same_team;
-                        if !is_chain && !is_ally_support && !homing && !bounce_same_team {
+                        // `gv` 的下限为 0.2，对应初始伤害（blast_dmg）的 20%。
+                        let bounce_floor = (*proj == crate::skill::W098bProjKind::Bounce)
+                            .then(|| *blast_dmg * Fix64::from_num(0.2));
+                        let bounce_same_team = bounce_floor.is_some() && same_team;
+                        let standard_hit = !is_chain && !is_ally_support && !homing && !bounce_same_team;
+                        // 098c `gc`：到下限且剩余寿命 > 0.75 秒时只推，不为本次命中入伤害队列。
+                        let push_only = bounce_floor.is_some_and(|floor| *gx <= floor)
+                            && *remaining > Fix64::from_num(0.75);
+                        if standard_hit && !push_only {
                             events.push((victim, hit_dmg, Some(pr.owner)));
                         }
                         // 守护之盾充能（098c ib/ab/Eb）：火球命中敌人 → Ha 点亮（GX 设充能灯 1）。
@@ -3198,7 +3204,7 @@ impl World {
                         // 锁链（蓝链拉目标 / 红链拉施法者）以拉拽为主：跳过 KI 击退
                         //（击退 700 位移会盖过 300 的拉拽）；汲取命中**友军**时 098c `vc`/`oc` 友军分支
                         // 根本没有 `mI`（只有治疗/增益）→ 不产生击退。
-                        if !is_chain && !is_ally_support && !homing && !bounce_same_team && dd.length_squared() > Fix64::ZERO {
+                        if standard_hit && dd.length_squared() > Fix64::ZERO {
                             let vmana = self.players[victim as usize].mana;
                             let atk_gn = self.players.get(pr.owner as usize).map(|a| a.gn_factor()).unwrap_or(1.0);
                             let vic_hn = self.players[victim as usize].dmg_taken_mult;
@@ -3447,23 +3453,8 @@ impl World {
                         // · **到下限后**（`gv<=.2`）若弹体还剩 >0.75s 寿命 → 只 `MI`（**不伤只推**）；
                         // · 首次命中后 `Nv=bv=true` → 之后的跳可以命中同队甚至施法者自己；
                         // · 重定向到全场最近的非 owner、非上一跳目标（`Fc` 排除 `Fv[nr]`）；无新目标才消失。
-                        if *proj == crate::skill::W098bProjKind::Bounce {
-                            // 复核⑦：098c 地板 `.2` 作用在 **`gv` 乘子**上 ⇒ 伤害下限 = `0.2×(5+L)`，
-                            // 而非固定 `0.2`。我方 `gx` 存伤害；`blast_dmg` 在生成时默认 = 初始 `gx`
-                            // （Bounce 无 blast、不会被改写），故以 `0.2×blast_dmg` 为地板（= 0.2×初始伤害）。
-                            let floor = *blast_dmg * Fix64::from_num(0.2);
-                            let at_floor = *gx <= floor;
+                        if let Some(floor) = bounce_floor {
                             let new_gx = (*gx * Fix64::from_num(0.75)).max(floor);
-                            // 098c `gc`：`if ev[nr]>.75 and gv[nr]<=.2 then MI(...) else mI(...)`
-                            // → 伤害已到地板、且还有寿命 → **不伤只推**（本处直接抹掉伤害事件）。
-                            if at_floor && *remaining > Fix64::from_num(0.75) {
-                                // 撤掉本次命中刚 push 的伤害（保留击退）
-                                if let Some(last) = events.last() {
-                                    if last.0 == victim {
-                                        events.pop();
-                                    }
-                                }
-                            }
                             // 098c：`gc` 先 `set Fv[nr]=Vr`（**当前**受害者）再 `IA`→`Fc`，`Fc` 排除的正是
                             //   **当前**受害者（不是上一跳的那个）⇒ `skip_id` 必须用 `victim`。
                             //   （此前用 `*target`=上一跳受害者是错误建模：命中第三着时排除错人。）
@@ -12061,6 +12052,34 @@ mod tests {
             .expect("弹跳弹应仍在场");
         assert!(gx >= 1.19, "地板应 = 0.2×6.0 = 1.2，实际 {gx}");
         assert!(gx < 1.3, "不应超过地板值，实际 {gx}");
+    }
+
+    #[test]
+    fn s016_bounce_at_damage_floor_keeps_knockback_in_both_lifetime_branches() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for (remaining_before_step, deals_damage) in [(1.0, false), (0.75, true)] {
+            let mut world = World::new(2, 0x601a);
+            world.obstacles.clear();
+            world.sandbox = true;
+            world.configure_regen(0.0);
+            world.players[0].pos = Vec2::ZERO;
+            world.players[1].pos = Vec2::new(Fix64::from_num(62), Fix64::ZERO);
+            let hp = world.players[1].hp;
+            let floor = Fix64::from_num(6) * Fix64::from_num(0.2);
+            let mut bounce = inject_bounce(None, 900.0);
+            if let ProjectileKind::W098b { gx, remaining, .. } = &mut bounce.kind {
+                *gx = floor;
+                *remaining = Fix64::from_num(remaining_before_step);
+            }
+            world.projectiles.push(bounce);
+
+            world.step(vec![PlayerInput::default(); 2], dt);
+
+            let damage = if deals_damage { floor } else { Fix64::ZERO };
+            assert_eq!(world.players[1].hp, hp - damage);
+            assert_eq!(world.damage_matrix[0][1], damage);
+            assert!(world.players[1].kb_vel.x > Fix64::ZERO);
+        }
     }
 
     /// 造一枚朝 +x、追踪 `chase` 的弹跳弹（供制导单测用）。
