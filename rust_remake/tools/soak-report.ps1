@@ -80,6 +80,9 @@ foreach ($f in $files) {
     # Liveness / recovery.
     $noFrames = Get-Count $lines 'NO frames for'
     $cfgWait = Get-Count $lines '\[steam-client\] ClientWait (?!sending)'
+    $cfgEnter = Get-Count $lines 'learning done -> ClientWait \(config sync\)'
+    $cfgSend = Get-Count $lines '\[steam-client\] ClientWait sending cfg'
+    $cfgGot = Get-Count $lines '\[steam-client\] got \d+ player configs ->'
     $autoDrop = Get-Count $lines 'AUTO-DROP'
     $desync = Get-Count $lines 'DESYNC|panicked|thread .* panicked'
     $phaseBStall = Get-Count $lines 'Phase-B STALL|cannot determine a valid new host'
@@ -126,6 +129,9 @@ foreach ($f in $files) {
         Adopt         = $adopt
         NoFrames      = $noFrames
         CfgWaitTO     = $cfgWait
+        CfgEnter      = $cfgEnter
+        CfgSendLines  = $cfgSend
+        CfgGot        = $cfgGot
         AutoDrop      = $autoDrop
         Desync        = $desync
         Stall         = $phaseBStall
@@ -157,6 +163,9 @@ Write-Host "== Migration ==" -ForegroundColor Cyan
 $rows | Select-Object Machine, Time, Elect, OwnerMismatch, OwnerZero, IamHost, Superseded,
     Migrated, Resumed | Format-Table -AutoSize
 
+Write-Host "== Config sync observations ==" -ForegroundColor Cyan
+$rows | Select-Object Machine, CfgEnter, CfgSendLines, CfgGot, CfgWaitTO | Format-Table -AutoSize
+
 Write-Host "== Traffic peaks ==" -ForegroundColor Cyan
 $rows | Select-Object Machine, Time, QueuedMax, ReqMax, PendingMax | Format-Table -AutoSize
 
@@ -164,6 +173,10 @@ Write-Host "Notes:" -ForegroundColor DarkGray
 Write-Host "  Verdict FAIL: DESYNC/panic, Phase-B STALL, AUTO-DROP, or election != lobby_owner." -ForegroundColor DarkGray
 Write-Host "  Verdict WARN: >2 SDK assertions, NO frames, ClientWait timeout, or session re-init." -ForegroundColor DarkGray
 Write-Host "  SessionReady should be 1 per machine (E2 adopt keeps SteamAPI alive)." -ForegroundColor DarkGray
+Write-Host "  Verdict is a log heuristic, not a scenario pass; missing logs or coverage can hide failures." -ForegroundColor DarkGray
+Write-Host "  CfgSendLines counts sampled log lines, not packets or seconds; check event order and version." -ForegroundColor DarkGray
+Write-Host "  AUTO-DROP may be expected in a deliberate disconnect scenario; inspect context." -ForegroundColor DarkGray
+Write-Host "  QueuedMax is a peak observed cumulative enqueue counter, not current queue length." -ForegroundColor DarkGray
 
 $failed = @($rows | Where-Object { $_.Verdict -eq 'FAIL' }).Count
 if ($failed -gt 0) {

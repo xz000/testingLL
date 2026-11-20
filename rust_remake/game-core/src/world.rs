@@ -1,8 +1,8 @@
 //! 世界/对局 —— 确定性的核心模拟。
 //!
 //! `World` 在固定步长下推进，玩家输入（设定移动目标）来自 `WorldInput`。
-//! 所有规则均为纯整数定点运算，因此相同输入可产生完全一致的结果，
-//! 这是后续帧同步（lockstep）联网的基础。
+//! 核心大量使用定点数，但部分状态及计算仍使用浮点数；跨平台逐帧一致性
+//! 需要结合具体运算与构建验证（见 NETWORK_DETERMINISM_AUDIT.md）。
 
 use crate::balance::Balance;
 use crate::fix::{Fix64, Vec2};
@@ -1741,7 +1741,7 @@ impl World {
         // 模式化身后处理（098c AI 分支，B3）：
         match self.mode {
             2 => {
-                // 死亡竞赛：4 秒后复活（098c so=4s → OI 随机点满血）。
+                // 当前实现：4 秒后复活。098c JASS 的 so=$A（10 秒），是否对齐需产品决定。
                 self.players[victim as usize].respawn_at = Some(self.time + Fix64::from_num(4.0));
             }
             5 => {
@@ -7404,6 +7404,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "audit: phoenix uses +X when casting exactly at current position"]
+    fn audit_phoenix_cast_at_current_position_has_no_impulse() {
+        let mut world = World::new(1, 1011);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].cur_vel = Vec2::ZERO;
+        world.players[0].forms[SkillId::S012.as_u32() as usize] = true;
+        execute_effects(&mut world, &[(0, SkillId::S012, Some(Vec2::ZERO))]);
+        assert!(world.players[0].phoenix_remaining > Fix64::ZERO, "phoenix must activate");
+        assert_eq!(world.players[0].cur_vel, Vec2::ZERO, "zero target vector must not add an impulse");
+    }
+
+    #[test]
+    #[ignore = "audit: casting phoenix cancels windwalk B before the combination"]
+    fn audit_phoenix_cast_preserves_active_windwalk_b() {
+        let mut world = World::new(1, 1011);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].forms[SkillId::S010.as_u32() as usize] = true;
+        world.players[0].forms[SkillId::S012.as_u32() as usize] = true;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() }], dt);
+        for _ in 0..120 {
+            if world.players[0].windwalk_state > Fix64::ZERO && !world.players[0].caster.is_busy() { break; }
+            world.step(vec![PlayerInput::default()], dt);
+        }
+        assert!(world.players[0].windwalk_state > Fix64::ZERO && !world.players[0].caster.is_busy(), "windwalk B active and ready to cast");
+        world.step(vec![PlayerInput { cast: Some((SkillId::S012, Some(Vec2::new(Fix64::from_num(500), Fix64::ZERO)))), ..Default::default() }], dt);
+        assert!(world.players[0].caster.is_busy(), "phoenix cast accepted");
+        assert!(world.players[0].windwalk_state > Fix64::ZERO, "casting phoenix must preserve windwalk B for the combo");
+    }
+
+    #[test]
+    fn phoenix_then_windwalk_b_can_spawn_missile_through_casts() {
+        let mut world = World::new(1, 1011);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].forms[SkillId::S010.as_u32() as usize] = true;
+        world.players[0].forms[SkillId::S012.as_u32() as usize] = true;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let goal = Vec2::new(Fix64::from_num(500), Fix64::ZERO);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S012, Some(goal))), ..Default::default() }], dt);
+        for _ in 0..120 {
+            if world.players[0].phoenix_remaining > Fix64::ZERO && !world.players[0].caster.is_busy() { break; }
+            world.step(vec![PlayerInput::default()], dt);
+        }
+        assert!(world.players[0].phoenix_remaining > Fix64::ZERO && !world.players[0].caster.is_busy(), "phoenix active and ready");
+        world.step(vec![PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() }], dt);
+        for _ in 0..120 {
+            if world.players[0].windwalk_state > Fix64::ZERO && !world.players[0].caster.is_busy() { break; }
+            world.step(vec![PlayerInput::default()], dt);
+        }
+        assert!(world.players[0].phoenix_remaining > Fix64::ZERO && world.players[0].windwalk_state > Fix64::ZERO, "both states must overlap");
+        let target = world.players[0].pos + Vec2::new(Fix64::from_num(500), Fix64::ZERO);
+        world.step(vec![PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() }], dt);
+        assert!(world.projectiles.iter().any(|p| matches!(p.kind, ProjectileKind::W098b { .. })), "point order must spawn a missile");
+    }
+
+    #[test]
     fn s012b_phoenix_end_preserves_velocity() {
         let mut world = World::new(2, 1012);
         world.obstacles.clear();
@@ -7533,6 +7595,63 @@ mod tests {
         let d = a.players[0].pos - a.players[1].pos;
         let min = a.players[0].radius + a.players[1].radius;
         assert!(d.length_squared() >= min * min || !a.players[0].alive || !a.players[1].alive);
+    }
+
+    // 审计场景：记录待修复行为，修复方案确定后取消 ignore。
+    #[test]
+    #[ignore = "audit: coincident players remain overlapping after one pass"]
+    fn audit_collision_coincident_players_separate_in_one_pass() {
+        let mut world = World::new(2, 42);
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = Vec2::ZERO;
+        resolve_player_collisions(&mut world.players, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        let distance = (world.players[1].pos - world.players[0].pos).length();
+        assert!(distance >= world.players[0].radius + world.players[1].radius);
+    }
+
+    #[test]
+    #[ignore = "audit: separating players exchange velocity"]
+    fn audit_collision_separating_players_keep_velocity() {
+        let mut world = World::new(2, 42);
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = Vec2::new(Fix64::ONE, Fix64::ZERO);
+        world.players[0].cur_vel = Vec2::new(Fix64::from_num(5), Fix64::ZERO);
+        world.players[1].cur_vel = Vec2::new(Fix64::from_num(10), Fix64::ZERO);
+        resolve_player_collisions(&mut world.players, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        assert_eq!(world.players[0].cur_vel.x, Fix64::from_num(5));
+        assert_eq!(world.players[1].cur_vel.x, Fix64::from_num(10));
+    }
+
+    #[test]
+    #[ignore = "audit: sequential collision resolution depends on player ordering"]
+    fn audit_collision_three_players_permutation_invariant() {
+        let mut a = World::new(3, 42).players;
+        for (i, player) in a.iter_mut().enumerate() {
+            player.pos = Vec2::new(Fix64::from_num(i * 30), Fix64::ZERO);
+            player.team = 0;
+        }
+        let mut b = a.clone();
+        b.reverse();
+        resolve_player_collisions(&mut a, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        resolve_player_collisions(&mut b, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        b.reverse();
+        for (left, right) in a.iter().zip(&b) {
+            assert_eq!(left.pos, right.pos, "player {} position depends on processing order", left.id);
+        }
+    }
+
+    #[test]
+    #[ignore = "audit: knockback velocity does not participate in player momentum exchange"]
+    fn audit_collision_knockback_can_transfer_momentum() {
+        let mut players = World::new(2, 42).players;
+        players[0].pos = Vec2::ZERO;
+        players[1].pos = Vec2::new(Fix64::from_num(40), Fix64::ZERO);
+        players[0].kb_vel = Vec2::new(Fix64::from_num(100), Fix64::ZERO);
+        players[0].cur_vel = Vec2::ZERO;
+        players[1].cur_vel = Vec2::ZERO;
+        players[1].kb_vel = Vec2::ZERO;
+        resolve_player_collisions(&mut players, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        assert!(players[1].cur_vel.x > Fix64::ZERO || players[1].kb_vel.x > Fix64::ZERO);
     }
 
     #[test]
@@ -9598,6 +9717,25 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "audit: aegis applies duration multiplier twice"]
+    fn audit_aegis_duration_scales_once_with_jn() {
+        let mut world = World::new(1, 0x8801);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].set_items(&[crate::item::ItemId::GuardianShield1, crate::item::ItemId::PocketWatch2]);
+        world.players[0].aegis_charged = true;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() }], dt);
+        for _ in 0..120 {
+            if world.players[0].has_buff(BuffKind::Aegis) { break; }
+            world.step(vec![PlayerInput::default()], dt);
+        }
+        let remaining = world.players[0].buffs.iter().find(|b| b.kind == BuffKind::Aegis && b.remaining > Fix64::ZERO).expect("aegis active").remaining.to_num::<f64>();
+        let expected = 5.0 * 1.25 - dt.to_num::<f64>();
+        assert!((remaining - expected).abs() < 0.02, "AUDIT_ORIGINAL_AEGIS_DURATION: remaining={remaining}, expected≈{expected}");
+    }
+
     /// 098c `MC`（死亡面具）：天罚期间生命偷取 `vi` **翻倍**（`vi=2*vi`→结束复原）。
     #[test]
     fn s001_death_mask_doubles_lifesteal() {
@@ -11310,6 +11448,56 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "audit: S006 rewind delay does not include duration multiplier"]
+    fn audit_s006_rewind_delay_scales_with_jn() {
+        let mut world = World::new(1, 956);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].item_fx.buff_dur_mult = 1.25;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() }], dt);
+        let remaining = world.players[0].rewind.as_ref().expect("rewind should be active").remaining.to_num::<f64>();
+        assert!((remaining - (3.6 * 1.25 - dt.to_num::<f64>())).abs() < 0.01, "AUDIT_ORIGINAL_REWIND_DURATION: remaining={remaining}");
+    }
+
+    #[test]
+    #[ignore = "audit: windwalk state timer does not include duration multiplier"]
+    fn audit_s010_state_timer_scales_with_jn() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut mismatches = Vec::new();
+        for alt in [false, true] {
+            let mut world = World::new(1, 956);
+            world.obstacles.clear();
+            world.sandbox = true;
+            world.players[0].item_fx.buff_dur_mult = 1.25;
+            world.players[0].forms[SkillId::S010.as_u32() as usize] = alt;
+            let base = DefTable::def_for(SkillId::S010, alt).stats_at(1).duration.to_num::<f64>();
+            world.step(vec![PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() }], dt);
+            let actual = world.players[0].windwalk_state.to_num::<f64>();
+            let expected = base * 1.25 - dt.to_num::<f64>();
+            if (actual - expected).abs() >= 0.01 {
+                mismatches.push((alt, actual, expected));
+            }
+        }
+        assert!(mismatches.is_empty(), "AUDIT_ORIGINAL_WINDWALK_DURATION: (alt, actual, expected): {mismatches:?}");
+    }
+
+    #[test]
+    #[ignore = "audit: avatar duration multiplier is not applied as source/target jn"]
+    fn audit_avatar_debuff_duration_follows_jn_ratio() {
+        let mut world = World::new(2, 956);
+        world.set_roles(Some(0), &[]);
+        let source_jn = world.players[0].jn();
+        let target_jn = world.players[1].jn();
+        world.players[1].add_debuff(BuffKind::Tied, 10.0, source_jn);
+        world.players[0].add_debuff(BuffKind::Tied, 10.0, target_jn);
+        let remaining = |player: &Player| player.buffs.iter().find(|b| b.kind == BuffKind::Tied && b.remaining > Fix64::ZERO).unwrap().remaining.to_num::<f64>();
+        let actual = [remaining(&world.players[1]), remaining(&world.players[0])];
+        let expected = [12.0, 10.0 / 1.2];
+        assert!((actual[0] - expected[0]).abs() < 0.01 && (actual[1] - expected[1]).abs() < 0.01, "actual={actual:?}, expected={expected:?}");
+    }
+
     /// S011 闪现：L1 瞬移至多 770。
     #[test]
     fn s011_blink_moves_within_range() {
@@ -12927,7 +13115,7 @@ mod tests {
 
     // ===== B3 模式系统（098c nn，D13 #1） =====
 
-    /// 死亡竞赛（模式 2）：死亡 4 秒后满血复活（098c so=4s）。
+    /// 当前死亡竞赛实现：死亡 4 秒后满血复活；098c JASS so=$A（10 秒）。
     #[test]
     fn dm_respawns_after_four_seconds() {
         let mut world = World::new(2, 990);
@@ -13186,6 +13374,7 @@ mod tests {
         world.players[1].pos = Vec2::new(d60(99.0), d60(99.0));
         world.players[1].last_hit_by = Some(0);
         let before = world.avatar_score[0];
+        let damage_before_lava = world.damage_matrix[0][1];
         for _ in 0..30 {
             world.step(vec![PlayerInput::default(), PlayerInput::default()], Fix64::from_num(1.0 / 60.0));
         }
@@ -13194,7 +13383,7 @@ mod tests {
             "环境伤害不应计入化身积分"
         );
         assert!(
-            world.damage_matrix[0][1] > Fix64::ZERO,
+            world.damage_matrix[0][1] > damage_before_lava,
             "岩浆伤害的一半应记入归属矩阵（098c `Jn[受][An] += To/2`）"
         );
     }

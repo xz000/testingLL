@@ -1706,6 +1706,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "audit: speed boots and lava boots can be purchased together"]
+    fn audit_boots_and_lava_boots_are_mutually_exclusive() {
+        use crate::item::ItemId;
+        let mut results = Vec::new();
+        for (first, second) in [(ItemId::Boots1, ItemId::LavaBoots1), (ItemId::LavaBoots1, ItemId::Boots1)] {
+            let mut profile = PlayerProfile::new(0, 8);
+            profile.gold = 100;
+            profile.mastery.backpack = 1;
+            assert!(profile.buy_item(first));
+            if profile.buy_item(second) { results.push((first, second)); }
+        }
+        assert!(results.is_empty(), "AUDIT_ORIGINAL_BOOTS_EXCLUSIVE: incompatible purchases accepted: {results:?}");
+    }
+
+    #[test]
+    #[ignore = "audit: blood sword and guardian shield can be purchased together"]
+    fn audit_blood_sword_and_guardian_shield_are_mutually_exclusive() {
+        use crate::item::ItemId;
+        let mut results = Vec::new();
+        for (first, second) in [(ItemId::BloodSword1, ItemId::GuardianShield1), (ItemId::GuardianShield1, ItemId::BloodSword1)] {
+            let mut profile = PlayerProfile::new(0, 8);
+            profile.gold = 100;
+            profile.mastery.backpack = 1;
+            assert!(profile.buy_item(first));
+            if profile.buy_item(second) { results.push((first, second)); }
+        }
+        assert!(results.is_empty(), "incompatible purchases accepted: {results:?}");
+    }
+
+    #[test]
     fn buy_item_allows_distinct_standalone_and_no_dup() {
         let mut ms = MatchState::new(MatchConfig::default(), &[0, 1], 34);
         let pr = &mut ms.profiles[0];

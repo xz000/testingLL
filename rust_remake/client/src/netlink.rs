@@ -237,6 +237,59 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "audit: reconnect receive buffer may be smaller than a normal snapshot"]
+    fn audit_default_lan_receive_buffer_fits_world_snapshot() {
+        let sizes: Vec<(u32, usize)> = [2, 4, 8, 12].into_iter().map(|n| {
+            let world = World::new(n, 55);
+            let bytes = game_core::world_ser::world_to_bytes(&world);
+            let ids: Vec<u32> = (0..n).collect();
+            let meta = game_core::meta::MatchState::new(game_core::meta::MatchConfig::default(), &ids, 8);
+            let snapshot = game_core::world_ser::pack_snapshot(&bytes, &meta);
+            let packet = net::Packet::Snapshot { world_bytes: snapshot, seq: 0, your_index: 0xff }.encode();
+            (n, packet.len())
+        }).collect();
+        assert!(sizes.iter().all(|(_, len)| *len <= 4096), "(players, packet bytes): {sizes:?}");
+    }
+
+    #[test]
+    #[ignore = "audit: late host hash is not compared against previously advanced world"]
+    fn audit_late_state_hash_detects_desync() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+        struct InboxTransport {
+            inbox: Rc<RefCell<VecDeque<Vec<u8>>>>,
+            host: Peer,
+        }
+        impl Transport for InboxTransport {
+            fn send_to(&mut self, buf: &[u8], _: &Peer) -> io::Result<usize> { Ok(buf.len()) }
+            fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Peer)>> {
+                if let Some(packet) = self.inbox.borrow_mut().pop_front() {
+                    buf[..packet.len()].copy_from_slice(&packet);
+                    Ok(Some((packet.len(), self.host)))
+                } else { Ok(None) }
+            }
+            fn local(&self) -> Peer { self.host }
+        }
+        let host = Peer::Udp("127.0.0.1:4000".parse().unwrap());
+        let inbox = Rc::new(RefCell::new(VecDeque::new()));
+        let transport = InboxTransport { inbox: inbox.clone(), host };
+        let mut link = NetLink::from_transport(transport, host, 1).unwrap();
+        let transport = link.handshake.take().unwrap().into_transport();
+        link.lockstep = Some(ClientLockstep::new(transport, 0, host));
+        let mut world = World::new(1, 55);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let input = encode_player_input(&PlayerInput::default());
+        inbox.borrow_mut().push_back(net::Packet::Frame { seq: 0, entries: vec![(0, input.clone())] }.encode());
+        assert_eq!(link.step_frame(&mut world, dt).unwrap(), Some(0));
+        let mismatch = game_core::world_ser::state_hash(&world) ^ 1;
+        inbox.borrow_mut().push_back(net::Packet::StateHash { seq: 0, hash: mismatch }.encode());
+        inbox.borrow_mut().push_back(net::Packet::Frame { seq: 1, entries: vec![(0, input)] }.encode());
+        assert_eq!(link.step_frame(&mut world, dt).unwrap(), Some(1));
+        assert_eq!(link.take_desync_seq(), Some(0), "late hash should still be compared with frame 0");
+    }
+
     /// 无头端到端：host(参与=player0) + 两个 NetLink，真 UDP 跑若干帧，验证三端 World 逐位一致。
     /// 采用“首帧即开始”：host 收齐各端输入后产首帧，client 收到即推进（无需 GO/READY）。
     #[test]

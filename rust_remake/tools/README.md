@@ -182,13 +182,15 @@ python tools/dump_tooltips.py S008 S009
 
 真实 Steam 无图形锁步入口、600/3600 帧实测及启动/回收命令见 [STEAM_LOCKSTEP_3A1.md](STEAM_LOCKSTEP_3A1.md)。它复用正式 HostLockstep/ClientLockstep，按 seq 独立比较三端完整输入帧，并分别判定协议与自动化结果。
 
-`tools/soak-report.ps1`——只读日志，把多台机器的 `console-*.log` 汇总成三张表：
+`tools/steam-offline-audit.ps1`——无需 Steam 登录的一键网络、核心游戏和客户端基线，以及联机、死亡竞赛和原版规则差异探针，详见 [三账号测试清单](../STEAM_THREE_ACCOUNT_TESTS.md)。`REPRODUCED` 指已知反例仍存在。零测试会记为 `ERROR`。
+
+`tools/soak-report.ps1`——只读日志，把多台机器的 `console-*.log` 汇总到健康、迁移、配置同步和流量四张表。
 
 - **Health**：`!IsLocked` / `interfacemap` 断言、`[steam] session ready`、`adopt`、`NO frames`、`ClientWait` 超时、`AUTO-DROP`、`DESYNC/panic`、`Phase-B STALL`；
 - **Migration**：选举次数、**选举结果 != `lobby_owner`**、`I am new host`、`superseded`、`migrated`、`resumed`；
 - **Traffic peaks**：`queued` / `req` / `pending` 峰值。
 
-默认每个机器目录（`logs/`、`logs_2/`、`logs_3/`）取**最新**一份 console 日志；`-All` 取全部，`-Path 'dir/*.log'` 指定文件，`-Csv` 输出表格数据。
+默认每个机器目录（`logs/`、`logs_2/`、`logs_3/`）取**最新**一份 console 日志；`-All` 取全部，`-Path 'dir/*.log'` 指定文件，`-Csv` 输出表格数据。默认最新文件不一定来自同一场，应按大厅、账号及时间先核对。`CfgEnter`、`CfgSendLines`、`CfgGot` 是日志行数，其中发送日志有采样，不能换算消息数或等待秒数；`QueuedMax` 是观测到的累计入队计数最大值，并非队列长度。`Verdict` 是按日志关键词的启发式结果；期望的主动断线也可能产生 AUTO-DROP，显示 FAIL 不等于用例失败，显示 OK 也不证明场景已覆盖或状态一致。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/soak-report.ps1
