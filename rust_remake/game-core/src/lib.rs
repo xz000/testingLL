@@ -132,4 +132,7 @@ pub fn version() -> &'static str {
 // v75 preserves sweep projectile ownership and applies team filtering to straight bullets.
 // v76 keeps bounce hits from removing another projectile's damage.
 // v77 preserves skill-specific projectile state after shield reflection.
-pub const PROTOCOL_VERSION: u32 = 77;
+// v78 keeps lightning's direction anchored to the caster center.
+// v79 stops lightning at a neutral pillar and applies mastery splash at impact.
+// v80 reflects lightning at the shield surface and transfers the reflected ray's owner.
+pub const PROTOCOL_VERSION: u32 = 80;

@@ -735,7 +735,7 @@ pub struct World {
     pub(crate) time: Fix64,
     /// 瞬态渲染痕迹（仅客户端读取，不参与确定性逻辑/序列化）：闪电射线 (起点, 终点, 剩余显示秒)。
     /// 每帧 `step` 开头递减剩余时间、归零清空；由 `execute_effects` 的 Lightning 效果设置（Unity 原版约 0.1s），供 client 画线。
-    /// 闪电视觉段列表（098c 闪电可经柱子反射产生多段；每段独立倒计时）。
+    /// 闪电视觉段列表，每段独立倒计时。
     pub lightning_visual: Vec<(Vec2, Vec2, Fix64)>,
     /// 游戏模式（098c nn，B3）：1=round 默认 / 2=deathmatch / 3=avatar / 4=king / 5=lms。
     pub mode: u8,
@@ -5939,145 +5939,155 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                 }
             }
             SkillEffect::W098bBolt { range, kb_ji } => {
-                // 098c 闪电（jb/Bb，D9 技能手感批）：光束**在柱子上反射**——
-                // 每段沿方向找最近命中（玩家=结算 KI 伤害+击退后终止该段；柱子=镜向反射
-                // 并以剩余射程递归），每段写入 lightning_visual（客户端逐段画线）。
-                // 伤害 = 6+1×L 走 damage_player（KI 口径）；击退 = (100+目标魔法)×gx×JI。
+                // 098c 闪电（jb/Bb）：普通中立柱截停光束，敌方盾面反射光束。
+                enum BoltHit {
+                    Player(u32),
+                    Shield(u32),
+                    Pillar,
+                    Projectile(usize),
+                }
+
                 let gx = stats.damage;
-                let mut origin = {
-                    let p = &world.players[idx as usize];
-                    p.pos + towards(p.pos, target) * p.radius
-                };
-                let mut dir = towards(origin, target);
+                let caster = &world.players[idx as usize];
+                // 起点前移仅用于出光位置，近点也沿施法者中心确定的方向。
+                let mut dir = towards(caster.pos, target);
+                let mut origin = caster.pos + dir * caster.radius;
+                let mut ray_owner = idx;
+                let xi_aoe = caster.mastery[1] as f64;
                 // 时间精通：闪电射程 +15%/级（JASS jb 600×(1+.15ei)）。
                 let mut remaining = range * Fix64::from_num(ei_mult(true));
-                let caster_team = world.players.get(idx as usize).map(|p| p.team);
-                // 098c `xi` = 范围精通（AoE）：命中时在撞击点做 `sI`（半径 160×(1+.12xi)、地板 .15xi）。
-                let xi_aoe = world.players.get(idx as usize).map(|p| p.mastery[1] as f64).unwrap_or(0.0);
-                for _bounce in 0..4 {
-                    // 扫描本段最近命中：玩家 / 柱子 / 弹体（098c `Bb` 遍历 `kv` 全对象）。
+                // 两面近乎相贴的敌盾可能来回反射，沿用四段上限约束每次施法。
+                for _ in 0..4 {
+                    let caster_team = world.players[ray_owner as usize].team;
                     let mut best_t = remaining;
-                    let mut best_player: Option<u32> = None;
-                    let mut best_pillar: Option<usize> = None;
-                    let mut best_proj: Option<usize> = None;
-                    for q in world.players.iter() {
-                        if !q.alive || q.id == idx || Some(q.team) == caster_team {
+                    let mut hit = None;
+                    for q in &world.players {
+                        if !q.alive || q.id == ray_owner || q.team == caster_team {
                             continue;
                         }
-                        if let Some((t, _)) = World::ray_circle_t(origin, dir, q.pos, q.radius) {
+                        let (radius, candidate) = if q.shield() {
+                            let offset = q.pos - origin;
+                            let forward = offset.dot(dir);
+                            let shield_radius = Fix64::from_num(120);
+                            // 原版盾面只接收从前方相交的光束，恰好相切时不反射。
+                            if forward <= Fix64::ZERO
+                                || offset.length_squared() - forward * forward >= shield_radius * shield_radius
+                            {
+                                continue;
+                            }
+                            (shield_radius, BoltHit::Shield(q.id))
+                        } else {
+                            (q.radius, BoltHit::Player(q.id))
+                        };
+                        if let Some((t, _)) = World::ray_circle_t(origin, dir, q.pos, radius) {
                             if t < best_t {
                                 best_t = t;
-                                best_player = Some(q.id);
-                                best_pillar = None;
-                                best_proj = None;
+                                hit = Some(candidate);
                             }
                         }
                     }
-                    for (oi, o) in world.obstacles.iter().enumerate() {
+                    for o in &world.obstacles {
                         if let Some((t, _)) = World::ray_circle_t(origin, dir, o.pos, o.radius) {
                             if t < best_t {
                                 best_t = t;
-                                best_player = None;
-                                best_pillar = Some(oi);
-                                best_proj = None;
+                                hit = Some(BoltHit::Pillar);
                             }
                         }
                     }
-                    // 098c `Bb` 过滤：`Av[+2]`（可与弹体碰撞）且（异队 或 是火球）；排除反射盾。
+                    // 098c `Bb` 过滤：`Av[+2]`（可与弹体碰撞）且（异队或是火球）。
                     for (pi, pr) in world.projectiles.iter().enumerate() {
                         if !pr.alive {
                             continue;
                         }
-                        let (is_fb, pr_radius, collides) = match &pr.kind {
-                            ProjectileKind::W098b { radius, is_fireball, col_mask, .. } => {
-                                (*is_fireball, *radius, *col_mask & W098B_COL_MISSILE != 0)
-                            }
-                            _ => continue,
+                        let ProjectileKind::W098b { radius, is_fireball, col_mask, .. } = &pr.kind else {
+                            continue;
                         };
-                        if !collides {
+                        if *col_mask & W098B_COL_MISSILE == 0 {
                             continue;
                         }
-                        let enemy = world.players.get(pr.owner as usize).map(|p| p.team) != caster_team;
-                        if !enemy && !is_fb {
+                        let enemy = world.players.get(pr.owner as usize).map(|p| p.team) != Some(caster_team);
+                        if !enemy && !*is_fireball {
                             continue;
                         }
-                        if let Some((t, _)) = World::ray_circle_t(origin, dir, pr.pos, pr_radius) {
+                        if let Some((t, _)) = World::ray_circle_t(origin, dir, pr.pos, *radius) {
                             if t < best_t {
                                 best_t = t;
-                                best_player = None;
-                                best_pillar = None;
-                                best_proj = Some(pi);
+                                hit = Some(BoltHit::Projectile(pi));
                             }
                         }
                     }
+                    if matches!(hit, Some(BoltHit::Shield(_))) && best_t == Fix64::ZERO {
+                        break; // 出光点已在敌盾内，不再抛出反射射线。
+                    }
                     let seg_end = origin + dir * best_t;
                     world.lightning_visual.push((origin, seg_end, Fix64::from_num(0.1)));
-                    // 098c `sI`：命中（战/弹）时在撞击点做范围精通 AoE（`uI` 仍为真）。
-                    // `victim` = 直击者（命中单位时传入）→ `sI`→`pI` 跳过 `Iv` 位集里的直击者（§21.1）。
+                    // 命中时在接触点做范围精通溅射；直击术士不吃同点 AoE（098c `sI`）。
                     let aoe_at_hit = |w: &mut World, victim: Option<u32>| {
                         if xi_aoe > 0.0 {
                             let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi_aoe));
                             let qi = 0.15 * xi_aoe;
-                            if w.lightning_splash_damage(seg_end, idx, gx, radius, qi, victim) > 0 {
+                            if w.lightning_splash_damage(seg_end, ray_owner, gx, radius, qi, victim) > 0 {
                                 w.combat_events.push(CombatEvent::Splash { pos: seg_end, radius });
                             }
                         }
                     };
-                    if let Some(pid) = best_player {
-                        // 玩家命中：KI 伤害 + 击退，光束终止（098c：单段只结算一名玩家）。
-                        let vmana = world.players[pid as usize].mana;
-                        let vic_hn = world.players[pid as usize].dmg_taken_mult;
-                        let atk_gn = world.players.get(idx as usize).map(|a| a.gn_factor()).unwrap_or(1.0);
-                        world.damage_player(pid, gx, Some(idx));
-                        if let Some(p) = world.players.get_mut(pid as usize) {
-                            if p.alive {
-                                let kb = warlock_ki_knockback(vmana, gx, kb_ji, atk_gn, vic_hn);
-                                p.push_knockback(dir * kb * world.knockback_mult);
+                    match hit {
+                        Some(BoltHit::Shield(owner)) => {
+                            remaining -= best_t;
+                            if remaining <= Fix64::from_num(100) {
+                                break;
+                            }
+                            let normal = seg_end - world.players[owner as usize].pos;
+                            dir = crate::fix::bounce_off(dir, normal, Fix64::ONE);
+                            origin = seg_end;
+                            ray_owner = owner;
+                            continue;
+                        }
+                        Some(BoltHit::Player(pid)) => {
+                            let vmana = world.players[pid as usize].mana;
+                            let vic_hn = world.players[pid as usize].dmg_taken_mult;
+                            let atk_gn = world.players[ray_owner as usize].gn_factor();
+                            world.damage_player(pid, gx, Some(ray_owner));
+                            if let Some(p) = world.players.get_mut(pid as usize) {
+                                if p.alive {
+                                    let kb = warlock_ki_knockback(vmana, gx, kb_ji, atk_gn, vic_hn);
+                                    p.push_knockback(dir * kb * world.knockback_mult);
+                                }
+                            }
+                            aoe_at_hit(world, Some(pid));
+                        }
+                        Some(BoltHit::Projectile(pi)) => {
+                            let owner = world.projectiles[pi].owner;
+                            let ppos = world.projectiles[pi].pos;
+                            let (is_fb, fbdmg, blast, blast_dmg, kb_ji_p, blast_floor) = match &world.projectiles[pi].kind {
+                                ProjectileKind::W098b { is_fireball, gx, blast, blast_dmg, kb_ji, blast_floor, .. } => {
+                                    (*is_fireball, *gx, *blast, *blast_dmg, *kb_ji, *blast_floor)
+                                }
+                                _ => unreachable!(),
+                            };
+                            let same_team = world.players.get(owner as usize).map(|p| p.team) == Some(caster_team);
+                            if is_fb && same_team {
+                                // 098c `pI` 引爆己方火球：半径 230、伤害 `2*(cX+火球伤)/3`、地板 .6。
+                                let cxf = gx.to_num::<f64>();
+                                let fbd = fbdmg.to_num::<f64>();
+                                let dmg = Fix64::from_num((2.0 * (cxf + fbd) / 3.0).max(0.0));
+                                let r = Fix64::from_num(230.0);
+                                world.lightning_splash_damage(ppos, ray_owner, dmg, r, 0.6, None);
+                                world.combat_events.push(CombatEvent::Splash { pos: ppos, radius: r });
+                                world.projectiles[pi].alive = false;
+                            } else {
+                                // 098c：触发该弹体的 `Jv`（销毁回调）；我们销毁并按 `blast` 触发爆炸。
+                                world.projectiles[pi].alive = false;
+                                if let Some(r) = blast {
+                                    world.explode_at(ppos, owner, r, blast_dmg, Fix64::from_num(100.0) * blast_dmg * kb_ji_p, false, DeniedMode::Off, DmgFalloff::FloorMul(blast_floor), KbAttn::Fixed);
+                                }
+                                aoe_at_hit(world, None);
                             }
                         }
-                        aoe_at_hit(world, Some(pid));
-                        break;
+                        Some(BoltHit::Pillar) => aoe_at_hit(world, None),
+                        None => {} // 无命中时光束到射程终点，不触发范围精通。
                     }
-                    if let Some(pi) = best_proj {
-                        let owner = world.projectiles[pi].owner;
-                        let ppos = world.projectiles[pi].pos;
-                        let (is_fb, fbdmg, blast, blast_dmg, kb_ji_p, blast_floor) = match &world.projectiles[pi].kind {
-                            ProjectileKind::W098b { is_fireball, gx, blast, blast_dmg, kb_ji, blast_floor, .. } => {
-                                (*is_fireball, *gx, *blast, *blast_dmg, *kb_ji, *blast_floor)
-                            }
-                            _ => unreachable!(),
-                        };
-                        let same_team = world.players.get(owner as usize).map(|p| p.team) == caster_team;
-                        if is_fb && same_team {
-                            // 098c `pI` 引爆己方火球：半径 230、伤害 `2*(cX+火球伤)/3`、地板 .6。
-                            let cxf = gx.to_num::<f64>();
-                            let fbd = fbdmg.to_num::<f64>();
-                            let dmg = Fix64::from_num((2.0 * (cxf + fbd) / 3.0).max(0.0));
-                            let r = Fix64::from_num(230.0);
-                            world.lightning_splash_damage(ppos, idx, dmg, r, 0.6, None);
-                            world.combat_events.push(CombatEvent::Splash { pos: ppos, radius: r });
-                            world.projectiles[pi].alive = false;
-                            // `uI=false` → 不再做末端 AoE
-                            break;
-                        } else {
-                            // 098c：触发该弹体的 `Jv`（销毁回调）；我们销毁并按 `blast` 触发爆炸。
-                            world.projectiles[pi].alive = false;
-                            if let Some(r) = blast {
-                                world.explode_at(ppos, owner, r, blast_dmg, Fix64::from_num(100.0) * blast_dmg * kb_ji_p, false, DeniedMode::Off, DmgFalloff::FloorMul(blast_floor), KbAttn::Fixed);
-                            }
-                            aoe_at_hit(world, None);
-                            break;
-                        }
-                    }
-                    if let Some(oi) = best_pillar {
-                        // 柱子反射（098c Bb 反射段，D9 技能手感批）：镜向方向继续，剩余射程递减
-                        let normal = (origin + dir * best_t - world.obstacles[oi].pos).normalized();
-                        origin = seg_end + normal;
-                        dir = crate::fix::mirror_by(dir, normal);
-                        remaining -= best_t;
-                        continue;
-                    }
-                    break; // 无命中：光束到射程终点（`uI=false`，不做末端 AoE）
+                    break;
                 }
             }
             SkillEffect::Missile { .. } => {
@@ -11643,6 +11653,83 @@ mod tests {
         assert!(hp1 - world.players[1].hp >= Fix64::from_num(6.9), "直伤≈7（容差含全局回血漂移）");
         assert!(!world.lightning_visual.is_empty(), "应写 lightning_visual 供 client 画线");
         assert!(world.players[1].pos.x > d60(5.0), "闪电应击退敌人");
+    }
+
+    #[test]
+    fn s002_lightning_aims_from_caster_center_for_near_and_far_clicks() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for (aim_x, hit_slot) in [(10, 1), (-10, 2), (100, 1), (-100, 2), (0, 1)] {
+            let mut world = World::new(3, 953);
+            world.obstacles.clear();
+            world.ice.clear();
+            world.configure_regen(0.0);
+            for (player, x) in world.players.iter_mut().zip([0, 150, -150]) {
+                player.pos = Vec2::new(Fix64::from_num(x), Fix64::ZERO);
+                player.move_target = None;
+            }
+            let caster_radius = world.players[0].radius;
+            let aim = Vec2::new(Fix64::from_num(aim_x), Fix64::ZERO);
+            let mut inputs = vec![PlayerInput::default(); 3];
+            inputs[0].cast = Some((SkillId::S002, Some(aim)));
+
+            world.step(inputs, dt);
+
+            let other_slot = 3 - hit_slot;
+            assert_eq!(world.damage_matrix[0][hit_slot], Fix64::from_num(7), "aim={aim_x}");
+            assert_eq!(world.damage_matrix[0][other_slot], Fix64::ZERO, "aim={aim_x}");
+            let [(from, to, _)] = world.lightning_visual.as_slice() else {
+                panic!("expected one lightning segment, aim={aim_x}");
+            };
+            if hit_slot == 1 {
+                assert_eq!(from.x, caster_radius, "aim={aim_x}");
+                assert!(to.x > from.x, "aim={aim_x}");
+            } else {
+                assert_eq!(from.x, -caster_radius, "aim={aim_x}");
+                assert!(to.x < from.x, "aim={aim_x}");
+            }
+        }
+    }
+
+    #[test]
+    fn s002_lightning_stops_at_neutral_pillar_and_splashes_once_with_mastery() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let pos = |x: i32, y: i32| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut base = World::new(3, 953);
+        base.obstacles.clear();
+        base.ice.clear();
+        base.configure_regen(0.0);
+        base.players[0].pos = Vec2::ZERO;
+        base.players[1].pos = pos(350, 0);
+        base.players[2].pos = pos(140, 100);
+        let mut inputs = vec![PlayerInput::default(); 3];
+        inputs[0].cast = Some((SkillId::S002, Some(pos(500, 0))));
+
+        let mut unobstructed = base.clone();
+        unobstructed.step(inputs.clone(), dt);
+        assert_eq!(unobstructed.damage_matrix[0][1], Fix64::from_num(7));
+
+        let pillar = Obstacle::new(pos(180, 0), 40.0);
+        base.obstacles.push(pillar);
+        for mastery in [0, 1] {
+            let mut world = base.clone();
+            world.players[0].mastery[1] = mastery;
+
+            world.step(inputs.clone(), dt);
+
+            let [(_, end, _)] = world.lightning_visual.as_slice() else {
+                panic!("a neutral pillar should terminate a single lightning segment");
+            };
+            assert_eq!(*end, pos(140, 0));
+            assert_eq!(world.obstacles[0].hp, pillar.hp);
+            assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+            let splashes = world.combat_events.iter().filter(|event| {
+                matches!(event, CombatEvent::Splash { pos: center, .. } if *center == *end)
+            }).count();
+            assert_eq!(splashes, usize::from(mastery));
+            let bystander_damage = base.players[2].hp - world.players[2].hp;
+            assert_eq!(world.damage_matrix[0][2], bystander_damage);
+            assert_eq!(bystander_damage > Fix64::ZERO, mastery > 0);
+        }
     }
 
     /// S008 陨石：直飞命中（或到期）触发 200 半径 AoE 爆炸——旁边玩家被波及。

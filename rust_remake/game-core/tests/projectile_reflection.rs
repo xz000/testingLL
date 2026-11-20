@@ -209,3 +209,99 @@ fn reflected_boomerang_enters_home_with_mirrored_velocity_and_original_owner() {
         bob_phase: BoomerangPhase::Home, vel, remaining, ..
     } if vel == expected && remaining == Fix64::ZERO));
 }
+
+#[test]
+fn reflected_lightning_hits_original_caster_and_credits_shield_owner() {
+    let mut world = arena();
+    world.players[1].pos = point(250, 0);
+    world.players[0].hp = Fix64::from_num(5);
+    activate_shield(&mut world, 1);
+    let shield_hp = world.players[1].hp;
+    let mut without_shield = world.clone();
+    without_shield.players[1].remove_buff(BuffKind::Reflect);
+
+    let cast = Some((0, SkillId::S002, point(500, 0)));
+    step(&mut world, cast);
+    step(&mut without_shield, cast);
+
+    let [(_, impact, _), (reflected_from, reflected_to, _)] = world.lightning_visual.as_slice()
+    else {
+        panic!("expected one incident and one reflected segment");
+    };
+    assert_eq!(*impact, point(130, 0));
+    assert_eq!(*reflected_from, *impact);
+    assert_eq!(*reflected_to, point(30, 0));
+    assert_eq!(world.players[1].hp, shield_hp);
+    assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+    assert_eq!(world.damage_matrix[1][0], Fix64::from_num(7));
+    assert!(!world.players[0].alive);
+    assert_eq!(world.take_kills(), vec![(1, 0)]);
+    assert_eq!(without_shield.damage_matrix[0][1], Fix64::from_num(7));
+    assert!(without_shield.players[0].alive);
+}
+
+#[test]
+fn lightning_reflects_off_shield_even_when_it_would_miss_the_body() {
+    let mut world = arena();
+    world.players[0].pos = point(0, 90);
+    world.players[1].pos = point(250, 0);
+    activate_shield(&mut world, 1);
+    let mut without_shield = world.clone();
+    without_shield.players[1].remove_buff(BuffKind::Reflect);
+
+    let cast = Some((0, SkillId::S002, point(500, 90)));
+    step(&mut world, cast);
+    step(&mut without_shield, cast);
+
+    let [(_, impact, _), (reflected_from, reflected_to, _)] = world.lightning_visual.as_slice()
+    else {
+        panic!("expected reflection at the shield outside the player's body");
+    };
+    assert!(impact.x > Fix64::from_num(130) && impact.x < Fix64::from_num(220));
+    assert_eq!(*reflected_from, *impact);
+    assert!(reflected_to.y > impact.y);
+    assert_eq!(without_shield.lightning_visual.len(), 1);
+    assert_eq!(world.players[1].hp, without_shield.players[1].hp);
+}
+
+#[test]
+fn lightning_stops_at_pillar_or_shield_when_it_cannot_continue() {
+    for (shield_x, pillar_first, expected_end) in [(250, true, 95), (650, false, 530)] {
+        let mut world = arena();
+        world.players[1].pos = point(shield_x, 0);
+        activate_shield(&mut world, 1);
+        if pillar_first {
+            world.obstacles.push(Obstacle::new(point(120, 0), 25.0));
+        }
+
+        step(&mut world, Some((0, SkillId::S002, point(800, 0))));
+
+        let [(_, end, _)] = world.lightning_visual.as_slice() else {
+            panic!("expected one terminal segment with shield at {shield_x}");
+        };
+        assert_eq!(*end, point(expected_end, 0));
+        assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+        assert_eq!(world.damage_matrix[1][0], Fix64::ZERO);
+    }
+}
+
+#[test]
+fn lightning_stops_inside_an_enemy_shield_and_passes_a_friendly_one() {
+    let mut world = arena();
+    world.players[1].pos = point(100, 0);
+    world.players[2].pos = point(350, 0);
+    activate_shield(&mut world, 1);
+    let mut friendly = world.clone();
+    friendly.players[1].team = friendly.players[0].team;
+
+    let cast = Some((0, SkillId::S002, point(500, 0)));
+    step(&mut world, cast);
+    step(&mut friendly, cast);
+
+    assert!(world.lightning_visual.is_empty());
+    assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+    assert_eq!(world.damage_matrix[0][2], Fix64::ZERO);
+    assert_eq!(friendly.lightning_visual.len(), 1);
+    assert_eq!(friendly.damage_matrix[0][1], Fix64::ZERO);
+    assert_eq!(friendly.damage_matrix[0][2], Fix64::from_num(7));
+}
