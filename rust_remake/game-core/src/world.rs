@@ -4552,6 +4552,7 @@ impl World {
         let mut hits: Vec<u32> = Vec::new();
         // 098c `hI` 的攻方吸血（`PX(HI,HX*.08*vi)` + 物品 `lifesteal`）：累计对敌造成的伤害后回血。
         let mut dealt_enemy = Fix64::ZERO;
+        let mut damage_row = self.damage_matrix.get_mut(owner as usize);
         for p in self.players.iter_mut() {
             if !p.alive
                 || (exclude_owner && p.id == owner)
@@ -4595,6 +4596,13 @@ impl World {
                     hit_enemies += 1;
                     hits.push(p.id);
                     dealt_enemy += dmg;
+                    // 与直击用同一个统计口径：最终伤害修正后、扣血钳制和疾跑返还前。
+                    if let Some(total) = damage_row
+                        .as_deref_mut()
+                        .and_then(|row| row.get_mut(p.id as usize))
+                    {
+                        *total += dmg;
+                    }
                 }
                 if p.hp == Fix64::ZERO {
                     p.alive = false;
@@ -4621,6 +4629,12 @@ impl World {
                     }
                     p.push_knockback(dir * Fix64::from_num(dyn_force * falloff.to_num::<f64>()) * self.knockback_mult);
                 }
+            }
+        }
+        // 先归集伤害，再提交死亡。化身死亡时 record_death 仍可清空该化身的累计值。
+        if self.mode == 3 {
+            if let Some(score) = self.avatar_score.get_mut(owner as usize) {
+                *score += dealt_enemy;
             }
         }
         // 098c `hI` 吸血：攻方按对敌总伤害回血（`vi` 生命精通 8%/级 + 物品 `lifesteal`）。
@@ -9921,6 +9935,31 @@ mod tests {
         let none = vec![PlayerInput::default(); 4];
         v.step(none, Fix64::from_num(1.0 / 60.0));
         assert!(v.combat_events.is_empty(), "step 应清空上一帧表现事件");
+    }
+
+    #[test]
+    fn explosion_credits_adjusted_damage_and_skips_allies_and_direct_hit_target() {
+        let mut world = World::new(4, 21);
+        world.configure_mode(3);
+        for player in &mut world.players {
+            player.pos = Vec2::ZERO;
+        }
+        world.players[0].growth = 1.0;
+        world.players[1].team = world.players[0].team;
+        world.players[3].dmg_taken_mult = 0.5;
+        world.players[3].hp = Fix64::ONE;
+
+        let hits = world.explode_at_ex(
+            Vec2::ZERO, 0, Fix64::from_num(100), Fix64::from_num(8), Fix64::ZERO,
+            true, DeniedMode::Off, DmgFalloff::None, KbAttn::Fixed, Some(2),
+        );
+
+        assert_eq!(hits, 1);
+        let expected = Fix64::from_num(4);
+        assert_eq!(world.damage_matrix[0], [Fix64::ZERO, Fix64::ZERO, Fix64::ZERO, expected]);
+        assert_eq!(world.avatar_score[0], expected);
+        assert_eq!(world.players[0].growth, 1.0);
+        assert_eq!(world.take_kills(), vec![(0, 3)]);
     }
 
     /// 接触 AoE（`bA`/`SI`）：`splash_damage` 返回命中数（供表现事件决定是否画圈）。

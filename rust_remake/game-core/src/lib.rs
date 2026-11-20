@@ -127,4 +127,5 @@ pub fn version() -> &'static str {
 // Steam FFA commits the round at the terminal simulation frame starting in v70.
 // v71 aligns FFA settlement. v72 scopes Steam game traffic to its Lobby and
 // tags configuration uploads and broadcasts with their target round.
-pub const PROTOCOL_VERSION: u32 = 72;
+// v73 records explosion damage in the authoritative damage ledger.
+pub const PROTOCOL_VERSION: u32 = 73;

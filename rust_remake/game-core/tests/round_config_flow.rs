@@ -154,3 +154,138 @@ fn avatar_mode_keeps_damage_points() {
     assert_eq!(meta.profiles[0].damage_this_round, 40.0);
     assert_eq!(meta.profiles[0].score, 2);
 }
+
+#[test]
+fn fireball_blast_contribution_in_default_round() {
+    use game_core::world::{CombatEvent, Obstacle};
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let pos = |x: i32, y: i32| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+    let idle = vec![PlayerInput::default(); 3];
+    let mut base = World::new(3, 21);
+    let config = MatchConfig {
+        gold_rewards_enabled: true,
+        gold_per_round: 0,
+        gold_per_assist: 5,
+        gold_per_kill: 3,
+        gold_per_most_damage: 7,
+        ..Default::default()
+    };
+    let mut meta = MatchState::new(config, &[0, 1, 2], base.players[0].skill_levels.len());
+    meta.begin_first_round_config();
+    assert!(meta.profiles[0].buy_mastery(1));
+    for (p, profile) in base.players.iter_mut().zip(&meta.profiles) {
+        p.apply_profile_sync(profile);
+    }
+    assert!(meta.tick_learning(41.0));
+    base.reset_round();
+    base.base_regen = 0.0;
+    base.obstacles.clear();
+    base.ice.clear();
+    base.players[0].pos = pos(-500, -200);
+    base.players[1].pos = pos(250, 350);
+    base.players[2].pos = pos(-250, -110);
+
+    // Observe the actual shot and its burst, including a bystander near the
+    // natural end of flight. Stop on disappearance, before any later lava hit.
+    let fire = |w: &mut World, owner: usize, aim: Vec2| {
+        let mut last_airborne = None;
+        for frame in 0..150 {
+            let mut inputs = idle.clone();
+            if frame == 0 { inputs[owner].cast = Some((SkillId::S000, Some(aim))); }
+            w.step(inputs, dt);
+            if let Some(pr) = w.projectiles.iter().find(|p| p.alive && p.owner == owner as u32) {
+                last_airborne = Some(pr.pos);
+            } else if let Some(last) = last_airborne {
+                let burst = w.combat_events.iter().find_map(|e| match e {
+                    CombatEvent::Explode { pos, .. } => Some(*pos),
+                    _ => None,
+                });
+                return (last, burst);
+            }
+        }
+        panic!("fireball did not complete its flight");
+    };
+    let aim = pos(500, -200);
+    let contact = pos(-200, -200);
+    let mut direct = base.clone();
+    direct.players[1].pos = contact;
+    let (_, direct_burst) = fire(&mut direct, 0, aim);
+    let center = direct_burst.expect("unit impact burst");
+    let b_loss = base.players[1].hp - direct.players[1].hp;
+    let c_loss = base.players[2].hp - direct.players[2].hp;
+    assert_eq!(b_loss, Fix64::from_num(3.5));
+    assert_eq!(direct.damage_matrix[0][1], b_loss);
+    assert_eq!(direct.players[2].last_hit_by, Some(0));
+
+    // When the direct hit kills, swapping the two enemy slot IDs should
+    // still hit the surviving bystander at the same coordinates.
+    for (hit, bystander) in [(1, 2), (2, 1)] {
+        let mut w = base.clone();
+        w.players[hit].pos = contact;
+        w.players[hit].hp = Fix64::ONE;
+        w.players[bystander].pos = base.players[2].pos;
+        fire(&mut w, 0, aim);
+        assert_eq!(w.take_kills(), vec![(0, hit as u32)]);
+        assert_eq!(base.players[bystander].hp - w.players[bystander].hp, c_loss);
+        assert_eq!(w.players[bystander].last_hit_by, Some(0));
+    }
+
+    let mut pillar = base.clone();
+    pillar.obstacles.push(Obstacle::new(contact, 30.0));
+    let mut lethal = pillar.clone();
+    lethal.players[2].hp = Fix64::ONE;
+    let (_, pillar_burst) = fire(&mut pillar, 0, aim);
+    assert_eq!(pillar_burst, Some(center));
+    assert_eq!(pillar.obstacles[0].hp, 33);
+    let splash = base.players[2].hp - pillar.players[2].hp;
+    assert!(splash > Fix64::ZERO && pillar.players[2].alive);
+    assert_eq!(pillar.players[2].last_hit_by, Some(0));
+    fire(&mut lethal, 0, aim);
+    assert!(!lethal.players[2].alive);
+    assert_eq!(lethal.take_kills(), vec![(0, 2)]);
+
+    let mut miss = base.clone();
+    miss.players[2].pos = pos(500, -110);
+    let (last, burst) = fire(&mut miss, 0, aim);
+    assert!((last - miss.players[2].pos).length() < Fix64::from_num(160));
+    assert_eq!(burst, None);
+    assert_eq!(miss.players[2].hp, base.players[2].hp);
+    assert_eq!(miss.players[2].last_hit_by, None);
+
+    // A hits C via the same pillar twice. B then finishes C with a basic
+    // fireball. Restore C's position only after the first knockback expires.
+    for _ in 0..360 { pillar.step(idle.clone(), dt); }
+    assert_eq!(pillar.players[2].hp, base.players[2].hp - splash);
+    pillar.players[2].pos = base.players[2].pos;
+    fire(&mut pillar, 0, aim);
+    let splash_total = base.players[2].hp - pillar.players[2].hp;
+    assert_eq!(splash_total, splash + splash);
+    let recorded = pillar.damage_matrix[0][2];
+    for _ in 0..360 { pillar.step(idle.clone(), dt); }
+    assert_eq!(base.players[2].hp - pillar.players[2].hp, splash_total);
+    pillar.players[2].hp = Fix64::ONE;
+    let target = pillar.players[2].pos;
+    fire(&mut pillar, 1, target);
+    assert_eq!(pillar.clone().take_kills(), vec![(1, 2)]);
+    let finisher = pillar.damage_matrix[1][2];
+    assert!(splash_total > finisher && finisher > Fix64::ZERO);
+    let assist = pillar.assist_damager_of(2, 1);
+    // B has never been hit in this branch. An unattributed lava death ends
+    // the round without supplying further damage or kill credit to A.
+    pillar.players[1].hp = Fix64::from_num(0.05);
+    pillar.players[1].pos = pos(1800, 0);
+    pillar.step(idle, dt);
+    assert_eq!(pillar.round_winners(), vec![0]);
+    let before_gold = [meta.profiles[0].gold, meta.profiles[1].gold, meta.profiles[2].gold];
+    settle_default_round(&mut pillar, &mut meta);
+    let a = &meta.profiles[0];
+    assert_eq!(a.total_kills, 0);
+    assert_eq!(meta.profiles[1].total_kills, 1);
+    eprintln!("center={center:?}, unit: B={b_loss}, C={c_loss}, C recorded={}, pillar: C={splash}, lethal A total={}, two blasts={splash_total}, recorded={recorded}, B finisher={finisher}, assist={assist:?}, A settled damage={}, score={}", direct.damage_matrix[0][2], lethal.round_damage_of(0), a.total_damage, a.score);
+    assert_eq!((direct.damage_matrix[0][2], recorded, assist, a.total_damage, a.score),
+        (c_loss, splash_total, Some(0), splash_total.to_num::<f64>(), 2),
+        "AUDIT_FIREBALL_BLAST_CREDIT: bystander damage is missing from the damage and assist ledger");
+    assert_eq!(meta.profiles[0].gold - before_gold[0], 12, "assist and most damage rewards belong to A");
+    assert_eq!(meta.profiles[1].gold - before_gold[1], 3, "only the kill reward belongs to B");
+    assert_eq!(meta.profiles[2].gold, before_gold[2]);
+}
