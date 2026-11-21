@@ -3675,7 +3675,7 @@ impl Game {
                 draw_ring!(ring, Color::from_rgba(255, 130, 40, 220));
                 ring += 4.0;
             }
-            // 反射盾 → 青色环
+            // 青色状态环提示反射盾已生效，实际碰撞仍发生在角色本体边缘。
             if p.shield() {
                 draw_ring!(ring, Color::from_rgba(120, 210, 255, 200));
                 ring += 4.0;
@@ -3716,19 +3716,6 @@ impl Game {
                 if let Some(sid) = steam_id_of {
                     let _ = self.steam_draw_avatar(&mut canvas, sid, fx - r * 0.62, fy - r * 0.62, r * 1.24);
                 }
-            }
-
-            // 护盾：外圈浅色圆环（护盾激活时）
-            if p.shield() {
-                let sring = Mesh::new_circle(
-                    &ctx.gfx,
-                    DrawMode::stroke(3.0),
-                    Point2 { x: fx, y: fy },
-                    r + 6.0,
-                    0.5,
-                    Color::from_rgba(120, 210, 255, 190),
-                )?;
-                canvas.draw(&sring, graphics::DrawParam::new());
             }
 
             // 施法前摇提示：只对“自己”显示（其他客户端不应看到蓄力动画，只看到释放瞬间的效果）。
