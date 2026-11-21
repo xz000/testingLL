@@ -113,6 +113,8 @@ Steam 战斗期及学习期 `steam_rejoin_handshaking` 分支收到快照后，�
 
 ## 回合结束时的额外帧可能进入下一回合
 
+> 本节保留较早的模型与探针。默认 Steam FFA 已在终帧后停止产帧，学习期的接收也已统一分派。现行回归替代离线脚本中依赖“学习期丢帧”前提的条目，见[切局时迟到的终帧](docs/reviewed/STEAM_LOCKSTEP.md#切局时迟到的终帧)。
+
 Steam host 每次 update 可在 `while accumulator >= TICK` 内推进多帧；client 也可按 accumulator 或追帧推进多帧。普通回合 `world.round_over()` 在这些循环**之后**检查，而不是每个权威帧后立即停止。如果结束帧之后 host 在同一 update 又产生一帧，client 却在处理结束帧后结束自己的 update 并进入学习期，客户端可能尚未消费 host 多产的旧帧。`ClientLockstep::step_frame` 会把同批后续帧缓存到 `pending`；学习期 `pump_learning` 和 `recv_cfg_all` 不清这个 pending，普通配置完成也没有对齐起始帧。
 
 `net::tests::audit_extra_old_round_frame_not_applied_after_config_sync` 使用真实 host/client 锁步状态机、两份核心 World、配置汇总广播和内存传输：受控安排双方在最后一名对手出界死亡后按不同 update 分组推进，client 留下一条旧帧；正常配置同步、两端重置下一轮世界后，host 开始新帧而 client 先消费旧帧。测试以不同移动目标区分前后帧，确认新轮基线原本相同，但各推进一帧后世界哈希不同。该 ignored 测试按预期失败，已纳入离线一键检查。

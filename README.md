@@ -99,6 +99,7 @@ powershell -ExecutionPolicy Bypass -File run-steam.ps1
 | `+connect_lobby <id>` | 由 Steam 邀请链接直接进入大厅 |
 | `--players <N>` | 覆盖房间人数 |
 | `--lang <auto\|zh\|en>` | 本次启动的语言覆盖（不写盘） |
+| `--no-audio` | 本次启动跳过音频设备初始化。默认会尝试开启声音，设备打不开时自动静音运行 |
 
 ---
 

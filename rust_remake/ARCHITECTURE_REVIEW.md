@@ -358,6 +358,8 @@ cargo test -p net --offline audit_learning_dropped_old_frame_retransmitted_after
 
 **最后一帧缺口的收包边界。** 完整客户端迁移先周期发送 `ReconnectReq`，定向快照到来后调用 `finish_migration_with_snapshot`，它尝试一次 `apply_resync`，再应用世界并结束迁移。换主兜底路径也会先设基线，再尝试收快照与 Resync。上述正向对照依靠第 81 帧使 client 发现缺少 80。`try_advance` 在 pending 为空时不会主动请求期望帧。
 
+> 以下两段记录较早实现。当前替代回归见[终帧补发与其他玩家归队](docs/reviewed/STEAM_LOCKSTEP.md#终帧补发与其他玩家归队)。
+
 新增网络层受控探针 `audit_resync_preserves_last_buffered_frame_without_successor`，人为按 Snapshot(80)、Frame(80)、Resync(80) 投递后不再发帧。`recv_snapshot` 取走快照，`apply_resync` 扫包时丢掉 Frame，随后设置期望 80；再轮询 30 次仍停在 80，且没有发补帧请求。该探针在指定标记失败，证明接口对这组输入的处理；**尚未证明当前 Steam host 在同一连接上会以这种顺序发送这三包**。host 的重连应答代码依次发送快照与 Resync，同源可靠通道的发送顺序、异步队列和其他发送入口仍需追踪，因此不能把这一受控排列直接报告为已发生的对局问题。另一种已记录的 Snapshot 到达而 Resync 尚未到达的受控反例见网络专题。
 
 **沿真实发送入口构造该顺序。** `audit_other_peer_reconnect_discards_final_frame` 用三名模拟 Steam 身份、新 host 的真实 `broadcast_snapshot → try_emit → poll(ReconnectReq)` 构造：新 host 先广播基线快照 80，接着发战斗帧 80；另一名玩家发送重连请求后，host 给其定向快照，并向所有已知 peer 广播 Resync 80。慢端使用 `rejoin_step → apply_resync`，先取到广播快照，再在扫描 Resync 时丢掉帧 80。无后继帧的 30 次轮询没有请求补帧，期望帧停在 80，探针按标记失败。
