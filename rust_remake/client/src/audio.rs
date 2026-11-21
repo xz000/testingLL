@@ -1,4 +1,4 @@
-//! 音效播放（`ggez::audio`，底层 rodio）。
+//! 独立于窗口初始化的 rodio 音效和音乐播放。
 //!
 //! 设计纪律（见 `AUDIO_PLAN.md`）：
 //! - **纯客户端**：只读事件源 → 播放，不进 `World` / 快照，不改 `PROTOCOL_VERSION`。
@@ -10,10 +10,11 @@
 
 use crate::audio_pack;
 use crate::local_settings::LocalSettings;
-use ggez::audio::{SoundData, SoundSource, Source};
-use ggez::Context;
+use rodio::{Decoder, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player, Source as _};
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 全部音效 cue。文件名与 `AUDIO_PLAN.md` 的「占位名」一致。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,34 +241,34 @@ fn find_builtin_bgm(scene: audio_pack::MusicScene) -> Option<PathBuf> {
     None
 }
 
-/// 读文件 → 解码 → `Source`；任一步失败返回 `None`（只记一行日志，不 panic）。
-fn load_source(ctx: &Context, path: &Path) -> Option<Source> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+type ClipDecoder = Decoder<Cursor<Arc<[u8]>>>;
+
+/// 读文件并验证格式。有问题时只跳过该素材。
+fn load_clip(path: &Path) -> Option<(Arc<[u8]>, ClipDecoder)> {
+    let bytes: Arc<[u8]> = match std::fs::read(path) {
+        Ok(b) => b.into(),
         Err(e) => {
             eprintln!("[audio] 读取 {path:?} 失败（忽略）：{e}");
             return None;
         }
     };
-    let data = match SoundData::from_bytes(&bytes) {
-        Ok(d) => d,
+    match Decoder::new(Cursor::new(bytes.clone())) {
+        Ok(decoder) => Some((bytes, decoder)),
         Err(e) => {
             eprintln!("[audio] 解码 {path:?} 失败（忽略，可能是 Opus 等不支持的格式）：{e}");
-            return None;
-        }
-    };
-    match Source::from_data(ctx, data) {
-        Ok(src) => Some(src),
-        Err(e) => {
-            eprintln!("[audio] 创建音源 {path:?} 失败（忽略）：{e}");
             None
         }
     }
 }
 
+struct SoundEffect {
+    data: Arc<[u8]>,
+    player: Player,
+}
+
 /// BGM 播放状态（支持交叉淡入淡出）。
 struct Music {
-    source: Source,
+    player: Player,
     scene: audio_pack::MusicScene,
     cur: f32,
     target: f32,
@@ -279,7 +280,7 @@ const FADE_PER_SEC: f32 = 1.5;
 /// 音量：`set_volume` 取值会被 rodio 夹到 `0.0..=1.0`。
 pub struct AudioBank {
     /// 音效：cue → 音频源（来源可为内置占位或选定音频包）。
-    sources: HashMap<AudioCue, Source>,
+    sources: HashMap<AudioCue, SoundEffect>,
     /// 当前 BGM（None = 无）。
     music: Option<Music>,
     /// 正在淡出的旧 BGM（交叉淡出用）。
@@ -289,13 +290,39 @@ pub struct AudioBank {
     sfx_pack_root: Option<PathBuf>,
     /// 当前生效的 BGM 包根（None = 内置）。
     music_pack_root: Option<PathBuf>,
+    /// 持有设备流直到所有音源释放。
+    output: Option<MixerDeviceSink>,
 }
 
 impl AudioBank {
     /// 加载全部素材；缺失的 cue 静默跳过（只记一行日志）。
     ///
     /// 若 `settings.sfx_pack` 指向一个有效音效包，则**整包覆盖**内置素材；否则用内置。
-    pub fn new(ctx: &Context, settings: &LocalSettings, packs: &[audio_pack::Pack]) -> Self {
+    pub fn new(settings: &LocalSettings, packs: &[audio_pack::Pack], enabled: bool) -> Self {
+        let output = if enabled {
+            DeviceSinkBuilder::open_default_sink().map(Some)
+        } else {
+            Ok(None)
+        };
+        Self::from_output(settings, packs, output)
+    }
+
+    fn from_output(
+        settings: &LocalSettings,
+        packs: &[audio_pack::Pack],
+        output: Result<Option<MixerDeviceSink>, DeviceSinkError>,
+    ) -> Self {
+        let output = match output {
+            Ok(Some(output)) => Some(output),
+            Ok(None) => {
+                crate::logging::log("[audio] output=disabled (--no-audio)");
+                None
+            }
+            Err(error) => {
+                crate::logging::log(&format!("[audio] output=unavailable ({error:?}) continuing without audio"));
+                None
+            }
+        };
         let mut bank = Self {
             sources: HashMap::new(),
             music: None,
@@ -303,9 +330,10 @@ impl AudioBank {
             settings: settings.clone(),
             sfx_pack_root: None,
             music_pack_root: None,
+            output,
         };
         bank.resolve_packs(packs);
-        bank.load_sfx(ctx);
+        bank.load_sfx();
         bank.apply_volumes();
         bank
     }
@@ -321,10 +349,10 @@ impl AudioBank {
     }
 
     /// 重新应用包选择并重载（设置里改包后调用）。旧 BGM 会淡出。
-    pub fn reload(&mut self, ctx: &Context, settings: &LocalSettings, packs: &[audio_pack::Pack]) {
+    pub fn reload(&mut self, settings: &LocalSettings, packs: &[audio_pack::Pack]) {
         self.settings = settings.clone();
         self.resolve_packs(packs);
-        self.load_sfx(ctx);
+        self.load_sfx();
         self.apply_volumes();
         if let Some(m) = self.music.take() {
             self.music_out.push(Music { target: 0.0, ..m });
@@ -332,8 +360,11 @@ impl AudioBank {
     }
 
     /// 加载音效（先试音频包，再回退内置）。
-    fn load_sfx(&mut self, ctx: &Context) {
+    fn load_sfx(&mut self) {
         self.sources.clear();
+        let Some(output) = &self.output else {
+            return;
+        };
         for &cue in AudioCue::ALL {
             let stem = cue.file().trim_end_matches(".wav");
             let path = self
@@ -342,8 +373,9 @@ impl AudioBank {
                 .and_then(|r| audio_pack::resolve_sfx(r, stem))
                 .or_else(|| find_asset(cue.file()));
             if let Some(p) = path {
-                if let Some(src) = load_source(ctx, &p) {
-                    self.sources.insert(cue, src);
+                if let Some((data, _)) = load_clip(&p) {
+                    let player = Player::connect_new(output.mixer());
+                    self.sources.insert(cue, SoundEffect { data, player });
                 }
             }
         }
@@ -362,8 +394,8 @@ impl AudioBank {
 
     fn apply_volumes(&mut self) {
         let v = self.current_volume();
-        for src in self.sources.values_mut() {
-            src.set_volume(v);
+        for effect in self.sources.values() {
+            effect.player.set_volume(v);
         }
     }
 
@@ -377,14 +409,21 @@ impl AudioBank {
         if vol <= 0.0 {
             return;
         }
-        if let Some(src) = self.sources.get_mut(&cue) {
-            src.set_volume(vol);
-            src.play();
+        if let Some(effect) = self.sources.get(&cue) {
+            if let Ok(decoder) = Decoder::new(Cursor::new(effect.data.clone())) {
+                effect.player.clear();
+                effect.player.set_volume(vol);
+                effect.player.append(decoder);
+                effect.player.play();
+            }
         }
     }
 
     /// 每帧推进 BGM：场景切换 + 交叉淡入淡出。`scene` 由 [`audio_pack::scene_for`] 推导。
-    pub fn update(&mut self, ctx: &Context, dt: f32, scene: audio_pack::MusicScene) {
+    pub fn update(&mut self, dt: f32, scene: audio_pack::MusicScene) {
+        let Some(output) = &self.output else {
+            return;
+        };
         let target = self.settings.effective_music();
         let same = self.music.as_ref().map(|m| m.scene) == Some(scene);
         if !same {
@@ -392,8 +431,8 @@ impl AudioBank {
                 self.music_out.push(Music { target: 0.0, ..m });
             }
             if target > 0.0 {
-                if let Some(src) = self.start_music(ctx, scene) {
-                    self.music = Some(Music { source: src, scene, cur: 0.0, target });
+                if let Some(player) = self.start_music(output, scene) {
+                    self.music = Some(Music { player, scene, cur: 0.0, target });
                 }
             }
         }
@@ -409,17 +448,17 @@ impl AudioBank {
     }
 
     /// 为某场景创建循环 BGM 音源（先试 BGM 包，再回退内置；都没有 → None）。
-    fn start_music(&self, ctx: &Context, scene: audio_pack::MusicScene) -> Option<Source> {
+    fn start_music(&self, output: &MixerDeviceSink, scene: audio_pack::MusicScene) -> Option<Player> {
         let path = self
             .music_pack_root
             .as_ref()
             .and_then(|r| audio_pack::resolve_bgm(r, scene))
             .or_else(|| find_builtin_bgm(scene))?;
-        let mut src = load_source(ctx, &path)?;
-        src.set_repeat(true);
-        src.set_volume(0.0);
-        src.play();
-        Some(src)
+        let (_, decoder) = load_clip(&path)?;
+        let player = Player::connect_new(output.mixer());
+        player.set_volume(0.0);
+        player.append(decoder.repeat_infinite());
+        Some(player)
     }
 }
 
@@ -432,7 +471,7 @@ fn ramp_music(m: Option<&mut Music>, dt: f32) {
         } else if m.cur > m.target {
             m.cur = (m.cur - step).max(m.target);
         }
-        m.source.set_volume(m.cur);
+        m.player.set_volume(m.cur);
     }
 }
 
@@ -440,6 +479,30 @@ fn ramp_music(m: Option<&mut Music>, dt: f32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_device_and_explicit_silent_mode_keep_audio_operations_safe() {
+        let settings = LocalSettings::default();
+        for mut bank in [
+            AudioBank::from_output(&settings, &[], Err(DeviceSinkError::NoDevice)),
+            AudioBank::new(&settings, &[], false),
+        ] {
+            bank.play(AudioCue::CombatHit);
+            bank.update(1.0, audio_pack::MusicScene::Menu);
+            bank.reload(&settings, &[]);
+            bank.apply(&settings);
+            bank.update(1.0, audio_pack::MusicScene::Battle);
+            assert_eq!(bank.loaded_count(), 0);
+            assert!(bank.music.is_none());
+            assert!(bank.music_out.is_empty());
+        }
+    }
+
+    #[test]
+    fn built_in_wav_decodes_with_the_same_rodio_backend() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/audio/ui_confirm.wav");
+        let (_, mut decoder) = load_clip(&path).expect("built-in UI WAV");
+        assert!(decoder.next().is_some());
+    }
     #[test]
     fn all_cues_have_unique_wav_names() {
         let mut files: Vec<&str> = AudioCue::ALL.iter().map(|c| c.file()).collect();

@@ -311,6 +311,7 @@ dependencies = [
  "ggez",
  "net",
  "net-steam",
+ "rodio",
  "winit",
 ]
 
@@ -836,7 +837,6 @@ dependencies = [
  "num-traits",
  "ordered-float",
  "pollster",
- "rodio",
  "serde",
  "toml",
  "wgpu",

@@ -1593,7 +1593,7 @@ fn ime_commit_suppresses_ascii(frame: u64, last_ime_commit_frame: u64) -> bool {
 }
 
 impl Game {
-    fn new(ctx: &mut Context, app: AppState) -> GameResult<Self> {
+    fn new(ctx: &mut Context, app: AppState, audio_enabled: bool) -> GameResult<Self> {
         // 注册中文字体：外置加载（LXGW 文楷，不内联进二进制）。
         // 发布版随 exe 一起分发，开发期在仓库 assets/ 下；缺失则直接报错。
         load_cjk_font(ctx)?;
@@ -1773,7 +1773,7 @@ impl Game {
         let icon_packs = icon_pack::discover(&icon_pack::default_roots());
         let mut icon_bank = icons::IconBank::new();
         icon_bank.set_pack(icon_pack_root(&local_settings, &icon_packs));
-        let audio = audio::AudioBank::new(ctx, &local_settings, &audio_packs);
+        let audio = audio::AudioBank::new(&local_settings, &audio_packs, audio_enabled);
         eprintln!(
             "[audio] 已加载 {}/{} 个音效素材（静音={}）；发现 {} 个音频包",
             audio.loaded_count(),
@@ -7204,11 +7204,11 @@ impl event::EventHandler for Game {
             self.pending_display_apply = false;
             self.apply_display_settings(ctx);
         }
-        // 音频包/BGM（纯客户端）：改包后重扫重载（需 `ctx`）；每帧推进 BGM 场景 + 淡入淡出。
+        // 音频包/BGM（纯客户端）：改包后重扫重载；每帧推进 BGM 场景 + 淡入淡出。
         if self.pending_audio_reload {
             self.pending_audio_reload = false;
             self.audio_packs = audio_pack::discover(&audio_pack::default_roots());
-            self.audio.reload(ctx, &self.local_settings, &self.audio_packs);
+            self.audio.reload(&self.local_settings, &self.audio_packs);
             // 图标包同批重扫（I1 暂借音频“改包”信号；I3 加图标设置项后独立触发）。
             self.rescan_icon_packs();
         }
@@ -7217,7 +7217,7 @@ impl event::EventHandler for Game {
         let scene = self
             .audition_scene
             .unwrap_or_else(|| audio_pack::scene_for(is_menu, self.pre_game_config, finished));
-        self.audio.update(ctx, dt as f32, scene);
+        self.audio.update(dt as f32, scene);
         #[cfg(feature = "steam")]
         {
             // 每帧泵一次 Steam 回调：保证创意工坊「创建物品/上传」回调在任何界面都能推进
@@ -14246,7 +14246,7 @@ fn main() -> GameResult {
         )
         .build()?;
 
-    let mut game = Game::new(&mut ctx, app)?;
+    let mut game = Game::new(&mut ctx, app, !args.iter().any(|arg| arg == "--no-audio"))?;
     // 自适应分辨率 / 全屏：建窗后按当前显示器算一次（固定窗口档已在建窗时生效）。
     if game.local_settings.window_resolution == local_settings::ResolutionPref::Adaptive
         || game.local_settings.fullscreen.is_fullscreen()
