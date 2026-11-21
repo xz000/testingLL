@@ -848,6 +848,10 @@ impl MatchState {
     /// 记录击杀（由 World 报告或由外部按规则上报），给击杀者发金币。
     /// 返回：是否本场 First Blood（供播报；D9 批次3）。
     pub fn register_kill(&mut self, killer_id: u32) -> bool {
+        self.credit_kill(killer_id, true)
+    }
+
+    fn credit_kill(&mut self, killer_id: u32, counts_for_streak: bool) -> bool {
         let first = !self.first_blood_taken;
         self.first_blood_taken = true;
         let kill_gold = self.config.kill_gold();
@@ -859,7 +863,9 @@ impl MatchState {
             p.total_kills += 1;
             p.gold += kill_gold;
             p.score += self.config.score_per_kill;
-            p.current_streak += 1; // 连杀计数（死亡清零在 register_death）
+            if counts_for_streak {
+                p.current_streak += 1;
+            }
         }
         first
     }
@@ -936,6 +942,33 @@ impl MatchState {
             // 098c `Mo`（Win Gold Reward，全局默认 2）—— `-no reward` 时为 0。
             p.gold += self.config.win_gold();
         }
+    }
+
+    /// Settle one completed deathmatch frame. A score-target finish is committed once.
+    pub fn settle_deathmatch_frame(&mut self, world: &mut crate::world::World) -> bool {
+        if self.phase != MatchPhase::Fighting || self.config.game_mode != 2 || world.mode != 2 {
+            return false;
+        }
+
+        for death in world.take_deathmatch_deaths() {
+            if let Some((killer, alive)) = death.killer {
+                self.credit_kill(killer, alive);
+                if let Some(assistant) = world.assist_damager_of(death.victim, killer) {
+                    self.register_assists(death.victim, killer, &[assistant]);
+                }
+            }
+            self.register_death(death.victim);
+        }
+        if !self.profiles.iter().any(|p| p.score >= self.config.win_score) {
+            return false;
+        }
+
+        for profile in &mut self.profiles {
+            profile.total_damage += world.round_damage_of(profile.player_id);
+        }
+        let placement = self.final_ranking().into_iter().map(|(id, _)| id).collect();
+        self.finish_round(placement);
+        true
     }
 
     /// 连杀播报（098b Mn[3..10]）：大杀特杀(3)…超越神了(10)；None = 无播报。

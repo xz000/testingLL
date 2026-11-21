@@ -182,6 +182,9 @@ pub struct HostLockstep<T: Transport> {
     cfgs: Vec<Option<Vec<u8>>>,
     /// 各 client 的 cfg 自上次取用后是否新到 → 供上层在学习期**增量应用**到 `meta`。
     cfgs_dirty: Vec<bool>,
+    final_cfgs: Vec<bool>,
+    verified_cfgs: Vec<bool>,
+    config_proof: Option<(u64, Vec<u8>)>,
     /// host 自身（player 0）上报的配置（学习阶段结束时设定）。
     local_cfg: Option<Vec<u8>>,
     config_round: u32,
@@ -271,6 +274,9 @@ impl<T: Transport> HostLockstep<T> {
             frame_buf_capacity: 60,
             cfgs: vec![None; expected],
             cfgs_dirty: vec![false; expected],
+            final_cfgs: vec![false; expected],
+            verified_cfgs: vec![false; expected],
+            config_proof: None,
             local_cfg: None,
             config_round: 0,
             dropped: vec![false; expected],
@@ -989,6 +995,30 @@ impl<T: Transport> HostLockstep<T> {
         (0..self.expected).all(|c| !self.is_active(c) || self.dropped[c] || self.cfgs[c].is_some())
     }
 
+    pub fn all_final_cfgs(&self) -> bool {
+        self.all_cfgs() && self.all_shop_peers(&self.final_cfgs)
+    }
+
+    pub fn all_cfgs_verified(&self) -> bool {
+        self.config_proof.is_some() && self.all_shop_peers(&self.verified_cfgs)
+    }
+
+    fn all_shop_peers(&self, completed: &[bool]) -> bool {
+        completed.iter().enumerate().all(|(c, done)| *done || !self.is_active(c) || self.dropped[c])
+    }
+
+    /// At the bounded Steam cutoff, exclude peers which did not finish this barrier.
+    pub fn drop_shop_waiters(&mut self, verifying: bool) -> Vec<u8> {
+        let completed = if verifying { &self.verified_cfgs } else { &self.final_cfgs };
+        let slots: Vec<_> = completed.iter().enumerate()
+            .filter(|(c, done)| !**done && self.is_active(*c) && !self.dropped[*c])
+            .map(|(c, _)| self.client_indices[c]).collect();
+        for &slot in &slots {
+            self.mark_dropped(slot);
+        }
+        slots
+    }
+
     /// 合并所有【参与本局】端配置：`(player_index, bytes)`（host=0 在前，参与 client 随后），收齐才 Some。
     pub fn collect_cfgs(&self) -> Option<Vec<(u8, Vec<u8>)>> {
         if !self.all_cfgs() {
@@ -1014,21 +1044,47 @@ impl<T: Transport> HostLockstep<T> {
     }
 
     /// 广播 `PlayerCfgAll`（所有端完整配置 + 本局参与玩家原 index 列表）给所有 client。
-    pub fn broadcast_cfgs(&mut self, entries: &[(u8, Vec<u8>)]) {
-        // 未设参与集（满员/局域网）时 participants 退化为全量 orig（identity）。
-        let parts: Vec<u8> = if self.participants_orig.is_empty() {
+    pub fn config_participant_slots(&self) -> Vec<u8> {
+        if self.participants_orig.is_empty() {
             (0..(self.expected + self.local_base as usize)).map(|i| i as u8).collect()
         } else {
             self.participants_orig.clone()
-        };
-        let pkt = Packet::PlayerCfgAll {
+        }
+    }
+
+    pub fn broadcast_cfgs(&mut self, entries: &[(u8, Vec<u8>)]) {
+        self.send_cfg_all(&self.encode_cfg_all(entries));
+    }
+
+    pub fn broadcast_final_cfgs(&mut self, entries: &[(u8, Vec<u8>)]) {
+        self.verified_cfgs.fill(false);
+        let bytes = self.encode_cfg_all(entries);
+        self.send_cfg_all(&bytes);
+        self.config_proof = Some((game_core::world_ser::state_hash_bytes(&bytes), bytes));
+    }
+
+    pub fn resend_unverified_cfgs(&mut self) {
+        let Some((_, bytes)) = &self.config_proof else { return; };
+        for (c, peer) in self.client_peers.iter().enumerate() {
+            if !self.verified_cfgs[c] && !self.dropped[c] && self.is_active(c) {
+                if let Some(peer) = peer {
+                    let _ = self.transport.send_to(bytes, peer);
+                }
+            }
+        }
+    }
+
+    fn encode_cfg_all(&self, entries: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        Packet::PlayerCfgAll {
             round: self.config_round,
             entries: entries.to_vec(),
-            participants: parts,
-        };
-        let enc = pkt.encode();
+            participants: self.config_participant_slots(),
+        }.encode()
+    }
+
+    fn send_cfg_all(&mut self, bytes: &[u8]) {
         for peer in self.client_peers.iter().flatten() {
-            let _ = self.transport.send_to(&enc, peer);
+            let _ = self.transport.send_to(bytes, peer);
         }
     }
 
@@ -1044,6 +1100,9 @@ impl<T: Transport> HostLockstep<T> {
             }
         }
         self.local_cfg = None;
+        self.final_cfgs.fill(false);
+        self.verified_cfgs.fill(false);
+        self.config_proof = None;
     }
 
     /// host 自身（player 0）的配置是否已就绪（host 按 Space 开始后即置）。
@@ -1132,7 +1191,8 @@ impl<T: Transport> HostLockstep<T> {
                 Ok(Some((n, from))) => {
                     if let Some(pkt) = Packet::decode(&rcv[..n]) {
                         if let Packet::Input { index, .. } | Packet::RoomState { index, .. }
-                            | Packet::PlayerReady { index, .. } | Packet::PlayerCfg { index, .. } = &pkt
+                            | Packet::PlayerReady { index, .. } | Packet::PlayerCfg { index, .. }
+                            | Packet::PlayerCfgFinal { index, .. } | Packet::PlayerCfgVerified { index, .. } = &pkt
                         {
                             if !self.authorize_index(*index, from) { continue; }
                         }
@@ -1183,12 +1243,27 @@ impl<T: Transport> HostLockstep<T> {
                                 // 收不齐配置 → 卡在配置同步。故 poll 也必须把 PlayerCfg 记进 `cfgs`（与 `poll_cfg` 语义一致）。
                                 self.player_cfg_packets_seen += 1;
                                 if let Some(c) = self.slot_of(index) {
+                                    if self.final_cfgs[c] || self.config_proof.is_some() { continue; }
                                     if self.client_peers[c].is_none() {
                                         self.client_peers[c] = Some(from);
                                     }
                                     self.client_addr[c] = Some(from);
                                     self.cfgs[c] = Some(bytes);
                                     self.cfgs_dirty[c] = true;
+                                }
+                            }
+                            Packet::PlayerCfgFinal { index, round, bytes } if round != 0 && round == self.config_round => {
+                                let Some(c) = self.slot_of(index) else { continue; };
+                                if self.final_cfgs[c] || self.config_proof.is_some() || !self.is_active(c)
+                                    || game_core::progress::PlayerConfig::decode(&bytes).is_none() { continue; }
+                                self.cfgs[c] = Some(bytes);
+                                self.cfgs_dirty[c] = true;
+                                self.final_cfgs[c] = true;
+                            }
+                            Packet::PlayerCfgVerified { index, round, digest }
+                                if round == self.config_round && self.config_proof.as_ref().is_some_and(|(expected, _)| *expected == digest) => {
+                                if let Some(c) = self.slot_of(index) {
+                                    self.verified_cfgs[c] = true;
                                 }
                             }
                             Packet::ReqFrame { seq } => {
@@ -1313,6 +1388,9 @@ impl<T: Transport> HostLockstep<T> {
     /// 某端本 tick 没有新输入时：用其**上一条输入的连续量**（held，丢弃离散动作）或默认占位，
     /// 从而 host 不会被“最慢那端”拖住停摆（消除 sim 频率被输入到达牵着走的问题）。
     pub fn try_emit(&mut self) -> Option<(u64, crate::proto::FrameData)> {
+        if self.config_proof.is_some() && !self.all_cfgs_verified() {
+            return None;
+        }
         // S2/S4：已被新 host 取缔 → 不再产/广播权威帧，避免与新 host 双权威脑裂。
         if self.superseded {
             return None;
@@ -1401,7 +1479,7 @@ pub struct ClientLockstep<T: Transport> {
     host_left: Option<u64>,
     /// 最近收到的 host 静态快照里的 `(round, meta.learn_remaining)`（学习期倒计时）。
     /// 带 `round` 是为了让上层能判断这条快照**是否已过期**（跨轮次时不应拿旧值去对齐倒数）。
-    host_learn: Option<(u32, f64)>,
+    host_learn: Option<(u64, u32, f64)>,
     /// 缓存的最近一次 host 广播的**在线集**（`Participants`）；供上层更新"已离开"标记。
     latest_participants: Option<Vec<u64>>,
     /// 缓存的 host 广播的**全量参与名单**（`ParticipantsAll`）：按 player index 排列（含离场占位 id）。
@@ -1480,10 +1558,12 @@ impl<T: Transport> ClientLockstep<T> {
         }
     }
 
-    /// host 最近广播快照里的 `(round, learn_remaining)`（None = 尚未收到）；
-    /// 供学习期“同轮内偏差过大才对齐倒计时”（跨轮次不对齐：那应由轮次切换/配置同步负责）。
+    /// 当前帧基线及更新的学习期快照中的 `(round, learn_remaining)`。
+    /// 首局配置和第一小局结算后的商店都可能标为 round 1，单独比较轮次会套用旧倒计时。
     pub fn host_learn(&self) -> Option<(u32, f64)> {
         self.host_learn
+            .filter(|(seq, _, _)| *seq >= self.expect_seq)
+            .map(|(_, round, remaining)| (round, remaining))
     }
 
     /// R7：当前 host 广播的暂停状态视图。
@@ -1636,9 +1716,9 @@ impl<T: Transport> ClientLockstep<T> {
             }
             Packet::Snapshot { world_bytes, seq, your_index } => {
                 if self.latest_snapshot.as_ref().is_none_or(|(_, old)| seq >= *old) {
-                    if let Some(meta) = game_core::world_ser::snapshot_meta_from_bytes(&world_bytes) {
-                        self.host_learn = Some((meta.round, meta.learn_remaining));
-                    }
+                    self.host_learn = game_core::world_ser::snapshot_meta_from_bytes(&world_bytes)
+                        .filter(|meta| meta.phase == game_core::meta::MatchPhase::Learning)
+                        .map(|meta| (seq, meta.round, meta.learn_remaining));
                     self.latest_snapshot = Some((world_bytes.clone(), seq));
                 }
                 let slot = if your_index == 0xFF { &mut self.inbox.broadcast_snapshot }
@@ -1824,6 +1904,16 @@ impl<T: Transport> ClientLockstep<T> {
         let pkt = Packet::PlayerCfg { index: self.my_index, round: self.config_round, bytes: bytes.to_vec() };
         self.transport.send_to(&pkt.encode(), &self.host)?;
         Ok(())
+    }
+
+    pub fn send_final_cfg(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let pkt = Packet::PlayerCfgFinal { index: self.my_index, round: self.config_round, bytes: bytes.to_vec() };
+        self.transport.send_to(&pkt.encode(), &self.host).map(|_| ())
+    }
+
+    pub fn send_cfg_verified(&mut self, digest: u64) -> io::Result<()> {
+        let pkt = Packet::PlayerCfgVerified { index: self.my_index, round: self.config_round, digest };
+        self.transport.send_to(&pkt.encode(), &self.host).map(|_| ())
     }
 
     /// 尝试收 host 广播的 `PlayerCfgAll`（所有玩家完整配置 + 参与列表）；当前没有则返回 None。
@@ -3062,62 +3152,29 @@ mod tests {
         assert_eq!(cli.expect_seq(), snapshot_seq, "caller must anchor frames to the received snapshot");
     }
 
-    fn repeated_death_snapshot_pair() -> ((Vec<u8>, u64), (Vec<u8>, u64)) {
-        use game_core::fix::{Fix64, Vec2};
+    fn valid_and_truncated_snapshot_pair() -> ((Vec<u8>, u64), (Vec<u8>, u64)) {
         use game_core::meta::{MatchConfig, MatchState};
-        use game_core::world::{PlayerInput, World};
+        use game_core::world::World;
         use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, snapshot_meta_from_bytes, world_to_bytes};
+
         let meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1, 2], 8);
-        let mut source = World::new(3, 992);
-        source.configure_mode(2);
-        source.configure_shrink(1000.0, 90.0);
-        source.obstacles.clear();
-        source.ice.clear();
-        source.players[0].pos = Vec2::ZERO;
-        source.players[2].pos = Vec2::new(Fix64::from_num(100), Fix64::ZERO);
-        let dt = Fix64::from_num(1.0 / 60.0);
-        let mut source_seq = 0u64;
-        let mut earlier = None;
-        for death in 1..=65 {
-            source.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
-            source.players[1].hp = Fix64::from_num(0.1);
-            for _ in 0..60 {
-                if !source.players[1].alive { break; }
-                source.step(vec![PlayerInput::default(); 3], dt);
-                source_seq += 1;
-            }
-            assert!(!source.players[1].alive && !source.round_over());
-            assert_eq!(source.placement().len(), death + 2);
-            if death == 64 {
-                let bytes = pack_snapshot(&world_to_bytes(&source), &meta);
-                assert!(snapshot_from_bytes(&bytes).is_some());
-                earlier = Some((bytes, source_seq));
-            }
-            if death < 65 {
-                for _ in 0..300 {
-                    if source.players[1].alive { break; }
-                    source.step(vec![PlayerInput::default(); 3], dt);
-                    source_seq += 1;
-                }
-                assert!(source.players[1].alive);
-            }
-        }
-        // Steam broadcasts battle snapshots at a multiple of 150 host frames.
-        while source_seq % 150 != 0 {
-            source.step(vec![PlayerInput::default(); 3], dt);
-            source_seq += 1;
-        }
-        assert!(!source.players[1].alive && !source.round_over());
-        // The real encoder emits a world rejected by the decoder after 65 recorded deaths.
-        let bad_snapshot = pack_snapshot(&world_to_bytes(&source), &meta);
-        assert!(snapshot_meta_from_bytes(&bad_snapshot).is_some());
-        assert!(snapshot_from_bytes(&bad_snapshot).is_none());
-        (earlier.unwrap(), (bad_snapshot, source_seq))
+        let mut world = World::new(3, 992);
+        world.configure_mode(2);
+        let mut world_bytes = world_to_bytes(&world);
+        let good = pack_snapshot(&world_bytes, &meta);
+        assert!(snapshot_from_bytes(&good).is_some());
+
+        // Keep the snapshot envelope and Meta valid, and truncate only the World.
+        world_bytes.pop();
+        let bad = pack_snapshot(&world_bytes, &meta);
+        assert!(snapshot_meta_from_bytes(&bad).is_some());
+        assert!(snapshot_from_bytes(&bad).is_none());
+        ((good, 150), (bad, 300))
     }
 
     #[test]
     fn audit_rejoin_invalid_world_does_not_advance_frame_baseline() {
-        let (_, (bad_snapshot, source_seq)) = repeated_death_snapshot_pair();
+        let (_, (bad_snapshot, source_seq)) = valid_and_truncated_snapshot_pair();
         let (mut host, ct) = pair();
         let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
         let mut cli = ClientLockstep::new(ct, 1, host_peer);
@@ -3132,7 +3189,7 @@ mod tests {
     #[test]
     fn audit_takeover_rejects_undecodable_cached_snapshot() {
         use game_core::world_ser::snapshot_from_bytes;
-        let (own, cached) = repeated_death_snapshot_pair();
+        let (own, cached) = valid_and_truncated_snapshot_pair();
         assert!(cached.1 > own.1);
         let (mut old_host, ct) = pair();
         let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
@@ -4080,6 +4137,45 @@ mod tests {
     }
 
     /// 分歧检测：host 广播状态哈希 → client 在 step_frame 里缓存 → 按 seq 取走比对（取走后清空）。
+    #[test]
+    fn client_shop_timer_ignores_snapshots_behind_the_current_frame_boundary() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
+        let (mut host, transport) = pair();
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(transport, 1, peer);
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1], 8);
+        meta.begin_first_round_config();
+        meta.learn_remaining = 1.0;
+        let world = world_to_bytes(&game_core::world::World::new(2, 55));
+        let snapshot = |seq, meta: &MatchState| Packet::Snapshot {
+            world_bytes: pack_snapshot(&world, meta), seq, your_index: 0xff,
+        }.encode();
+        let mut buf = vec![0; 256 * 1024];
+
+        host.send_to(&snapshot(0, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
+        assert_eq!(client.host_learn(), Some((1, 1.0)));
+
+        host.send_to(&Packet::Frame { seq: 0, entries: vec![] }.encode(), &peer).unwrap();
+        assert!(client.step_frame(&mut buf).unwrap().is_some());
+        assert_eq!(client.host_learn(), None);
+        host.send_to(&snapshot(0, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
+        assert_eq!(client.host_learn(), None, "late pre-fight snapshot shares the shop's round number");
+
+        meta.tick_learning(1.0);
+        host.send_to(&snapshot(1, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
+        assert_eq!(client.host_learn(), None, "fighting only supplies a world snapshot");
+
+        meta.finish_round(vec![0, 1]);
+        host.send_to(&snapshot(1, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
+        assert_eq!(client.host_learn(), Some((1, meta.learn_remaining)));
+    }
+
     #[test]
     fn client_caches_state_hash_for_desync_check() {
         let (mut ht, ct) = pair();

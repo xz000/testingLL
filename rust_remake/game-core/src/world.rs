@@ -6,7 +6,7 @@
 
 use crate::balance::Balance;
 use crate::fix::{Fix64, Vec2};
-use crate::player::{BuffKind, Cmd, Kick, Player};
+use crate::player::{BuffKind, Cmd, Kick, PhoenixMark, Player};
 use crate::rng::Rng;
 use crate::skill::{SkillEffect, SkillId, DefTable};
 
@@ -343,6 +343,8 @@ pub enum ProjectileKind {
         /// AoE 爆炸半径（陨石 200；None=单体命中）。命中或寿命尽时触发。
         blast: Option<Fix64>,
         /// Homing：锁定目标玩家 id；Bounce：上一跳命中的玩家 id（跳过）。
+        /// TwinSilence：同一施法的配对编号，按 owner 分配。
+        /// CarrySelf：原施法者 id，反射改变 owner 时保留。
         target: Option<u32>,
         /// Boomerang 是否已转入回程。
         /// 回旋镖（S004）飞行阶段；非回旋镖恒 `Out`。
@@ -462,6 +464,33 @@ const W098B_COL_MISSILE: u8 = 1 << 1;
 const W098B_COL_OBSTACLE: u8 = 1 << 2;
 const W098B_COL_ALL: u8 = W098B_COL_UNIT | W098B_COL_MISSILE | W098B_COL_OBSTACLE;
 
+#[derive(Clone, Copy)]
+enum StraightContact {
+    Pillar(usize),
+    Player(u32, Vec2),
+    Shield(u32, Vec2),
+}
+
+#[derive(Clone, Copy)]
+struct StraightSweep {
+    start: Vec2,
+    start_time: Fix64,
+    tick_fraction: Fix64,
+    reflected: bool,
+    contact: Option<StraightContact>,
+}
+
+impl StraightSweep {
+    fn position_at(self, end: Vec2, time: Fix64) -> Vec2 {
+        let duration = self.tick_fraction - self.start_time;
+        if duration > Fix64::ZERO {
+            self.start + (end - self.start) * ((time - self.start_time) / duration)
+        } else {
+            self.start
+        }
+    }
+}
+
 /// 098c 弹体**逐弹碰撞掩码**（`Av[+1/+2/+3]`：与 英雄 / 弹体 / 障碍(柱) 碰撞；spawn 未设 = false）。
 /// 这是 `SKILL_CODE_AUDIT_098c.md`「生成标志逐技能核对表」的**可执行约束**——
 /// 防止 S009/S004/S013 那一类“漏读 `Av`”的误读回归。
@@ -528,6 +557,30 @@ fn player_velocity(p: &crate::player::Player) -> Vec2 {
     base + p.kb_vel + p.pull
 }
 
+/// 098c UB: 18 units per 0.03 s, halved for each 20 units/tick of current speed.
+fn phoenix_turn_impulse(velocity: Vec2) -> Fix64 {
+    // At 28,000 units/s the result is below one Q32.32 bit. Bounding each
+    // component here also keeps the squared length representable.
+    let limit = Fix64::from_num(28_000);
+    let speed = Vec2::new(velocity.x.clamp(-limit, limit), velocity.y.clamp(-limit, limit)).length();
+    let exponent = speed * 3 / 2000;
+    let whole = exponent.to_num::<u32>();
+    if whole >= 42 {
+        return Fix64::ZERO;
+    }
+    // Approximate exp(-t) on [0, ln(2)/4] with its fifth-degree Taylor
+    // polynomial, then square twice to recover 2^(-fraction).
+    let t = (exponent - Fix64::from_num(whole)) * Fix64::from_num(fixed::consts::LN_2) / 4;
+    let tail = (2_i64..=5).rev().fold(Fix64::ONE, |term, order| Fix64::ONE - t * term / order);
+    let quarter = Fix64::ONE - t * tail;
+    let half = quarter * quarter;
+    // The polynomial slightly underestimates the endpoint. Keep the two
+    // adjacent exponent intervals monotone where the integer shift changes.
+    let fraction_factor = (half * half).max(Fix64::ONE / 2);
+    let impulse = Fix64::from_num(600) * fraction_factor;
+    Fix64::from_bits(impulse.to_bits() >> whole)
+}
+
 impl ProjectileKind {
     /// 该弹体是否参与「撞柱子（静态圆形障碍）」判定，以及判定时用的半径。
     ///
@@ -574,6 +627,26 @@ impl ProjectileKind {
         })
     }
 
+    fn is_twin(&self) -> bool {
+        matches!(self, ProjectileKind::W098b { on_hit: crate::skill::W098bOnHit::TwinSilence, .. })
+    }
+
+    fn twin_pair_id(&self) -> Option<u32> {
+        match self {
+            ProjectileKind::W098b { on_hit: crate::skill::W098bOnHit::TwinSilence, target, .. } => *target,
+            _ => None,
+        }
+    }
+
+    fn missile_radius(&self) -> Fix64 {
+        // TwinSilence has a physical missile radius even though it passes through pillars.
+        if let ProjectileKind::W098b { on_hit: crate::skill::W098bOnHit::TwinSilence, radius, .. } = self {
+            *radius
+        } else {
+            self.obstacle_radius().unwrap_or(Fix64::ZERO)
+        }
+    }
+
     /// 098c「弹体互撞」的类别与旗标（简化版）。
     ///
     /// 实证：098c 每个弹体带类别 `nv` 与 `Av[3p+1..3]` 互撞旗标；相撞时两边各跑自己的处理器
@@ -606,6 +679,42 @@ impl ProjectileKind {
             _ => None,
         }
     }
+}
+
+/// 098c pB/LB takes precedence over the struck missile's collision callback.
+fn try_carry_missile(
+    players: &mut [Player],
+    projectiles: &mut [Projectile],
+    carrier: usize,
+    target: usize,
+) -> bool {
+    let ProjectileKind::W098b {
+        on_hit: crate::skill::W098bOnHit::CarrySelf, target: caster, ..
+    } = projectiles[carrier].kind else {
+        return false;
+    };
+    let caster = caster.unwrap_or(projectiles[carrier].owner) as usize;
+    if let Some(caster) = players.get_mut(caster).filter(|p| p.alive) {
+        std::mem::swap(&mut caster.pos, &mut projectiles[target].pos);
+        caster.move_target = None;
+    }
+    projectiles[carrier].alive = false;
+    true
+}
+
+/// End one cast's twins. Older snapshots may contain an unpaired endpoint.
+fn finish_twins(projectiles: &mut [Projectile], index: usize) -> Option<(u32, Vec2, Vec2)> {
+    let endpoint = projectiles[index];
+    if !endpoint.alive {
+        return None;
+    }
+    projectiles[index].alive = false;
+    let pair_id = endpoint.kind.twin_pair_id()?;
+    let partner = projectiles.iter_mut().find(|p| {
+        p.alive && p.owner == endpoint.owner && p.kind.twin_pair_id() == Some(pair_id)
+    })?;
+    partner.alive = false;
+    Some((endpoint.owner, endpoint.pos, partner.pos))
 }
 
 /// S004 回旋镖的飞行阶段（098c：`Ub` 出程 → `ub` 回程弧 → `sb`/`Tb` 飞回施法者）。
@@ -686,6 +795,13 @@ pub enum CombatEvent {
     HealPulse { pos: Vec2, radius: Fix64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeathmatchDeath {
+    pub victim: u32,
+    /// The killer and whether they were alive when the victim died.
+    pub killer: Option<(u32, bool)>,
+}
+
 /// 确定性对局核心。
 #[derive(Clone, Debug)]
 pub struct World {
@@ -732,6 +848,8 @@ pub struct World {
     pub(crate) eliminated_order: Vec<u32>,
     /// 本局内发生的击杀：(击杀者 id, 被击杀者 id)
     pub(crate) kills_this_round: Vec<(u32, u32)>,
+    /// Ordered deaths awaiting the match's score update, including environmental deaths.
+    pub(crate) deathmatch_deaths: Vec<DeathmatchDeath>,
     pub(crate) time: Fix64,
     /// 瞬态渲染痕迹（仅客户端读取，不参与确定性逻辑/序列化）：闪电射线 (起点, 终点, 剩余显示秒)。
     /// 每帧 `step` 开头递减剩余时间、归零清空；由 `execute_effects` 的 Lightning 效果设置（Unity 原版约 0.1s），供 client 画线。
@@ -833,6 +951,7 @@ impl World {
             projectiles: Vec::new(),
             eliminated_order: Vec::new(),
             kills_this_round: Vec::new(),
+            deathmatch_deaths: Vec::new(),
             round_number: 1,
             damage_matrix: vec![vec![Fix64::ZERO; player_count as usize]; player_count as usize],
             avatar_score: vec![Fix64::ZERO; player_count as usize],
@@ -877,6 +996,9 @@ impl World {
 
         // 0) 先按 clear_queue 清空各玩家队列、按 stop_move 清移动目标，再入队新 shift 指令
         for (p, pi) in self.players.iter_mut().zip(input.iter()) {
+            if !p.alive {
+                continue;
+            }
             if pi.clear_queue {
                 p.cmd_clear();
             }
@@ -889,6 +1011,9 @@ impl World {
         }
 
         // 1) 技能：处理施法输入 → 推进施法状态机 → 结算完成的效果
+        for p in &mut self.players {
+            p.phoenix_marks.retain(|mark| mark.expires_at > self.time);
+        }
         let just_cast = self.handle_casts(&input, dt);
 
         // 2) 应用移动输入（跳过本帧刚进入施法的玩家：施法取消旧移动命令）
@@ -918,12 +1043,12 @@ impl World {
                     p.move_target = Some(t);
                     if p.windwalk_state > Fix64::ZERO && !p.charging {
                         phoenix_shots.push((i as u32, p.pos, nd));
+                        // 098c UB 发弹后执行 AA/PB，取消风步和凤凰的剩余时间。
+                        p.end_windwalk();
+                        p.phoenix_remaining = Fix64::ZERO;
                     } else {
-                        // 098c `bO`：每 tick 冲量，18×0.5^(v/20)（v 单位/帧）。v=0 → 18/tick≈600/s；v=20/tick→9/tick。
-                        let v_tick = p.cur_vel.length() * Fix64::from_num(0.03);
-                        let imp = Fix64::from_num(18.0)
-                            * Fix64::from_num(0.5_f64.powf((v_tick / Fix64::from_num(20.0)).to_num::<f64>()));
-                        p.cur_vel += nd * (imp / Fix64::from_num(0.03));
+                        let impulse = phoenix_turn_impulse(player_velocity(p));
+                        p.cur_vel += nd * impulse;
                     }
                 }
                 continue;
@@ -951,7 +1076,6 @@ impl World {
 
         // 3) 移动：本帧流程 = 清 pull → 场效应累加 pull → 合成速度推进 + buff 计时
         let mut new_deaths = Vec::new();
-        let mut new_kills = Vec::new();
         // 本 tick 完成回溯的玩家（用于延迟清除指向他们的链 Tether，避开 borrow）。
         let mut rewind_done: Vec<u32> = Vec::new();
         for p in self.players.iter_mut() {
@@ -962,10 +1086,15 @@ impl World {
         // 3c) T2 扇扫连射：按心率依次发射
         self.step_sweep(dt);
         let ice_flags: Vec<bool> = self.players.iter().map(|p| self.on_ice(p.pos)).collect();
+        let mut player_motion = Vec::with_capacity(self.players.len());
         for (p, flag) in self.players.iter_mut().zip(ice_flags) {
             p.on_ice = flag;
+            let start = p.pos;
             p.step_velocity(dt);
+            let end = p.pos;
+            let had_shadow_anchor = p.shadow_anchor.is_some();
             p.tick_buffs(dt);
+            let mut teleported = had_shadow_anchor && p.shadow_anchor.is_none();
             // 熔岩靴激活 CD 递减（098b 25s，D8/M5）。
             if p.lava_boot_cd > Fix64::ZERO {
                 p.lava_boot_cd = (p.lava_boot_cd - dt).max(Fix64::ZERO);
@@ -1018,31 +1147,22 @@ impl World {
             // S006 时光回溯（098c `RR` 2609）：到点闪回锚点，恢复**位置/HP/动量(Q/S)/硬体(Hr)**，
             // 张力 `mana` 削到 `快照 + keep×(当前-快照)`（`gn=ee+(.8-.1zr)(gn-ee)`），
             // 并「Dispels link and negative buffs」（断链由循环后处理，减益立即清）。
-            if let Some(rw) = p.rewind {
+            if let Some(rw) = p.rewind.filter(|_| p.alive) {
                 let rem = rw.remaining - dt;
                 if rem <= Fix64::ZERO {
-                    p.pos = rw.pos;
-                    p.hp = p.hp.max(rw.hp);
-                    if p.mana > rw.mana {
-                        p.mana = rw.mana + rw.mana_keep * (p.mana - rw.mana);
-                    }
-                    p.cur_vel = rw.cur_vel;
-                    p.kb_vel = rw.kb_vel;
-                    p.control = rw.control;
-                    p.burning = rw.burning;
-                    p.clear_debuffs();
+                    Self::restore_rewind(p, rw);
+                    teleported = true;
                     rewind_done.push(p.id);
-                    p.rewind = None;
                 } else {
                     p.rewind = Some(crate::player::Rewind { remaining: rem, ..rw });
                 }
             }
+            player_motion.push((!teleported).then_some((start, end)));
         }
 
         // 3b) S006 回溯收尾（098c `RR`）：断自己拥有的链（`aR(ii)`）+ 挣脱**敌方**钩在自己身上的链（`VR(ii,false)`）。
         for id in rewind_done {
-            self.sever_links_owned_by(id);
-            self.sever_links_on(id, false);
+            self.clear_rewind_links(id);
         }
 
         // 4) 场地收缩（随时间）—— 试验场不缩圈
@@ -1066,13 +1186,14 @@ impl World {
         self.resolve_obstacles(dt);
 
         // 6) 飞行物 / 延时区域
-        self.step_projectiles(dt);
+        self.step_projectiles(dt, &player_motion);
         // 6b) 暗物质的「拉飞弹」（098c `hc` nv==2 分支）
         self.step_gravity_pull_projectiles(dt);
 
         // 7) 边界：出界掉血（无自动回收，玩家需自己走位回去）+ 死亡
         let ice_flags: Vec<bool> = self.players.iter().map(|p| self.on_ice(p.pos)).collect();
         let mut lava_credit: Vec<(u32, u32, Fix64)> = Vec::new();
+        let mut lava_rewinds = Vec::new();
         let np = self.players.len();
         for (p, on_ice_now) in self.players.iter_mut().zip(ice_flags) {
             if !p.alive {
@@ -1098,6 +1219,10 @@ impl World {
                     * dt;
                 let net = p.soak_boost(lava_to);
                 p.hp = (p.hp - net).max(Fix64::ZERO);
+                if Self::rewind_from_lethal_hit(p) {
+                    lava_rewinds.push(p.id);
+                    continue;
+                }
                 // 098c `nA`：岩浆伤同时 `dX(id,To[id])` → **张力 += 岩浆量**（挨打回魔）。
                 p.mana += lava_to.to_num::<f64>();
                 // 098c `nA`：岩浆伤把**一半**记到「最后伤害我的人」名下（`Jn[受][An] += To/2`），
@@ -1113,10 +1238,10 @@ impl World {
                 p.hp = Fix64::ZERO;
                 p.alive = false;
                 new_deaths.push(p.id);
-                if let Some(k) = p.last_hit_by {
-                    new_kills.push((k, p.id));
-                }
             }
+        }
+        for id in lava_rewinds {
+            self.clear_rewind_links(id);
         }
         // 岩浆伤害归属（098c `Jn[受][An] += To/2`）。
         for (attacker, victim, half) in lava_credit.drain(..) {
@@ -1126,10 +1251,9 @@ impl World {
                 }
             }
         }
-        // 凤凰弹生成（B4-R）：转向处发射（直射弹，伤害=stats.damage）
+        // 凤凰弹生成（B4-R）：从角色位置朝点地目标直射。
         for (owner, pos, dir) in phoenix_shots.drain(..) {
             // 098c `tB` 实证：凤凰弹速度 **1000**、半径 **44**、寿命 `1.4×(1+.1ei)`；
-            // 伤害因子 `Xv = Wr+wr`（R 槽等级，handler `ea/xa` 未解码）→ 用 S012 当前等级伤害代替。
             // 098c `sB` 实证：弹体伤害 = `4 + 0.5×Xv`，`Xv = Wr[id]+wr[id]`
             // = 槽 3（S012 本身，即 R 槽）+ 槽 2（S008/S009/S010，即 E 槽）的**等级之和**。
             // 这也是 098c 把凤凰与**疾风步**设计成连携（`UB` 的 `Fr[gX]` 分支）的根据。
@@ -1139,11 +1263,11 @@ impl World {
                     .map(|s| p.skill_level(*s))
                     .max()
                     .unwrap_or(0);
-                (p.mastery[2] as f64, p.skill_level(crate::skill::SkillId::S012), lv_e)
-            }).unwrap_or((0.0, 1, 0));
-            let dmg = Fix64::from_num(4.0 + 0.5 * (lv_e + lv_r) as f64);
+                (u32::from(p.mastery[2]), p.skill_level(crate::skill::SkillId::S012), lv_e)
+            }).unwrap_or((0, 1, 0));
+            let dmg = Fix64::from_num(4) + Fix64::from_num(lv_e + lv_r) / 2;
             let speed = Fix64::from_num(1000.0);
-            let life = Fix64::from_num(1.4 * (1.0 + 0.1 * ei));
+            let life = Fix64::from_num(70 + 7 * ei) / 50;
             self.projectiles.push(Projectile {
                 owner,
                 kind: ProjectileKind::W098b {
@@ -1155,12 +1279,12 @@ impl World {
                     life,
                     gx: dmg,
                     pillar_dmg: dmg,
-                    kb_ji: Fix64::from_num(0.8),
+                    kb_ji: Fix64::ONE,
                     ignite: None,
                     blast: None,
                     target: None,
                     bob_phase: BoomerangPhase::Out,
-                    on_hit: crate::skill::W098bOnHit::Ki,
+                    on_hit: crate::skill::W098bOnHit::Phoenix,
                     debuff_dur: Fix64::ZERO,
                     lateral: Fix64::ZERO,
                     forward_dir: dir,
@@ -1235,8 +1359,7 @@ impl World {
                         if ok {
                             // 施法开始（会取消移动）；施法状态机由下一帧 handle_casts 推进并结算效果。
                             self.players[i].move_target = None;
-                            // 098c：疾风步期间施放技能 → 提前结束风步（与直接施法同一条规则）。
-                            self.players[i].end_windwalk();
+                            self.players[i].end_windwalk_for_cast(skill);
                         }
                         break; // 本帧不再继续执行后续指令（若施成功则进入 busy，若不成功则丢弃）
                     }
@@ -1332,6 +1455,7 @@ impl World {
                 }
                 // C3 影身·召回：已有锚点时再按影身 = 立即传回（原版 `BackToShadow` 忽略冷却）
                 if skill == SkillId::Shadow && p.shadow_anchor.is_some() {
+                    p.apply_phoenix_cast_tension();
                     let anchor = p.shadow_anchor.take().unwrap();
                     p.pos = anchor;
                     p.shadow_window = Fix64::ZERO;
@@ -1342,6 +1466,7 @@ impl World {
                 }
                 // R1b 二段闪·第二段：窗口内再按 = 免冷却短闪一次（原版 `Skillscd`，距离 4）
                 if skill == SkillId::Blink2 && p.blink2_window.is_some() {
+                    p.apply_phoenix_cast_tension();
                     p.blink2_window = None;
                     if let Some(t) = target {
                         let d = t - p.pos;
@@ -1371,9 +1496,7 @@ impl World {
                 {
                     // 施法开始：取消当前移动命令（施法优先于走位）
                     p.move_target = None;
-                    // 098c：疾风步期间施放其它技能 → 提前结束风步（清隐身/计时/招架/移速）。
-                    // 若施放的正是疾风步/冲锋本身，其效果结算时会重新挂上（等于刷新）。
-                    p.end_windwalk();
+                    p.end_windwalk_for_cast(skill);
                     just_cast[idx] = true;
                 }
             }
@@ -1420,6 +1543,7 @@ impl World {
                 }
             }
             if matched {
+                self.players[idx as usize].apply_phoenix_cast_tension();
                 if induce {
                     if let Some(p) = self.players.get_mut(idx as usize) {
                         p.chain_action_cd = Fix64::from_num(1.0);
@@ -1733,9 +1857,19 @@ impl World {
     /// （`damage_player` 早退 / `explode_at` continue 已保证），故不会重复记账。
     fn record_death(&mut self, victim: u32) {
         self.eliminated_order.push(victim);
-        // 死亡即打断施法：清除在途前摇，避免尸体继续走完施法（见 handle_casts 的 alive 门）。
-        self.players[victim as usize].caster.interrupt();
-        if let Some(k) = self.players[victim as usize].last_hit_by {
+        // Cancel actions that still belong to the player. Projectiles already in
+        // flight keep their owner and can still hit and score after death.
+        let player = &mut self.players[victim as usize];
+        player.phoenix_marks.clear();
+        player.caster.interrupt();
+        player.rewind = None;
+        player.sweep = None;
+        player.cmd_clear();
+        let killer = player.last_hit_by;
+        if self.mode == 2 {
+            let killer = killer.map(|id| (id, self.players.get(id as usize).is_some_and(|p| p.alive)));
+            self.deathmatch_deaths.push(DeathmatchDeath { victim, killer });
+        } else if let Some(k) = killer {
             self.kills_this_round.push((k, victim));
         }
         // 模式化身后处理（098c AI 分支，B3）：
@@ -1788,21 +1922,36 @@ impl World {
         let angle = Fix64::from_num(std::f64::consts::TAU) * rng.next_fix();
         let ring = self.arena_radius * Fix64::from_num(0.5);
         let pos = Vec2::new(ring * crate::fix::cos(angle), ring * crate::fix::sin(angle));
+        if self.mode == 2 {
+            let id = self.players[idx].id;
+            self.eliminated_order.retain(|&victim| victim != id);
+        }
         let p = &mut self.players[idx];
         p.alive = true;
         p.hp = p.max_hp;
         p.pos = pos;
         p.move_target = None;
         p.control = None;
+        p.pull = Vec2::ZERO;
+        p.cur_vel = Vec2::ZERO;
         p.kb_vel = Vec2::ZERO;
         p.kick = None;
+        p.dash_active = false;
+        p.dash_vel = Vec2::ZERO;
+        p.burning = false;
+        p.charging = false;
+        p.parry_ready = false;
+        p.parry_cd = Fix64::ZERO;
+        p.phoenix_remaining = Fix64::ZERO;
+        p.windwalk_state = Fix64::ZERO;
+        p.ricochet_pending = None;
+        p.ricochet_kick = None;
+        p.ricochet_window = Fix64::ZERO;
         p.rewind = None;
         p.blink2_window = None;
         p.respawn_at = None;
         p.last_hit_by = None;
-        for b in p.buffs.iter_mut() {
-            *b = crate::player::Buff::new(BuffKind::Speed(1.0), 0.0);
-        }
+        p.clear_buffs();
     }
 
     /// 推进复活调度（模式 2/5）：到点复活。
@@ -1832,6 +1981,37 @@ impl World {
         self.damage_player_impl(id, amount, from, false);
     }
 
+    fn restore_rewind(player: &mut Player, rewind: crate::player::Rewind) {
+        player.pos = rewind.pos;
+        player.hp = player.hp.max(rewind.hp);
+        if player.mana > rewind.mana {
+            player.mana = rewind.mana + rewind.mana_keep * (player.mana - rewind.mana);
+        }
+        player.cur_vel = rewind.cur_vel;
+        player.kb_vel = rewind.kb_vel;
+        player.control = rewind.control;
+        player.burning = rewind.burning;
+        player.clear_debuffs();
+        player.rewind = None;
+    }
+
+    /// 098c hI/nA: a lethal hit triggers the active TimeShift before recording a death.
+    fn rewind_from_lethal_hit(player: &mut Player) -> bool {
+        if !player.alive || player.hp > Fix64::ZERO {
+            return false;
+        }
+        let Some(rewind) = player.rewind.filter(|rewind| rewind.hp > Fix64::ZERO) else {
+            return false;
+        };
+        Self::restore_rewind(player, rewind);
+        true
+    }
+
+    fn clear_rewind_links(&mut self, player: u32) {
+        self.sever_links_owned_by(player);
+        self.sever_links_on(player, false);
+    }
+
     /// 伤害结算内核。`grow_gn` = 是否计入 `Gn` 伤害成长（DoT 传 `false`）。
     fn damage_player_impl(&mut self, id: u32, amount: Fix64, from: Option<u32>, grow_gn: bool) {
         // 098c Gn[施法者]（D9 批次1）：伤害成长 × 灼烧惩罚。先取系数再进可变借用。
@@ -1842,7 +2022,7 @@ impl World {
         let world_dmg_mult = self.damage_mult;
         // 折算后伤害提出外层：矩阵记账（D6）/回魔（D9）统一用最终值。
         let dealt;
-        let died = {
+        let (died, rewound) = {
             let p = &mut self.players[id as usize];
             if !p.alive {
                 return;
@@ -1865,16 +2045,16 @@ impl World {
             // C1 疾跑：boost 期间返还一半伤害回血（soak_boost 返回净扣血）
             let net = p.soak_boost(dealt);
             p.hp = (p.hp - net).max(Fix64::ZERO);
-            if p.hp == Fix64::ZERO {
+            let rewound = Self::rewind_from_lethal_hit(p);
+            let died = p.hp == Fix64::ZERO;
+            if died {
                 p.alive = false;
-                true
-            } else {
-                false
             }
+            (died, rewound)
         };
         // 098c 挨打回魔（D9 批次1）：目标魔法 += 受到的伤害（击退张力核心）。
         if let Some(p) = self.players.get_mut(id as usize) {
-            if p.alive {
+            if p.alive && !rewound {
                 p.mana += dealt.to_num::<f64>();
             }
         }
@@ -1935,18 +2115,43 @@ impl World {
         }
         if died {
             self.record_death(id);
+        } else if rewound {
+            self.clear_rewind_links(id);
         }
     }
 
     /// 推进飞行物 / 延时区域（倒计时、弹体飞行与命中、爆炸结算、假身生命周期）。
     ///
     /// 所有变更在做完后一次性写入，避免 `projectiles` 与 `players` 的借用冲突。
-    fn step_projectiles(&mut self, dt: Fix64) {
+    fn step_projectiles(&mut self, dt: Fix64, player_motion: &[Option<(Vec2, Vec2)>]) {
+        // Tethers in the detached projectile list also need cleanup after a lethal rewind.
+        let armed_rewinds: Vec<_> = self.players.iter().filter(|p| p.rewind.is_some()).map(|p| p.id).collect();
         // 本地工作副本（Projectile 是 Copy），在其上推进位移/倒计时并判定命中。
         let mut ps = std::mem::take(&mut self.projectiles);
+        let mut fireball_sweeps: Vec<_> = ps.iter().map(|p| {
+            let ProjectileKind::W098b {
+                proj: crate::skill::W098bProjKind::Straight,
+                is_fireball: true,
+                class: ProjClass::ReflectTransfer,
+                blast_on_expiry: false,
+                remaining,
+                ..
+            } = p.kind else {
+                return None;
+            };
+            let tick_fraction = if dt > Fix64::ZERO && remaining < dt {
+                remaining.max(Fix64::ZERO) / dt
+            } else {
+                Fix64::ONE
+            };
+            Some(StraightSweep {
+                start: p.pos, start_time: Fix64::ZERO, tick_fraction, reflected: false, contact: None,
+            })
+        }).collect();
         let n = self.players.len();
-        // S017B 双生弹到期端点（098c `cC`→`BC`）：帧末按 owner 配对、连线沉默。
-        let mut twin_ends: Vec<(u32, Vec2, f64)> = Vec::new(); // (owner, 端点, 沉默时长 s)
+        // S017B: complete each pair once, then apply the collected lines together.
+        let mut expired_twins = Vec::new();
+        let mut twin_lines = Vec::new();
         // 撒弹线/滚动火球产出的扇形子弹收集：(owner, pos, dir, bulletspeed)
         let mut spawn: Vec<(u32, Vec2, Vec2, Fix64)> = Vec::new();
         // T3b 命中的子弹生成的回返镖：(owner, pos, dir, speed)
@@ -1967,7 +2172,7 @@ impl World {
         let eps = Fix64::from_num(1.0 / 65536.0);
 
         // 1) 推进整帧：倒计时 / 生命周期 / 弹体飞行
-        for pr in ps.iter_mut() {
+        for (index, pr) in ps.iter_mut().enumerate() {
             match &mut pr.kind {
                 ProjectileKind::DelayedBlast { radius, damage, kb_ji, falloff_denom, remaining } => {
                     // 陨石落点（098c `oB`）：倒计时结束 → 以落点为中心 AOE（伤害随距离衰减）。
@@ -2177,6 +2382,19 @@ impl World {
                     }
                 }
                 ProjectileKind::W098b { proj, vel, speed, radius, remaining, blast, ignite, target, bob_phase, gx, kb_ji, forward_dir, out_dist, emit_cooldown, emit_angle, lateral, on_hit, weaken_armed, blast_on_expiry, blast_dmg, blast_floor, debuff_dur, s009_role, .. } => {
+                    if *on_hit == crate::skill::W098bOnHit::CarrySelf {
+                        continue;
+                    }
+                    // A fireball's last path ends at its expiry time, even within a tick.
+                    if fireball_sweeps[index].is_some() && *remaining <= dt {
+                        if *remaining > Fix64::ZERO {
+                            pr.pos += *vel * *remaining;
+                            *remaining = Fix64::ZERO;
+                        } else {
+                            pr.alive = false;
+                        }
+                        continue;
+                    }
                     // 098b 弹体运动学：Straight/Bounce 直线（Bounce 的重定向在命中分支做）；
                     // Homing 全速直追锁定目标；Boomerang 走三阶段状态机（见下）。
                     // 到期时带 blast 的弹体（陨石）在原地爆炸。
@@ -2187,23 +2405,19 @@ impl World {
                     if !is_boomerang {
                     *remaining -= dt;
                     if *remaining <= Fix64::ZERO {
-                        pr.alive = false;
-                        // S013B 搬运（`pB`）：弹体到期也把施法者传送过去。
-                        if *on_hit == crate::skill::W098bOnHit::CarrySelf {
-                            if let Some(o) = self.players.get_mut(pr.owner as usize) {
-                                o.pos = pr.pos;
+                        if *on_hit == crate::skill::W098bOnHit::TwinSilence {
+                            if pr.alive {
+                                expired_twins.push(index);
                             }
+                            continue;
                         }
+                        pr.alive = false;
                         // S013A 换位（098c `KB`，`Gv=si`）：**没命中任何东西**时把施法者搬到落点
                         //（`set K[cb]=K[nr]; L[cb]=L[nr]`，`cb=Fv[nr]=ii` 施法者）。命中则走 `LB` 换位、不搬。§21.1④
                         if *on_hit == crate::skill::W098bOnHit::SwapTarget {
                             if let Some(o) = self.players.get_mut(pr.owner as usize) {
                                 o.pos = pr.pos;
                             }
-                        }
-                        // S017B 双生弹（098c `cC`）：到期时入队，稍后在帧末与同伴配对连线沉默。
-                        if *on_hit == crate::skill::W098bOnHit::TwinSilence {
-                            twin_ends.push((pr.owner, pr.pos, debuff_dur.to_num::<f64>()));
                         }
                         // S014A 到点重定向（098c `rc`，13173）：未命中时找**最近的、非施法者的对象**
                         // （不过滤队伍）→ 以 600/s 转向它继续飞，寿命改 `(1+.1×ei)×7/6`；
@@ -2468,6 +2682,12 @@ impl World {
             }
         }
 
+        for index in expired_twins {
+            twin_lines.extend(finish_twins(&mut ps, index));
+        }
+
+        self.resolve_fireball_contacts(&mut ps, &mut fireball_sweeps, player_motion, dt, &mut expiry_blasts);
+
         // 链弹撞柱时建立锚定 Tether（1b 循环借用 `ps`，不能直接 push，故用旁路队列）。
         let mut pillar_tether_spawns: Vec<Projectile> = Vec::new();
 
@@ -2477,8 +2697,12 @@ impl World {
         //   - 回旋镖：沿接触法线镜向反弹（原版 BoomerangScript 撞墙 MirrorBy），保留原有手感；
         //   - 其余：被柱子**挡下并消失**（不爆炸、不穿过）。
         // 不参与判定的类型见 `ProjectileKind::obstacle_radius`。
-        for pr in ps.iter_mut() {
-            if !pr.alive {
+        for (pi, pr) in ps.iter_mut().enumerate() {
+            if !pr.alive || fireball_sweeps[pi].is_some() {
+                continue;
+            }
+            if matches!(pr.kind, ProjectileKind::W098b { on_hit: crate::skill::W098bOnHit::CarrySelf, .. }) {
+                self.advance_carry_missile(pr, dt, player_motion);
                 continue;
             }
             let Some(radius) = pr.kind.obstacle_radius() else {
@@ -2500,7 +2724,7 @@ impl World {
                         ..
                     } = &mut pr.kind
                     {
-                        // S013A/B 与**柱**互换位置（098c `LB`：`if nv[Vr]==3 then SetUnitX/Y(F[Vr], 施法者原位)`）。
+                        // S013A 与**柱**互换位置（098c `LB`：`if nv[Vr]==3 then SetUnitX/Y(F[Vr], 施法者原位)`）。
                         // A（`MB`）与 B（`pB`）注册的是**同一个** `hv=qi=Condition(LB)` → 两者都能与柱子对调。
                         // 认证：`LB` 里 `if nv[Vr]==3 then SetUnitX/Y(F[Vr], 施法者原位)` →
                         // 命中 class-3 对象（地图里的“柱子”是单位）时**连它一起搬到施法者原位**，
@@ -2514,20 +2738,6 @@ impl World {
                             p.pos = o.pos;
                             p.move_target = None;
                             // 098c `IssueImmediateOrderById` 只清“移动指令”；自定义的 Q/S/U/w（冲刺/击退）继续生效。
-                            self.obstacles[oi].pos = old;
-                        }
-                        pr.alive = false;
-                    } else if let ProjectileKind::W098b {
-                        on_hit: crate::skill::W098bOnHit::CarrySelf,
-                        ..
-                    } = &mut pr.kind
-                    {
-                        // S013B（搬运）遇到非术士障碍 → 同样与它换位（098c `LB` 的 `nv[Vr]==3` 分支）。
-                        let caster = pr.owner as usize;
-                        if let Some(p) = self.players.get_mut(caster) {
-                            let old = p.pos;
-                            p.pos = o.pos;
-                            p.move_target = None;
                             self.obstacles[oi].pos = old;
                         }
                         pr.alive = false;
@@ -2563,13 +2773,7 @@ impl World {
                             ProjectileKind::W098b { pillar_dmg, .. } => pillar_dmg.to_num::<f64>(),
                             _ => 0.0,
                         };
-                        if dmg > 0.0 {
-                            let o = &mut self.obstacles[oi];
-                            o.hp = o.hp.saturating_sub(dmg.ceil() as u32);
-                        }
-                        if self.obstacles[oi].hp == 0 {
-                            let ppos = self.obstacles[oi].pos;
-                            self.combat_events.push(CombatEvent::PillarBreak { pos: ppos });
+                        if self.damage_pillar(oi, dmg) {
                             self.obstacles.remove(oi);
                         }
                     } else if let ProjectileKind::W098b {
@@ -2645,22 +2849,9 @@ impl World {
                             ProjectileKind::Bullet { damage, .. } => damage.to_num::<f64>(),
                             _ => 0.0,
                         };
-                        if dmg > 0.0 {
-                            let o = &mut self.obstacles[oi];
-                            o.hp = o.hp.saturating_sub(dmg.ceil() as u32);
-                        }
-                        if self.obstacles[oi].hp == 0 {
+                        if self.damage_pillar(oi, dmg) {
                             // 098c：柱子被摧毁移除（每轮 re-layout 即重生成）；掉落 Shard 待拾取系统
-                            let ppos = self.obstacles[oi].pos;
-                            self.combat_events.push(CombatEvent::PillarBreak { pos: ppos });
                             self.obstacles.remove(oi);
-                        }
-                        // S013B 搬运（098c `pB` tooltip）：「若碰到任何非术士障碍物，你会与它互换位置」
-                        // —— 弹体撞柱时就地传送施法者（否则施法者永远到不了）。
-                        if matches!(&pr.kind, ProjectileKind::W098b { on_hit: crate::skill::W098bOnHit::CarrySelf, .. }) {
-                            if let Some(owner) = self.players.get_mut(pr.owner as usize) {
-                                owner.pos = pr.pos;
-                            }
                         }
                         // 098c：弹体撞柱同样走自己的 `hv` → `IA(nr)` → `Jv`（销毁回调）
                         // ⇒ **S000 火球的 AoE 在撞柱时也会炸**（`Xb`），而 S008B 的 `blast_on_expiry` 与之无关。
@@ -2703,6 +2894,7 @@ impl World {
         let mut reflect_projs: Vec<(usize, u32, Vec2)> = Vec::new();
         // 098b on_hit 控制效果：(受害者, Tied 时长)。
         let mut debuffs: Vec<(u32, f64, u32)> = Vec::new(); // (受害者, 时长, 施法者 owner) —— jn 比率用
+        let mut phoenix_marks: Vec<(u32, PhoenixMark)> = Vec::new();
         // 链体（锁链）生成：命中落地为持久 Tether，逐帧对绑定目标施加每秒伤害并按 pull_speed 符号拉拽。
         let mut tether_spawns: Vec<Projectile> = Vec::new();
         // 镜像分身（C 栏）火球生成：Clone 倒计时到点时朝最近敌人发射的火弹。
@@ -2735,7 +2927,6 @@ impl World {
         let mut silences: Vec<(u32, f64, u32)> = Vec::new(); // 禁锢·沉默（B4-Y）(受害者,时长,owner)
         // 沉默来源：(施法者 owner, 受害者)，用于「一次沉默 ≥3 目标」播报（098c Silencer）。
         let mut silence_src: Vec<(u32, u32)> = Vec::new();
-        let mut magma_absorb: Vec<(usize, u32, Fix64)> = Vec::new(); // (滚石索引, owner, 半径)
 
         for (pi, pr) in ps.iter_mut().enumerate() {
             if !pr.alive {
@@ -3007,7 +3198,6 @@ impl World {
                             pancakes.push((j as u32, 1.5, owner));
                         }
                     }
-                    magma_absorb.push((pi, owner, *radius));
                 }
                 ProjectileKind::Star { owner, radius, damage_per_sec, heal_per_sec, remaining: _, heal_team } => {
                     // 星域：范围内敌掉血、对施法者回血
@@ -3085,7 +3275,12 @@ impl World {
                     // 结算后弹开并转入「飞回施法者」状态（`sb`→`Tb`），**之后不再造成伤害**。
                     // 证据：`Ub` 里 `hv[nb]=Ni=Condition(Sb)`；`Sb` 的 `6.4+0.8*Xv[nr]` 与 tooltip 7.2/8.0/… 完全吻合。
                     // （此前误把它写成“飞行不结算 + 回程 210 AOE”——那是陨石 `oB`/`Zb` 的公式，已纠正。）
-                    let hit = if *col_mask & W098B_COL_UNIT == 0 {
+                    let hit = if let Some(sweep) = fireball_sweeps[pi] {
+                        match sweep.contact {
+                            Some(StraightContact::Player(id, normal)) => Some((id, normal)),
+                            _ => None,
+                        }
+                    } else if *col_mask & W098B_COL_UNIT == 0 {
                         // 逐弹掩码未含单位碰撞（098c `Av[+1]==false`）→ 不命中单位（如 S009 A 碎片）。
                         None
                     } else if *proj == crate::skill::W098bProjKind::Boomerang {
@@ -3137,11 +3332,11 @@ impl World {
                         // S005 反射盾（098c `fC` 15054）：命中**带盾**目标且弹体类别可反射 →
                         // 反弹（延迟到 2c2b 应用：镜面反射 + 推出重叠 + 按类别改归属），本帧不结算伤害/爆炸。
                         // 排除：`Ev==9`（S009 分裂）/`Ev==na`（S018 等）→ 不反射；回血球 `Inert` 本就不会碰撞。
-                        if self.players[victim as usize].shield()
+                        if fireball_sweeps[pi].is_none()
+                            && self.players[victim as usize].shield()
                             && !matches!(*class, ProjClass::NoReflect | ProjClass::Inert)
                         {
-                            let normal = self.players[victim as usize].pos - pr.pos;
-                            reflect_projs.push((pi, victim, normal));
+                            reflect_projs.push((pi, victim, dd));
                             continue;
                         }
                         // ── S003 追踪弹特例（098c `lb` 10961 / `kb` 10941）─────────────────────────
@@ -3275,6 +3470,17 @@ impl World {
                         // on_hit 命中副作用（M2 批次C）：S017 残废 / S019 拉拽（KI 伤害照常）。
                         match on_hit {
                             crate::skill::W098bOnHit::Ki => {}
+                            crate::skill::W098bOnHit::Phoenix => {
+                                // 098c sB/QB: each hit adds its base damage to ai independently.
+                                let source_jn = self.players.get(pr.owner as usize).map_or(1.0, Player::jn);
+                                let target_jn = self.players[victim as usize].jn();
+                                let duration = Fix64::from_num(6) * Fix64::from_num(source_jn)
+                                    / Fix64::from_num(target_jn);
+                                phoenix_marks.push((victim, PhoenixMark {
+                                    amount: *gx,
+                                    expires_at: self.time + duration,
+                                }));
+                            }
                             crate::skill::W098bOnHit::StarField => {} // S018B 力场弹：命中无副作用，到点生成力场
                             crate::skill::W098bOnHit::Scorched => {
                                 // 陨石灼烧「烤肉饼」（D7）：输出 ×0.1 + 禁疗，时长 = growth.duration（4s）。
@@ -3442,7 +3648,7 @@ impl World {
                             }
                             crate::skill::W098bOnHit::TwinSilence => {
                                 // S017B 双生弹只与弹体碰（`col_mask=MISSILE`）→ 不会走到单位命中；
-                                // 线段沉默在到期处（`twin_ends`）处理。
+                                // 线段沉默由到期或弹体碰撞触发。
                                 let _ = victim;
                             }
 
@@ -3587,8 +3793,16 @@ impl World {
         }
         // 2b3) 弹体互撞（098c `Av`/`hv` 简化版）：不同队伍的飞行弹体相撞 → 互毁。
         // 回旋镖不与同类互撞（098c `Ub` 只开 1/3 类）；岩浆走 magma_absorb，已排除。
+        for (sweep, projectile) in fireball_sweeps.iter().zip(&mut ps) {
+            if sweep.is_some() && matches!(projectile.kind,
+                ProjectileKind::W098b { remaining, .. } if remaining == Fix64::ZERO
+            ) {
+                projectile.alive = false;
+            }
+        }
         {
             let n_proj = ps.len();
+            let mut contacts = Vec::new();
             for i in 0..n_proj {
                 if !ps[i].alive {
                     continue;
@@ -3596,9 +3810,13 @@ impl World {
                 let Some((ci, fi)) = ps[i].kind.missile_collision() else {
                     continue;
                 };
-                let ri = ps[i].kind.obstacle_radius().unwrap_or(Fix64::ZERO);
+                let ri = ps[i].kind.missile_radius();
                 for j in (i + 1)..n_proj {
                     if !ps[j].alive {
+                        continue;
+                    }
+                    // The straight fireball pair already competed with both world contacts.
+                    if fireball_sweeps[i].is_some() && fireball_sweeps[j].is_some() {
                         continue;
                     }
                     let Some((cj, fj)) = ps[j].kind.missile_collision() else {
@@ -3615,45 +3833,71 @@ impl World {
                     if fi & (1 << (cj - 1)) == 0 || fj & (1 << (ci - 1)) == 0 {
                         continue;
                     }
-                    let rj = ps[j].kind.obstacle_radius().unwrap_or(Fix64::ZERO);
+                    let rj = ps[j].kind.missile_radius();
                     let rr = ri + rj;
-                    if (ps[i].pos - ps[j].pos).length_squared() <= rr * rr {
-                        // 098c `gB`（S009 A 父弹撞**弹体**也走 `FB`→`IA`→`Jv=gB`）：`xi>0` → `SI(5,.8)`
-                        //   + `dB` 生成碎片（沿当前速度向）。§21.6 遗留①。
-                        for k in [i, j] {
-                            if let ProjectileKind::W098b {
-                                s009_role: S009_ROLE_A_PARENT,
-                                gx,
-                                kb_ji,
-                                vel,
-                                ..
-                            } = &ps[k].kind
-                            {
-                                let o = ps[k].owner;
-                                let xi = self.players.get(o as usize).map(|p| p.mastery[1] as f64).unwrap_or(0.0);
-                                let (gx_v, kb_v) = (*gx, *kb_ji);
-                                let dirv = if vel.length_squared() > Fix64::ZERO {
-                                    vel.normalized()
-                                } else {
-                                    Vec2::new(Fix64::ONE, Fix64::ZERO)
-                                };
-                                if xi > 0.0 {
-                                    let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
-                                    expiry_blasts.push((
-                                        o,
-                                        ps[k].pos,
-                                        radius,
-                                        Fix64::from_num(5.0),
-                                        Fix64::from_num(0.8),
-                                        Fix64::from_num(0.15 * xi),
-                                        None,
-                                    ));
-                                }
-                                fragment_spawns.push((o, ps[k].pos, dirv * Fix64::from_num(250.0), gx_v, kb_v));
-                            }
+                    if (ps[j].pos - ps[i].pos).length_squared() <= rr * rr {
+                        contacts.push((i, j));
+                    }
+                }
+            }
+
+            for (i, j) in contacts {
+                if !ps[i].alive || !ps[j].alive {
+                    continue;
+                }
+                // An earlier CarrySelf contact may have moved one of these projectiles.
+                let reach = ps[i].kind.missile_radius() + ps[j].kind.missile_radius();
+                if (ps[j].pos - ps[i].pos).length_squared() > reach * reach {
+                    continue;
+                }
+                if [(i, j), (j, i)].into_iter().any(|(carrier, target)| {
+                    let kind = &ps[target].kind;
+                    (kind.is_twin() || matches!(kind, ProjectileKind::W098b { is_fireball: true, .. }))
+                        && try_carry_missile(&mut self.players, &mut ps, carrier, target)
+                }) {
+                    continue;
+                }
+                let twins = [ps[i].kind.is_twin(), ps[j].kind.is_twin()];
+                // 098c `gB`（S009 A 父弹撞**弹体**也走 `FB`→`IA`→`Jv=gB`）：`xi>0` → `SI(5,.8)`
+                //   + `dB` 生成碎片（沿当前速度向）。§21.6 遗留①。
+                for k in [i, j] {
+                    if let ProjectileKind::W098b {
+                        s009_role: S009_ROLE_A_PARENT,
+                        gx,
+                        kb_ji,
+                        vel,
+                        ..
+                    } = &ps[k].kind
+                    {
+                        let o = ps[k].owner;
+                        let xi = self.players.get(o as usize).map(|p| p.mastery[1] as f64).unwrap_or(0.0);
+                        let (gx_v, kb_v) = (*gx, *kb_ji);
+                        let dirv = if vel.length_squared() > Fix64::ZERO {
+                            vel.normalized()
+                        } else {
+                            Vec2::new(Fix64::ONE, Fix64::ZERO)
+                        };
+                        if xi > 0.0 {
+                            let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
+                            expiry_blasts.push((
+                                o,
+                                ps[k].pos,
+                                radius,
+                                Fix64::from_num(5.0),
+                                Fix64::from_num(0.8),
+                                Fix64::from_num(0.15 * xi),
+                                None,
+                            ));
                         }
-                        ps[i].alive = false;
-                        ps[j].alive = false;
+                        fragment_spawns.push((o, ps[k].pos, dirv * Fix64::from_num(250.0), gx_v, kb_v));
+                    }
+                }
+                for (index, is_twin) in [i, j].into_iter().zip(twins) {
+                    if is_twin {
+                        twin_lines.extend(finish_twins(&mut ps, index));
+                    } else {
+                        queue_fireball_blast(&ps[index], ps[index].pos, &mut expiry_blasts);
+                        ps[index].alive = false;
                     }
                 }
             }
@@ -3726,6 +3970,9 @@ impl World {
         for (pi, shield_owner, normal) in reflect_projs {
             let shield = &self.players[shield_owner as usize];
             let projectile = &mut ps[pi];
+            if !projectile.alive {
+                continue;
+            }
             let ProjectileKind::W098b {
                 radius, class, proj, vel, bob_phase, remaining, target, on_hit, ..
             } = &mut projectile.kind else {
@@ -3817,6 +4064,12 @@ impl World {
         // 4a-bis) 持续伤害（DoT）：同上，但**不涨 Gn**（见 `dot_events` 声明处说明）。
         for (victim, amount, from) in dot_events {
             self.damage_player_dot(victim, amount, from);
+        }
+        for (victim, mark) in phoenix_marks {
+            let player = &mut self.players[victim as usize];
+            if player.alive {
+                player.phoenix_marks.push(mark);
+            }
         }
         // 4a) 结算弹体直接命中的击退（回旋镖 / 香蕉）
         for (victim, heal_amt) in heals.drain(..) {
@@ -4011,28 +4264,78 @@ impl World {
                 }
             }
         }
-        // 滚石吸收敌方弹体（B4）
-        for (mi, owner, mradius) in magma_absorb.drain(..) {
-            let (Some(mp), Some(oteam)) = (ps.get(mi), self.players.get(owner as usize).map(|p| p.team)) else {
+        // 098c VB: a missile contact adds area; opposing boulders detonate.
+        for mi in 0..ps.len() {
+            let boulder = ps[mi];
+            let ProjectileKind::W098b {
+                proj: crate::skill::W098bProjKind::Magma,
+                mut radius,
+                col_mask,
+                ..
+            } = boulder.kind else {
                 continue;
             };
-            let (mpos, mr) = (mp.pos, mradius);
-            for other in ps.iter_mut() {
-                if !other.alive || other.owner == owner {
+            if !boulder.alive || col_mask & W098B_COL_MISSILE == 0 {
+                continue;
+            }
+            let Some(owner) = self.players.get(boulder.owner as usize) else {
+                continue;
+            };
+            let owner_team = owner.team;
+            let owner_mastery = owner.mastery[1];
+            for oi in 0..ps.len() {
+                let other = ps[oi];
+                if !other.alive || other.owner == boulder.owner
+                    || self.players.get(other.owner as usize).map(|p| p.team) == Some(owner_team)
+                {
                     continue;
                 }
-                let o_other = self.players.get(other.owner as usize).map(|p| p.team);
-                if o_other == Some(oteam) {
+                let other_boulder = matches!(other.kind, ProjectileKind::W098b {
+                    proj: crate::skill::W098bProjKind::Magma, col_mask, ..
+                } if col_mask & W098B_COL_MISSILE != 0);
+                // The eligible counterpart is another boulder or a projectile that can hit class 1.
+                if !other_boulder && !other.kind.missile_collision().is_some_and(|(_, mask)| mask & 1 != 0) {
                     continue;
                 }
-                let orad = match &other.kind {
-                    ProjectileKind::W098b { radius, .. } => *radius,
-                    ProjectileKind::Bullet { radius, .. } => *radius,
-                    _ => Fix64::from_num(15.0),
+                let other_radius = match other.kind {
+                    ProjectileKind::W098b { radius, .. } => radius,
+                    _ => other.kind.missile_radius(),
                 };
-                let lim = (mr + orad + Fix64::from_num(10.0)) * (mr + orad + Fix64::from_num(10.0));
-                if (other.pos - mpos).length_squared() <= lim {
-                    other.alive = false;
+                let reach = radius + other_radius;
+                if (other.pos - boulder.pos).length_squared() > reach * reach {
+                    continue;
+                }
+                if try_carry_missile(&mut self.players, &mut ps, oi, mi) {
+                    // The boulder is no longer at the position used for this scan.
+                    break;
+                }
+                if other_boulder {
+                    for index in [mi, oi] {
+                        let projectile = &mut ps[index];
+                        projectile.alive = false;
+                        if let ProjectileKind::W098b { blast: Some(br), blast_dmg, kb_ji, blast_floor, .. } =
+                            projectile.kind
+                        {
+                            expiry_blasts.push((
+                                projectile.owner, projectile.pos, br, blast_dmg, kb_ji, blast_floor, None,
+                            ));
+                        }
+                    }
+                    break;
+                }
+
+                if other.kind.is_twin() {
+                    twin_lines.extend(finish_twins(&mut ps, oi));
+                } else {
+                    queue_fireball_blast(&other, other.pos, &mut expiry_blasts);
+                    ps[oi].alive = false;
+                }
+                radius = (radius * radius + Fix64::from_num(1000)).sqrt();
+                if let ProjectileKind::W098b { radius: live_radius, blast, .. } = &mut ps[mi].kind {
+                    *live_radius = radius;
+                    if blast.is_some() {
+                        *blast = Some(magma_blast_radius(radius, owner_mastery));
+                    }
                 }
             }
         }
@@ -4290,105 +4593,454 @@ impl World {
                 alive: true,
             });
         }
-        // 4i) S017B 双生弹连线沉默（098c `cC` → `BC`）：帧内到期的两枚按 owner 配对，
-        // 在两点间连一条闪电段；对**到线段垂距 <100 且落在线段内**的异队施加 `AC`（沉默），
-        // 命中 >2 播 “Silencer”。`cC` 会同时销毁两枚弹——两弹同寿命、同帧入队，故配对等价。
-        if !twin_ends.is_empty() {
-            let mut by_owner: Vec<(u32, Vec<Vec2>, f64)> = Vec::new();
-            for (o, pos, dur) in twin_ends.drain(..) {
-                if let Some(e) = by_owner.iter_mut().find(|(oo, ..)| *oo == o) {
-                    e.1.push(pos);
-                } else {
-                    by_owner.push((o, vec![pos], dur));
+        // 4i) S017B (098c cC → BC): resolve the line between the two paired endpoints.
+        for (owner, p1, p2) in twin_lines {
+            let owner_team = self.players.get(owner as usize).map(|p| p.team);
+            let seg = p2 - p1;
+            let len = seg.length();
+            if len <= Fix64::ZERO {
+                continue;
+            }
+            self.lightning_visual.push((p1, p2, Fix64::from_num(0.4)));
+            let dirv = seg / len;
+            let perp = Vec2::new(-dirv.y, dirv.x);
+            let mut hits: Vec<u32> = Vec::new();
+            for q in self.players.iter() {
+                if !q.alive || Some(q.team) == owner_team || q.mirror_immune() {
+                    continue;
+                }
+                let rel = q.pos - p1;
+                let along = rel.dot(dirv);
+                let perp_dist = rel.dot(perp).abs();
+                if perp_dist < Fix64::from_num(100.0) && along > Fix64::ZERO && along < len {
+                    hits.push(q.id);
                 }
             }
-            for (owner, pts, _dur) in by_owner {
-                let owner_team = self.players.get(owner as usize).map(|p| p.team);
-                for pair in pts.chunks(2) {
-                    if pair.len() < 2 {
-                        continue;
-                    }
-                    let (p1, p2) = (pair[0], pair[1]);
-                    let seg = p2 - p1;
-                    let len = seg.length();
-                    if len <= Fix64::ZERO {
-                        continue;
-                    }
-                    let dirv = seg / len;
-                    let perp = Vec2::new(-dirv.y, dirv.x);
-                    let mut hits: Vec<u32> = Vec::new();
-                    for q in self.players.iter() {
-                        if !q.alive || Some(q.team) == owner_team || q.mirror_immune() {
-                            continue;
-                        }
-                        let rel = q.pos - p1;
-                        let along = rel.dot(dirv);
-                        let perp_dist = rel.dot(perp).abs();
-                        if perp_dist < Fix64::from_num(100.0) && along > Fix64::ZERO && along < len {
-                            hits.push(q.id);
-                        }
-                    }
-                    if !hits.is_empty() {
-                        // 098c `AC(受害, 攻方)`：**逐 7 技能槽**沉默。
-                        // 基准 = 攻方 S017 等级；对照 = 受害该树已购技能等级；`diff>= -2` 且受害有该槽 →
-                        // 沉默 `(5+diff)*jn[攻]/jn[受]` 秒（**R 槽（098c slot3）再 ×0.5**）。
-                        // F 树不在 098c 7 槽内 → 不沉默；`nc`/`JO`/`Jn` 只是表现/统计 → 不建模。
-                        let att_s017 = self
-                            .players
-                            .get(owner as usize)
-                            .map(|o| o.skill_levels[crate::skill::SkillId::S017.as_u32() as usize] as f64)
-                            .unwrap_or(0.0);
-                        let att_jn = self.players.get(owner as usize).map(|o| o.jn()).unwrap_or(1.0);
-                        for v in &hits {
-                            if let Some(p) = self.players.get_mut(*v as usize) {
-                                let ratio = att_jn / p.jn();
-                                for tree in [
-                                    crate::skill::SkillTree::G,
-                                    crate::skill::SkillTree::D,
-                                    crate::skill::SkillTree::E,
-                                    crate::skill::SkillTree::R,
-                                    crate::skill::SkillTree::T,
-                                    crate::skill::SkillTree::Y,
-                                    crate::skill::SkillTree::C,
-                                ] {
-                                    if !tree.silenced_by_ac() {
-                                        continue;
-                                    }
-                                    // 受害在该树已购的技能及其等级（每树只选一个）。
-                                    let owned = tree
-                                        .skills_in_tree()
-                                        .iter()
-                                        .map(|s| (*s, p.skill_levels[s.as_u32() as usize]))
-                                        .find(|(_, l)| *l > 0);
-                                    let Some((_sk, lvl)) = owned else { continue };
-                                    let diff = att_s017 - lvl as f64;
-                                    if diff < -2.0 {
-                                        continue; // 等级差过小：该槽免疫
-                                    }
-                                    let mut d = (5.0 + diff) * ratio;
-                                    if tree == crate::skill::SkillTree::R {
-                                        d *= 0.5; // 098c slot3（`Wr`）特殊 0.5×
-                                    }
-                                    let idx = tree.index();
-                                    let dfix = Fix64::from_num(d.max(0.0));
-                                    if dfix > p.silenced_trees[idx] {
-                                        p.silenced_trees[idx] = dfix;
-                                    }
-                                }
+            if !hits.is_empty() {
+                // 098c `AC(受害, 攻方)`：**逐 7 技能槽**沉默。
+                // 基准 = 攻方 S017 等级；对照 = 受害该树已购技能等级；`diff>= -2` 且受害有该槽 →
+                // 沉默 `(5+diff)*jn[攻]/jn[受]` 秒（**R 槽（098c slot3）再 ×0.5**）。
+                // F 树不在 098c 7 槽内 → 不沉默；`nc`/`JO`/`Jn` 只是表现/统计 → 不建模。
+                let att_s017 = self
+                    .players
+                    .get(owner as usize)
+                    .map(|o| o.skill_levels[crate::skill::SkillId::S017.as_u32() as usize] as f64)
+                    .unwrap_or(0.0);
+                let att_jn = self.players.get(owner as usize).map(|o| o.jn()).unwrap_or(1.0);
+                for v in &hits {
+                    if let Some(p) = self.players.get_mut(*v as usize) {
+                        let ratio = att_jn / p.jn();
+                        for tree in [
+                            crate::skill::SkillTree::G,
+                            crate::skill::SkillTree::D,
+                            crate::skill::SkillTree::E,
+                            crate::skill::SkillTree::R,
+                            crate::skill::SkillTree::T,
+                            crate::skill::SkillTree::Y,
+                            crate::skill::SkillTree::C,
+                        ] {
+                            if !tree.silenced_by_ac() {
+                                continue;
+                            }
+                            // 受害在该树已购的技能及其等级（每树只选一个）。
+                            let owned = tree
+                                .skills_in_tree()
+                                .iter()
+                                .map(|s| (*s, p.skill_levels[s.as_u32() as usize]))
+                                .find(|(_, l)| *l > 0);
+                            let Some((_sk, lvl)) = owned else { continue };
+                            let diff = att_s017 - lvl as f64;
+                            if diff < -2.0 {
+                                continue; // 等级差过小：该槽免疫
+                            }
+                            let mut d = (5.0 + diff) * ratio;
+                            if tree == crate::skill::SkillTree::R {
+                                d *= 0.5; // 098c slot3（`Wr`）特殊 0.5×
+                            }
+                            let idx = tree.index();
+                            let dfix = Fix64::from_num(d.max(0.0));
+                            if dfix > p.silenced_trees[idx] {
+                                p.silenced_trees[idx] = dfix;
                             }
                         }
-                        // 098c `AC`：`aR(被沉默者)` —— 断其自己的链（弹体已 `mem::take` 到 `ps`）。
-                        ps.retain(|p| !matches!(&p.kind, ProjectileKind::Tether { owner: o, .. } if hits.contains(o)));
-                    }
-                    if hits.len() > 2 {
-                        self.combat_events.push(CombatEvent::Silencer { owner, pos: (p1 + p2) / Fix64::from_num(2.0) });
                     }
                 }
+                // 098c `AC`：`aR(被沉默者)` —— 断其自己的链（弹体已 `mem::take` 到 `ps`）。
+                ps.retain(|p| !matches!(&p.kind, ProjectileKind::Tether { owner: o, .. } if hits.contains(o)));
+            }
+            if hits.len() > 2 {
+                self.combat_events.push(CombatEvent::Silencer { owner, pos: (p1 + p2) / Fix64::from_num(2.0) });
             }
         }
         // 5) 写回并清除已死亡/失效的弹体
         ps.retain(|p| p.alive);
         self.projectiles = ps;
+        for id in armed_rewinds {
+            if self.players.get(id as usize).is_some_and(|p| p.alive && p.rewind.is_none()) {
+                self.clear_rewind_links(id);
+            }
+        }
+    }
+
+    /// Sweep a carrier against pillars and shield surfaces within its remaining lifetime.
+    fn advance_carry_missile(
+        &mut self,
+        projectile: &mut Projectile,
+        dt: Fix64,
+        player_motion: &[Option<(Vec2, Vec2)>],
+    ) {
+        let ProjectileKind::W098b { mut vel, remaining, radius, target, .. } = projectile.kind else {
+            return;
+        };
+        // pB stores the original caster in Fv. fC changes Vv without changing Fv.
+        // A carrier from an older snapshot still has its original owner.
+        let caster = target.unwrap_or(projectile.owner);
+        let mut travel = remaining.min(dt).max(Fix64::ZERO);
+        let mut sweep = StraightSweep {
+            start: projectile.pos,
+            start_time: Fix64::ZERO,
+            tick_fraction: if dt > Fix64::ZERO { travel / dt } else { Fix64::ZERO },
+            reflected: false,
+            contact: None,
+        };
+        while travel > Fix64::ZERO {
+            projectile.pos = sweep.start + vel * travel;
+            let Some((time, contact, pos)) =
+                self.first_straight_contact(projectile, sweep, player_motion, &[])
+            else {
+                break;
+            };
+            match contact {
+                StraightContact::Pillar(index) => {
+                    if let Some(player) = self.players.get_mut(caster as usize).filter(|p| p.alive) {
+                        std::mem::swap(&mut player.pos, &mut self.obstacles[index].pos);
+                        player.move_target = None;
+                    }
+                    projectile.alive = false;
+                    return;
+                }
+                StraightContact::Shield(defender, normal) => {
+                    let center = pos + normal;
+                    let normal = if normal == Vec2::ZERO { vel } else { normal };
+                    vel = crate::fix::bounce_off(vel, normal, Fix64::ONE);
+                    projectile.pos = center - normal.normalized() * (self.players[defender as usize].radius + radius);
+                    projectile.owner = defender;
+                    if sweep.reflected {
+                        break;
+                    }
+                    sweep.reflected = true;
+                    sweep.start = projectile.pos;
+                    sweep.start_time = time;
+                    travel = dt * (sweep.tick_fraction - time);
+                }
+                StraightContact::Player(..) => break, // CarrySelf has no player contact mask.
+            }
+        }
+        if remaining <= dt {
+            if let Some(player) = self.players.get_mut(caster as usize).filter(|p| p.alive) {
+                player.pos = projectile.pos;
+                player.move_target = None;
+            }
+            projectile.alive = false;
+        } else if let ProjectileKind::W098b { vel: speed, remaining: life, target, .. } = &mut projectile.kind {
+            *speed = vel;
+            *life -= dt;
+            *target = Some(caster);
+        }
+    }
+
+    /// Resolve the first contact along each straight fireball path in frame-time order.
+    fn resolve_fireball_contacts(
+        &mut self,
+        projectiles: &mut [Projectile],
+        sweeps: &mut [Option<StraightSweep>],
+        player_motion: &[Option<(Vec2, Vec2)>],
+        dt: Fix64,
+        expiry_blasts: &mut Vec<ExpiryBlast>,
+    ) {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Event {
+            World(usize),
+            Pair(usize, usize, bool, bool),
+        }
+
+        let flights: Vec<_> = sweeps.iter().enumerate().filter_map(|(index, sweep)| {
+            let sweep = (*sweep)?;
+            let projectile = &projectiles[index];
+            if !projectile.alive {
+                return None;
+            }
+            Some((index, projectile, sweep))
+        }).collect();
+        if flights.is_empty() {
+            return;
+        }
+        let mut destroyed = vec![false; self.obstacles.len()];
+        let mut world_contacts = vec![None; projectiles.len()];
+        let mut pending = BinaryHeap::new();
+        for &(index, projectile, sweep) in &flights {
+            if let Some((time, contact, pos)) =
+                self.first_straight_contact(projectile, sweep, player_motion, &destroyed)
+            {
+                world_contacts[index] = Some((contact, pos));
+                pending.push(Reverse((time, Event::World(index))));
+            }
+        }
+
+        for (slot, &(i, a, sa)) in flights.iter().enumerate() {
+            for &(j, b, sb) in &flights[slot + 1..] {
+                if let Some(time) = self.fireball_pair_contact(a, sa, b, sb) {
+                    pending.push(Reverse((time, Event::Pair(i, j, sa.reflected, sb.reflected))));
+                }
+            }
+        }
+        // World events precede pairs at equal time. Pillar slots stay stable during the queue.
+        while let Some(Reverse((time, event))) = pending.pop() {
+            match event {
+                Event::World(index) => {
+                    let projectile = &mut projectiles[index];
+                    if !projectile.alive {
+                        continue;
+                    }
+                    let (Some(sweep), Some((contact, pos))) =
+                        (&mut sweeps[index], world_contacts[index].take())
+                    else {
+                        continue;
+                    };
+                    if let StraightContact::Pillar(pillar) = contact {
+                        if destroyed[pillar] {
+                            if let Some((time, next, pos)) =
+                                self.first_straight_contact(projectile, *sweep, player_motion, &destroyed)
+                            {
+                                world_contacts[index] = Some((next, pos));
+                                pending.push(Reverse((time, Event::World(index))));
+                            }
+                            continue;
+                        }
+                        let ProjectileKind::W098b {
+                            radius, vel, pillar_dmg, pillar_bounce, pillar_rest, blast, blast_dmg, kb_ji,
+                            blast_floor, ..
+                        } = &mut projectile.kind else {
+                            continue;
+                        };
+                        projectile.pos = pos;
+                        if *pillar_bounce {
+                            let obstacle = self.obstacles[pillar];
+                            let delta = pos - obstacle.pos;
+                            let normal = if delta == Vec2::ZERO {
+                                Vec2::new(Fix64::ONE, Fix64::ZERO)
+                            } else {
+                                delta.normalized()
+                            };
+                            *vel = crate::fix::bounce_off(*vel, normal, *pillar_rest);
+                            projectile.pos = obstacle.pos + normal * (obstacle.radius + *radius);
+                        } else {
+                            projectile.alive = false;
+                            if let Some(br) = *blast {
+                                expiry_blasts.push((
+                                    projectile.owner, pos, br, *blast_dmg, *kb_ji, *blast_floor, None,
+                                ));
+                            }
+                        }
+                        destroyed[pillar] = self.damage_pillar(pillar, pillar_dmg.to_num::<f64>());
+                    } else if let StraightContact::Shield(defender, normal) = contact {
+                        let ProjectileKind::W098b { vel, radius, blast, blast_floor, .. } = &mut projectile.kind else {
+                            continue;
+                        };
+                        let center = pos + normal;
+                        let normal = if normal == Vec2::ZERO { *vel } else { normal };
+                        *vel = crate::fix::bounce_off(*vel, normal, Fix64::ONE);
+                        projectile.owner = defender;
+                        // 098c Xb/Ob -> SI reads the current owner's range mastery.
+                        (*blast, *blast_floor) = fireball_blast(self.players[defender as usize].mastery[1]);
+                        projectile.pos = center - normal.normalized() * (self.players[defender as usize].radius + *radius);
+                        // Resume one reflected segment per tick. A second shield still reflects,
+                        // but waits for the next tick to move, including overlapping shields.
+                        if !sweep.reflected && time < sweep.tick_fraction {
+                            sweep.reflected = true;
+                            sweep.start_time = time;
+                            sweep.start = projectile.pos;
+                            projectile.pos += *vel * (dt * (sweep.tick_fraction - time));
+                            if let Some((time, next, pos)) =
+                                self.first_straight_contact(projectile, *sweep, player_motion, &destroyed)
+                            {
+                                world_contacts[index] = Some((next, pos));
+                                pending.push(Reverse((time, Event::World(index))));
+                            }
+                            let reflected = *sweep;
+                            for (other_index, other) in projectiles.iter().enumerate() {
+                                if other_index == index {
+                                    continue;
+                                }
+                                let Some(other_sweep) = sweeps[other_index] else {
+                                    continue;
+                                };
+                                if let Some(time) = self.fireball_pair_contact(
+                                    &projectiles[index], reflected, other, other_sweep,
+                                ) {
+                                    let event = if index < other_index {
+                                        Event::Pair(index, other_index, reflected.reflected, other_sweep.reflected)
+                                    } else {
+                                        Event::Pair(other_index, index, other_sweep.reflected, reflected.reflected)
+                                    };
+                                    pending.push(Reverse((time, event)));
+                                }
+                            }
+                            continue;
+                        }
+                    } else {
+                        projectile.pos = pos;
+                    }
+                    sweep.contact = Some(contact);
+                }
+                Event::Pair(i, j, reflected_i, reflected_j) => {
+                    let (Some(a), Some(b)) = (sweeps[i], sweeps[j]) else {
+                        continue;
+                    };
+                    if !projectiles[i].alive || !projectiles[j].alive
+                        || a.contact.is_some() || b.contact.is_some()
+                        || a.reflected != reflected_i || b.reflected != reflected_j
+                    {
+                        continue;
+                    }
+                    for (index, sweep) in [(i, a), (j, b)] {
+                        let projectile = &mut projectiles[index];
+                        let center = sweep.position_at(projectile.pos, time);
+                        queue_fireball_blast(projectile, center, expiry_blasts);
+                        projectile.alive = false;
+                    }
+                }
+            }
+        }
+        let mut destroyed = destroyed.into_iter();
+        self.obstacles.retain(|_| !destroyed.next().unwrap_or(false));
+    }
+
+    fn fireball_pair_contact(
+        &self,
+        a: &Projectile,
+        sa: StraightSweep,
+        b: &Projectile,
+        sb: StraightSweep,
+    ) -> Option<Fix64> {
+        if !a.alive || !b.alive || sa.contact.is_some() || sb.contact.is_some()
+            || a.owner == b.owner || a.kind.missile_collision().is_none()
+            || b.kind.missile_collision().is_none()
+        {
+            return None;
+        }
+        let team_a = self.players.get(a.owner as usize).map(|p| p.team);
+        let team_b = self.players.get(b.owner as usize).map(|p| p.team);
+        let start = sa.start_time.max(sb.start_time);
+        let end = sa.tick_fraction.min(sb.tick_fraction);
+        if (team_a.is_some() && team_a == team_b) || start > end {
+            return None;
+        }
+        let offset = sb.position_at(b.pos, start) - sa.position_at(a.pos, start);
+        let radius = a.kind.missile_radius() + b.kind.missile_radius();
+        if offset.length_squared() <= radius * radius {
+            return Some(start);
+        }
+        let end_offset = sb.position_at(b.pos, end) - sa.position_at(a.pos, end);
+        let relative = offset - end_offset;
+        let length = relative.length();
+        if length == Fix64::ZERO {
+            return None;
+        }
+        if let Some(distance) = circle_entry(offset, relative / length, length, radius, false) {
+            Some(start + (end - start) * (distance / length))
+        } else {
+            (end_offset.length_squared() <= radius * radius).then_some(end)
+        }
+    }
+
+    /// Record the break once. The caller decides when its obstacle indices can be shifted.
+    fn damage_pillar(&mut self, index: usize, damage: f64) -> bool {
+        let pillar = &mut self.obstacles[index];
+        if damage > 0.0 {
+            pillar.hp = pillar.hp.saturating_sub(damage.ceil() as u32);
+        }
+        if pillar.hp == 0 {
+            self.combat_events.push(CombatEvent::PillarBreak { pos: pillar.pos });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select one contact against a pillar, shield, or player before running the usual hit logic.
+    fn first_straight_contact(
+        &self,
+        projectile: &Projectile,
+        sweep: StraightSweep,
+        player_motion: &[Option<(Vec2, Vec2)>],
+        destroyed: &[bool],
+    ) -> Option<(Fix64, StraightContact, Vec2)> {
+        let ProjectileKind::W098b { radius, col_mask, on_hit, .. } = projectile.kind else {
+            return None;
+        };
+        let start = sweep.start;
+        let motion = projectile.pos - start;
+        let mut first = None;
+        let mut consider = |contact, center, center_motion, other_radius, shield| {
+            let offset: Vec2 = center - start;
+            let relative = motion - center_motion;
+            let length = relative.length();
+            let dir = if length > Fix64::ZERO { relative / length } else { Vec2::ZERO };
+            if let Some(distance) = circle_entry(offset, dir, length, radius + other_radius, shield) {
+                let fraction = if length > Fix64::ZERO { distance / length } else { Fix64::ZERO };
+                if first.is_none_or(|(best, _)| fraction < best) {
+                    let normal = offset - relative * fraction;
+                    let contact = match contact {
+                        StraightContact::Player(id, _) => StraightContact::Player(id, normal),
+                        StraightContact::Shield(id, _) => StraightContact::Shield(id, normal),
+                        pillar => pillar,
+                    };
+                    first = Some((fraction, contact));
+                }
+            }
+        };
+        // At equal distance, retain pillar precedence and the iteration order within each class.
+        if col_mask & W098B_COL_OBSTACLE != 0 {
+            for (i, pillar) in self.obstacles.iter().enumerate() {
+                if !destroyed.get(i).copied().unwrap_or(false) {
+                    consider(StraightContact::Pillar(i), pillar.pos, Vec2::ZERO, pillar.radius, false);
+                }
+            }
+        }
+        let hits_players = col_mask & W098B_COL_UNIT != 0;
+        let carry = on_hit == crate::skill::W098bOnHit::CarrySelf;
+        let hits_shields = col_mask & W098B_COL_OBSTACLE != 0;
+        if hits_players || (carry && hits_shields) {
+            let owner_team = self.players.get(projectile.owner as usize).map(|p| p.team);
+            for (slot, player) in self.players.iter().enumerate() {
+                if !player.alive || player.id == projectile.owner || Some(player.team) == owner_team {
+                    continue;
+                }
+                let shield = hits_shields && player.shield();
+                if !hits_players && !shield {
+                    continue;
+                }
+                // Rewinds and later position corrections must not create a sweep across the jump.
+                let (before, after) = player_motion.get(slot).copied().flatten()
+                    .filter(|(_, end)| *end == player.pos)
+                    .unwrap_or((player.pos, player.pos));
+                let contact = if shield {
+                    StraightContact::Shield(player.id, Vec2::ZERO)
+                } else {
+                    StraightContact::Player(player.id, Vec2::ZERO)
+                };
+                let travel = after - before;
+                consider(contact, before + travel * sweep.start_time,
+                    travel * (sweep.tick_fraction - sweep.start_time), player.radius, shield);
+            }
+        }
+        first.map(|(fraction, contact)| {
+            let time = sweep.start_time + fraction * (sweep.tick_fraction - sweep.start_time);
+            (time, contact, start + motion * fraction)
+        })
     }
 
     /// 射线-圆求交：返回 (沿射线距离 t, 交点)。无交返回 None。圆需在射线前方。
@@ -4500,6 +5152,7 @@ impl World {
         let mut damage_row = self.damage_matrix.get_mut(owner as usize);
         let mut dealt = Fix64::ZERO;
         let mut deaths = Vec::new();
+        let mut rewinds = Vec::new();
         let hits = splash_damage_ex(
             &mut self.players,
             center,
@@ -4517,7 +5170,9 @@ impl World {
                     *total += damage;
                 }
                 dealt += damage;
-                if player.hp == Fix64::ZERO {
+                if Self::rewind_from_lethal_hit(player) {
+                    rewinds.push(player.id);
+                } else if player.hp == Fix64::ZERO {
                     player.alive = false;
                     deaths.push(player.id);
                 }
@@ -4531,7 +5186,44 @@ impl World {
         for victim in deaths {
             self.record_death(victim);
         }
+        for id in rewinds {
+            self.clear_rewind_links(id);
+        }
         hits
+    }
+
+    /// 098c Bb → pI → mI：引爆友方火球按火球归属结算，击退从爆心向外。
+    fn detonate_lightning_fireball(&mut self, center: Vec2, owner: u32, fireball: Fix64, lightning: Fix64) {
+        let radius = Fix64::from_num(230);
+        let floor = Fix64::from_num(0.6);
+        let damage = (lightning + fireball) * 2 / 3;
+        let source = &self.players[owner as usize];
+        let source_team = source.team;
+        let source_gn = source.gn_factor();
+        self.combat_events.push(CombatEvent::Splash { pos: center, radius });
+
+        for victim in 0..self.players.len() {
+            let player = &self.players[victim];
+            if !player.alive || player.team == source_team {
+                continue;
+            }
+            let offset = player.pos - center;
+            let distance_sq = offset.length_squared();
+            if distance_sq > radius * radius {
+                continue;
+            }
+            let falloff = Fix64::ONE - (Fix64::ONE - floor) * (distance_sq.sqrt() / radius);
+            // pI 的伤害与 mI 的击退系数相乘后，(火球 + 闪电) 的项抵消。
+            let mut speed = warlock_ki_knockback(
+                player.mana, lightning * falloff, Fix64::ONE, source_gn, player.dmg_taken_mult,
+            );
+            if player.has_buff(BuffKind::Aegis) && player.item_fx.aegis_kb_reduction > 0.0 {
+                speed *= Fix64::from_num(1.0 - player.item_fx.aegis_kb_reduction);
+            }
+            self.players[victim].push_knockback(offset.normalized() * speed * self.knockback_mult);
+            // 延续闪电溅射的成长口径，但通过正式伤害入口处理张力、护盾及死亡。
+            self.damage_player_impl(victim as u32, damage * falloff, Some(owner), false);
+        }
     }
 
     /// 在 (pos) 处半径 `radius` 的爆炸：对范围内玩家造成伤害并按中心连线击退。
@@ -4562,6 +5254,7 @@ impl World {
         // 队伍过滤（098c cn[]，B2）：技能 nova 只伤异队（owner 同队天然排除）。
         let owner_team = self.players.get(owner as usize).map(|p| p.team);
         let mut deaths: Vec<u32> = Vec::new();
+        let mut rewinds = Vec::new();
         let mut hit_enemies: u32 = 0;
         let mut hits: Vec<u32> = Vec::new();
         // 098c `hI` 的攻方吸血（`PX(HI,HX*.08*vi)` + 物品 `lifesteal`）：累计对敌造成的伤害后回血。
@@ -4604,8 +5297,6 @@ impl World {
                 }
                 let net = p.soak_boost(dmg);
                 p.hp = (p.hp - net).max(Fix64::ZERO);
-                // 098c 挨打回魔（D9 批次1）。
-                p.mana += dmg.to_num::<f64>();
                 if p.id != owner {
                     hit_enemies += 1;
                     hits.push(p.id);
@@ -4618,6 +5309,12 @@ impl World {
                         *total += dmg;
                     }
                 }
+                if Self::rewind_from_lethal_hit(p) {
+                    rewinds.push(p.id);
+                    continue;
+                }
+                // 098c 挨打回魔（D9 批次1）。
+                p.mana += dmg.to_num::<f64>();
                 if p.hp == Fix64::ZERO {
                     p.alive = false;
                     deaths.push(p.id);
@@ -4673,6 +5370,9 @@ impl World {
         // 循环外记账，避免在 iter_mut 借用期间再借 self。
         for victim in deaths {
             self.record_death(victim);
+        }
+        for id in rewinds {
+            self.clear_rewind_links(id);
         }
         // 098c 播报：一次 AoE 命中 ≥ 3 敌人（Hattrick；戴死亡面具则 Vampire）。
         if hit_enemies >= 3 {
@@ -4795,16 +5495,13 @@ impl World {
             if self.players[ai].team == self.players[i].team {
                 continue;
             }
-            // 098c `CA` 4150：刷新量 = `+1.5*jn[施法者]`（不是硬编码 1.5），上限 5s。
-            let jn = self.players[i].jn();
-            self.players[i].windwalk_state =
-                (self.players[i].windwalk_state + Fix64::from_num(1.5 * jn)).min(Fix64::from_num(5.0));
-            // 098c `CA` 4157：`call gR(nr,hR(nr)+Dr/2)`（`Dr=$C8=200`）⇒ 招架时**自身移速 +100**
-            //（持续到风步结束，随刷新延长）。
-            let ww_dur = self.players[i].windwalk_state.to_num::<f64>();
-            self.players[i].add_buff(BuffKind::FlatSpeed(100.0), ww_dur);
-            self.players[i].parry_ready = false;
-            self.players[i].parry_cd = Fix64::from_num(0.5);
+            // 098c CA 先取消旧的 AA 定时器，再以同一个新时限重挂隐身和 +100 移速。
+            let p = &mut self.players[i];
+            p.windwalk_state =
+                (p.windwalk_state + Fix64::from_num(1.5 * p.jn())).min(Fix64::from_num(5.0));
+            p.set_windwalk_buffs(100.0);
+            p.parry_ready = false;
+            p.parry_cd = Fix64::from_num(0.5);
             // 互相击退（`MI`）：把攻击者推开、自己推开，均乘 `100/(100+gn)`。
             let gn = self.players[ai].gn_factor();
             let scale = Fix64::from_num(100.0 / (100.0 + gn));
@@ -5003,13 +5700,25 @@ impl World {
 
     /// 取走本局统计到的击杀记录（供 meta 层结算），并清空。
     pub fn take_kills(&mut self) -> Vec<(u32, u32)> {
+        if self.mode == 2 {
+            // The legacy kill view consumes the same events. Deathmatch scorekeeping
+            // reads the full records so it can also process unattributed deaths.
+            return self.take_deathmatch_deaths().into_iter()
+                .filter_map(|death| death.killer.map(|(id, _)| (id, death.victim)))
+                .collect();
+        }
         std::mem::take(&mut self.kills_this_round)
+    }
+
+    pub(crate) fn take_deathmatch_deaths(&mut self) -> Vec<DeathmatchDeath> {
+        std::mem::take(&mut self.deathmatch_deaths)
     }
 
     /// 本局是否已结束：存活者全属同一队（098c iI）——FFA（各为一队）下等价于
     /// 「只剩 0 或 1 名存活」。试验场永不判结束。
     pub fn round_over(&self) -> bool {
-        if self.sandbox {
+        // Deathmatch players respawn. Its only normal finish condition is the score target.
+        if self.sandbox || self.mode == 2 {
             return false;
         }
         if self.round_forced {
@@ -5041,6 +5750,7 @@ impl World {
         self.roll_roles();
         self.eliminated_order.clear();
         self.kills_this_round.clear();
+        self.deathmatch_deaths.clear();
         for row in self.damage_matrix.iter_mut() {
             for v in row.iter_mut() {
                 *v = Fix64::ZERO;
@@ -5184,6 +5894,7 @@ fn _layout_obstacles(out: &mut Vec<Obstacle>, rng: &mut Rng, arena_radius: Fix64
 /// 效果可能是：瞬移 / 加速 / 生成 Projectile 等。
 fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
     for &(idx, id, target) in queue {
+        world.players[idx as usize].apply_phoenix_cast_tension();
         // B4 形态切换：按施法者的形态位取 A/B 定义
         let alt = world.players.get(idx as usize).map(|p| p.form_of(id)).unwrap_or(false);
         let def = DefTable::def_for(id, alt);
@@ -5314,20 +6025,12 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                 // 远程精通（xi，R00I）：`xi>0` 时火球**被打掉**（命中/撞柱 → `IA` → `Jv=Xb`/`Ob`）在命中点做 AoE：
                 //   半径 `pe*(1+.12xi)`（`pe=$A0`=160，`sI` 7204）、衰减 `×(0.15xi+(1-0.15xi)*(1-d/r))`（`pI` 7153）。
                 //   **到寿不炸**（`Gv=Ei=Rb` 只销毁）→ 由 `blast_on_expiry=false` 与命中分支的“总是炸”配合实现。
-                let (blast, blast_floor) = if id == crate::skill::SkillId::S000
-                    && world.players[idx as usize].mastery[1] > 0
-                {
-                    let xi = world.players[idx as usize].mastery[1] as f64;
-                    (
-                        Some(Fix64::from_num(160.0 * (1.0 + 0.12 * xi))),
-                        Fix64::from_num(0.15 * xi),
-                    )
+                let (blast, blast_floor) = if id == crate::skill::SkillId::S000 {
+                    fireball_blast(world.players[idx as usize].mastery[1])
                 } else if id == crate::skill::SkillId::S008 && alt {
                     // S008B 岩浆（098c `EB` 11792）：`qI=sqrt(128+40xi+Rv)/14.142*200`，`tI` 的 `QI=.5`。
-                    let xi = world.players[idx as usize].mastery[1] as f64;
-                    let rv = radius.to_num::<f64>();
                     (
-                        Some(Fix64::from_num(200.0 * ((128.0 + 40.0 * xi + rv) / 200.0).sqrt())),
+                        Some(magma_blast_radius(radius, world.players[idx as usize].mastery[1])),
                         Fix64::from_num(0.5),
                     )
                 } else if id == crate::skill::SkillId::S003 {
@@ -5438,13 +6141,20 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                 }
                 // S017B 双生弹（098c `CC`）：从施法者**后方 210** 生成两枚（方向 = 瞄准 ±1 个 `spread_step`)，
                 // speed 900、寿命 `((min(Rr,900(1+.1ei))+210)/900)*1.04675`、半径 23、**只与其他弹体碰**
-                //（`Av[+1]=false Av[+2]=true Av[+3]=false`）。到期连线沉默由 `TwinSilence` 处理。
+                //（`Av[+1]=false Av[+2]=true Av[+3]=false`）。撞击或到期时由 `TwinSilence` 处理。
                 if id == crate::skill::SkillId::S017 && alt {
                     let ei = world.players[idx as usize].mastery[2] as f64;
                     let rr = target.map(|t| (t - ppos).length().to_num::<f64>()).unwrap_or(0.0);
                     let rr = rr.min(900.0 * (1.0 + 0.1 * ei));
                     let twin_life = Fix64::from_num(((rr + 210.0) / 900.0) * 1.046_751_601);
                     let origin = ppos - dir * Fix64::from_num(210.0);
+                    // Reuse the first ID absent from this owner's live endpoints;
+                    // even an orphan keeps its ID reserved until it disappears.
+                    let pair_id = (0..u32::MAX).find(|id| {
+                        !world.projectiles.iter().any(|p| {
+                            p.alive && p.owner == idx && p.kind.twin_pair_id() == Some(*id)
+                        })
+                    });
                     for s in [-1.0_f64, 1.0_f64] {
                         let d = crate::fix::rotate_ccw(dir, Fix64::from_num(0.3 * s));
                         world.projectiles.push(Projectile {
@@ -5461,7 +6171,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                                 kb_ji: Fix64::ZERO,
                                 ignite: None,
                                 blast: None,
-                                target: None,
+                                target: pair_id,
                                 bob_phase: BoomerangPhase::Out,
                                 on_hit: crate::skill::W098bOnHit::TwinSilence,
                                 debuff_dur: stats.duration,
@@ -5532,7 +6242,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                             // 点燃总量随施法等级（growth.extra = 6+1.5×L；effect.ignite 仅作开关+L1 基准）。
                             ignite: ignite_total,
                             blast,
-                            target: homing_target,
+                            target: if on_hit == crate::skill::W098bOnHit::CarrySelf { Some(idx) } else { homing_target },
                             bob_phase: BoomerangPhase::Out,
                             on_hit,
                             // 火法杖窗口内的火球点燃时长 `5*jn`（`Eb`）；其余按技能定义。
@@ -5782,7 +6492,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                     }
                     crate::skill::W098bUtilKind::Rewind => {
                         // 快照 pos/HP/mana/**动量(cur_vel+control)**/**硬体(burning)**（098c `GC` 存
-                        // `K/L/Q/S/U/w/Y/z/G/ev/Hr` + `Fn/gn/facing`）；3.6s 后 `RR` 回滚，
+                        // `K/L/Q/S/U/w/Y/z/G/ev/Hr` + `Fn/gn/facing`）；3.6*jn 秒后 `RR` 回滚，
                         // 张力按 `keep=.8-.1L` 削减。
                         if let Some(p) = world.players.get_mut(idx as usize) {
                             let keep = (0.8 - 0.1 * caster_level as f64).max(0.0);
@@ -5795,7 +6505,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                                 kb_vel: p.kb_vel,
                                 control: p.control,
                                 burning: p.burning,
-                                remaining: stats.duration,
+                                remaining: stats.duration * Fix64::from_num(p.jn()),
                             });
                         }
                     }
@@ -5816,10 +6526,9 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                     crate::skill::W098bUtilKind::Windwalk => {
                         // 疾风步·隐身（B 形态，098c IB）：隐身 + 较慢移速（无接触吸血，对齐 098c）。
                         if let Some(p) = world.players.get_mut(idx as usize) {
-                            p.add_buff(BuffKind::Stealth, dur);
                             // 098c `IB`：`gR(ii,hR(ii)+Dr/2)` → 平加 +100（非倍率）。
-                            p.add_buff(BuffKind::FlatSpeed(speed.to_num::<f64>()), dur);
-                            p.windwalk_state = Fix64::from_num(dur);
+                            p.windwalk_state = Fix64::from_num(dur * p.jn() * p.dur_mult);
+                            p.set_windwalk_buffs(speed.to_num::<f64>());
                             // 098c `IB`：进入风步 B 形态即获得一次招架就绪（`gr=true`）。
                             p.parry_ready = true;
                             p.parry_cd = Fix64::ZERO;
@@ -5829,31 +6538,29 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         // 冲撞·凤凰（098c WB，B4-R）：冲刺 + 凤凰态（移动指令转向+发弹）。
                         if let Some(p) = world.players.get_mut(idx as usize) {
                             let dir = match target {
-                                Some(t) => { let d = t - p.pos; if d.length() > Fix64::ZERO { d.normalized() } else { Vec2::new(Fix64::ONE, Fix64::ZERO) } }
+                                Some(t) => (t - p.pos).normalized(),
                                 None => Vec2::new(Fix64::ONE, Fix64::ZERO),
                             };
                             // 098c WB：固定时长 3.1*jn；初速度 20/tick ≈667/s；无距离 clamp、无直接接触伤害。
-                            let dur_s = dur * p.jn();
                             // 098c `bO(ii,20,TX,TY)` 是**加到现有 Q/S**，不是覆盖。
                             p.cur_vel += dir * speed;
-                            p.phoenix_remaining = Fix64::from_num(dur_s);
+                            p.phoenix_remaining = stats.duration * Fix64::from_num(p.jn());
                         }
                     }
                     crate::skill::W098bUtilKind::Charge => {
                         // 疾风步·冲锋（098c RB，B4）：移速 buff + 接触踢击窗口（撞敌冲锋伤害 `4.6+.8L` = `5.4+0.8(L-1)`，098c `CA`）。
                         // 098c RB 两形态都挂 'Agho' 隐身（war3map_pretty.j:5781-5804），A 形态（冲锋）同样隐身。
                         if let Some(p) = world.players.get_mut(idx as usize) {
-                            p.add_buff(BuffKind::Stealth, dur);
                             // 098c `RB`：`gR(ii,hR(ii)+Dr)`，`Dr=$C8=200` → 平加 +200（非倍率）。
-                            p.add_buff(BuffKind::FlatSpeed(speed.to_num::<f64>()), dur);
-                            p.windwalk_state = Fix64::from_num(dur);
+                            p.windwalk_state = Fix64::from_num(dur * p.jn() * p.dur_mult);
+                            p.set_windwalk_buffs(speed.to_num::<f64>());
                             // 098c `RB`：进入冲锋 A 形态（`fr=true`）。
                             p.charging = true;
                             p.kick = Some(Kick {
                                 push_power: Fix64::from_num(150.0),
                                 push_time: Fix64::from_num(0.3),
                                 push_damage: stats.damage,
-                                remaining: Fix64::from_num(dur),
+                                remaining: p.windwalk_state,
                                 stop_on_hit: false,
                             });
                         }
@@ -5968,7 +6675,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         let (radius, candidate) = if q.shield() {
                             let offset = q.pos - origin;
                             let forward = offset.dot(dir);
-                            let shield_radius = Fix64::from_num(120);
+                            let shield_radius = q.radius;
                             // 原版盾面只接收从前方相交的光束，恰好相切时不反射。
                             if forward <= Fix64::ZERO
                                 || offset.length_squared() - forward * forward >= shield_radius * shield_radius
@@ -5994,19 +6701,20 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                             }
                         }
                     }
-                    // 098c `Bb` 过滤：`Av[+2]`（可与弹体碰撞）且（异队或是火球）。
+                    // 098c Bb: the allied exception is Vi = ib (ordinary fireball).
                     for (pi, pr) in world.projectiles.iter().enumerate() {
                         if !pr.alive {
                             continue;
                         }
-                        let ProjectileKind::W098b { radius, is_fireball, col_mask, .. } = &pr.kind else {
+                        let ProjectileKind::W098b { radius, is_fireball, ignite, col_mask, .. } = &pr.kind else {
                             continue;
                         };
                         if *col_mask & W098B_COL_MISSILE == 0 {
                             continue;
                         }
                         let enemy = world.players.get(pr.owner as usize).map(|p| p.team) != Some(caster_team);
-                        if !enemy && !*is_fireball {
+                        let ordinary_fireball = *is_fireball && ignite.is_none();
+                        if !enemy && !ordinary_fireball {
                             continue;
                         }
                         if let Some((t, _)) = World::ray_circle_t(origin, dir, pr.pos, *radius) {
@@ -6059,22 +6767,23 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         Some(BoltHit::Projectile(pi)) => {
                             let owner = world.projectiles[pi].owner;
                             let ppos = world.projectiles[pi].pos;
-                            let (is_fb, fbdmg, blast, blast_dmg, kb_ji_p, blast_floor) = match &world.projectiles[pi].kind {
-                                ProjectileKind::W098b { is_fireball, gx, blast, blast_dmg, kb_ji, blast_floor, .. } => {
-                                    (*is_fireball, *gx, *blast, *blast_dmg, *kb_ji, *blast_floor)
+                            let (blast, blast_dmg, kb_ji_p, blast_floor) = match &world.projectiles[pi].kind {
+                                ProjectileKind::W098b { blast, blast_dmg, kb_ji, blast_floor, .. } => {
+                                    (*blast, *blast_dmg, *kb_ji, *blast_floor)
                                 }
                                 _ => unreachable!(),
                             };
                             let same_team = world.players.get(owner as usize).map(|p| p.team) == Some(caster_team);
-                            if is_fb && same_team {
-                                // 098c `pI` 引爆己方火球：半径 230、伤害 `2*(cX+火球伤)/3`、地板 .6。
-                                let cxf = gx.to_num::<f64>();
-                                let fbd = fbdmg.to_num::<f64>();
-                                let dmg = Fix64::from_num((2.0 * (cxf + fbd) / 3.0).max(0.0));
-                                let r = Fix64::from_num(230.0);
-                                world.lightning_splash_damage(ppos, ray_owner, dmg, r, 0.6, None);
-                                world.combat_events.push(CombatEvent::Splash { pos: ppos, radius: r });
+                            if same_team {
+                                // Only ordinary fireballs pass the allied ray filter. Bb reads ur[Vv[db]].
+                                let level = world.players[owner as usize].skill_level(SkillId::S000);
+                                let fbdmg = DefTable::def_for(SkillId::S000, false).stats_at(level).damage;
+                                world.detonate_lightning_fireball(ppos, owner, fbdmg, gx);
                                 world.projectiles[pi].alive = false;
+                            } else if world.projectiles[pi].kind.is_twin() {
+                                // 098c Bb calls Jv on a missile; CC sets collision and expiry
+                                // callbacks for twins, leaving Jv unset.
+                                aoe_at_hit(world, None);
                             } else {
                                 // 098c：触发该弹体的 `Jv`（销毁回调）；我们销毁并按 `blast` 触发爆炸。
                                 world.projectiles[pi].alive = false;
@@ -7101,6 +7810,48 @@ fn point_in_chain_beam(p: Vec2, a: Vec2, b: Vec2, half_width: Fix64) -> bool {
 /// 098c `Lr = 75`：链线切割的固定半宽（war3 单位）。
 const CHAIN_BEAM_HALF_WIDTH: f64 = 75.0;
 
+fn magma_blast_radius(radius: Fix64, range_mastery: u8) -> Fix64 {
+    ((Fix64::from_num(128 + 40 * u32::from(range_mastery)) + radius) / 200).sqrt() * 200
+}
+
+fn fireball_blast(range_mastery: u8) -> (Option<Fix64>, Fix64) {
+    let xi = f64::from(range_mastery);
+    let radius = (range_mastery > 0).then(|| Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi)));
+    (radius, Fix64::from_num(0.15 * xi))
+}
+
+fn queue_fireball_blast(projectile: &Projectile, center: Vec2, blasts: &mut Vec<ExpiryBlast>) {
+    if let ProjectileKind::W098b {
+        is_fireball: true, blast: Some(radius), blast_dmg, kb_ji, blast_floor, ..
+    } = projectile.kind
+    {
+        blasts.push((projectile.owner, center, radius, blast_dmg, kb_ji, blast_floor, None));
+    }
+}
+
+fn circle_entry(offset: Vec2, dir: Vec2, length: Fix64, radius: Fix64, shield: bool) -> Option<Fix64> {
+    let reach = radius + length;
+    if offset.x.abs() > reach || offset.y.abs() > reach {
+        return None;
+    }
+    let forward = offset.dot(dir);
+    let radius_sq = radius * radius;
+    if offset.length_squared() < radius_sq {
+        // A projectile already leaving a shield should keep moving out.
+        return (forward >= Fix64::ZERO || !shield).then_some(Fix64::ZERO);
+    }
+    if forward <= Fix64::ZERO {
+        return None;
+    }
+    let side = offset.dot(dir.perp());
+    let depth_sq = radius_sq - side * side;
+    if depth_sq <= Fix64::ZERO {
+        return None;
+    }
+    let distance = (forward - depth_sq.sqrt()).max(Fix64::ZERO);
+    (distance <= length).then_some(distance)
+}
+
 fn point_near_segment(p: Vec2, a: Vec2, b: Vec2, width: Fix64) -> bool {
     let ab = b - a;
     let len_sq = ab.length_squared();
@@ -7283,6 +8034,7 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                     let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
                     let qi = 0.15 * xi;
                     if charging {
+                        players[i].remove_buff(BuffKind::WindwalkStealth);
                         if xi > 0.0 && splash_damage(players, apos, aid, kick.push_damage, radius, qi, damage_mult) > 0 {
                             events.push(CombatEvent::Splash { pos: apos, radius });
                         }
@@ -7313,6 +8065,7 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                     let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
                     let qi = 0.15 * xi;
                     if charging {
+                        players[j].remove_buff(BuffKind::WindwalkStealth);
                         if xi > 0.0 && splash_damage(players, apos, aid, kick.push_damage, radius, qi, damage_mult) > 0 {
                             events.push(CombatEvent::Splash { pos: apos, radius });
                         }
@@ -7404,7 +8157,54 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: phoenix uses +X when casting exactly at current position"]
+    fn s012b_phoenix_fixed_point_steering_matches_reference_curve() {
+        let mut previous = Fix64::from_num(600);
+        for units_per_second in (0..=30_000).step_by(7) {
+            let velocity = Vec2::new(Fix64::from_num(units_per_second), Fix64::ZERO);
+            let actual = phoenix_turn_impulse(velocity);
+            let expected = 600.0 * 0.5_f64.powf(f64::from(units_per_second) * 3.0 / 2000.0);
+            assert!(actual >= Fix64::ZERO && actual <= previous);
+            assert!((actual.to_num::<f64>() - expected).abs() < 0.0002,
+                "speed {units_per_second}: expected {expected}, got {actual}");
+            previous = actual;
+        }
+        let delta = Fix64::from_num(0.00001);
+        for exponent in 1..42 {
+            let boundary = Fix64::from_num(2000 * exponent) / 3;
+            let below = phoenix_turn_impulse(Vec2::new(boundary - delta, Fix64::ZERO));
+            let above = phoenix_turn_impulse(Vec2::new(boundary + delta, Fix64::ZERO));
+            assert!(below >= above, "impulse increased at exponent {exponent}");
+        }
+        let diagonal = Vec2::new(Fix64::from_num(30_000), Fix64::from_num(30_000));
+        assert_eq!(phoenix_turn_impulse(diagonal), Fix64::ZERO);
+    }
+
+    #[test]
+    fn s012b_phoenix_steering_counts_knockback_in_current_velocity() {
+        let mut world = World::new(1, 1011);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].phoenix_remaining = Fix64::ONE;
+        let forward = Vec2::new(Fix64::from_num(2000) / 3, Fix64::ZERO);
+        world.players[0].cur_vel = forward;
+
+        for (knockback, expected) in [(Vec2::ZERO, 300), (forward, 150), (-forward, 600)] {
+            let mut world = world.clone();
+            world.players[0].kb_vel = knockback;
+            // 隔离点地冲量，不混入本帧的自走加速度。
+            world.step(vec![PlayerInput {
+                set_target: Some(Vec2::new(Fix64::from_num(1000), Fix64::ZERO)),
+                phoenix_order: true,
+                ..Default::default()
+            }], Fix64::ZERO);
+            let impulse = (world.players[0].cur_vel - forward).x;
+            assert!((impulse - Fix64::from_num(expected)).abs() < Fix64::from_num(0.001),
+                "knockback {knockback:?}: expected {expected}, got {impulse}");
+        }
+    }
+
+    #[test]
     fn audit_phoenix_cast_at_current_position_has_no_impulse() {
         let mut world = World::new(1, 1011);
         world.obstacles.clear();
@@ -7418,7 +8218,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: casting phoenix cancels windwalk B before the combination"]
     fn audit_phoenix_cast_preserves_active_windwalk_b() {
         let mut world = World::new(1, 1011);
         world.obstacles.clear();
@@ -7433,9 +8232,27 @@ mod tests {
             world.step(vec![PlayerInput::default()], dt);
         }
         assert!(world.players[0].windwalk_state > Fix64::ZERO && !world.players[0].caster.is_busy(), "windwalk B active and ready to cast");
-        world.step(vec![PlayerInput { cast: Some((SkillId::S012, Some(Vec2::new(Fix64::from_num(500), Fix64::ZERO)))), ..Default::default() }], dt);
-        assert!(world.players[0].caster.is_busy(), "phoenix cast accepted");
-        assert!(world.players[0].windwalk_state > Fix64::ZERO, "casting phoenix must preserve windwalk B for the combo");
+        let phoenix = (SkillId::S012, Some(Vec2::new(Fix64::from_num(500), Fix64::ZERO)));
+        for queued in [false, true] {
+            let mut world = world.clone();
+            let input = if queued {
+                PlayerInput { queued: vec![Cmd::Cast(phoenix.0, phoenix.1)], ..Default::default() }
+            } else {
+                PlayerInput { cast: Some(phoenix), ..Default::default() }
+            };
+            world.step(vec![input], dt);
+            assert!(world.players[0].caster.is_busy(), "phoenix cast accepted (queued={queued})");
+            assert!(world.players[0].windwalk_state > Fix64::ZERO, "casting phoenix must preserve windwalk B (queued={queued})");
+            for _ in 0..120 {
+                if world.players[0].phoenix_remaining > Fix64::ZERO && !world.players[0].caster.is_busy() { break; }
+                world.step(vec![PlayerInput::default()], dt);
+            }
+            assert!(world.players[0].phoenix_remaining > Fix64::ZERO);
+            assert!(world.players[0].stealth());
+            let target = world.players[0].pos + Vec2::new(Fix64::from_num(500), Fix64::ZERO);
+            world.step(vec![PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() }], dt);
+            assert_eq!(world.projectiles.len(), 1);
+        }
     }
 
     #[test]
@@ -7463,6 +8280,14 @@ mod tests {
         let target = world.players[0].pos + Vec2::new(Fix64::from_num(500), Fix64::ZERO);
         world.step(vec![PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() }], dt);
         assert!(world.projectiles.iter().any(|p| matches!(p.kind, ProjectileKind::W098b { .. })), "point order must spawn a missile");
+        assert_eq!(world.players[0].phoenix_remaining, Fix64::ZERO);
+        assert_eq!(world.players[0].windwalk_state, Fix64::ZERO);
+        assert!(!world.players[0].stealth());
+        assert!(!world.players[0].parry_ready);
+        let target = world.players[0].pos + Vec2::new(Fix64::ZERO, Fix64::from_num(500));
+        world.step(vec![PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() }], dt);
+        assert_eq!(world.projectiles.len(), 1, "a second point order must not launch a second missile");
+        assert_eq!(world.players[0].move_target, Some(target), "the second order must still move the player");
     }
 
     #[test]
@@ -10330,6 +11155,49 @@ mod tests {
     }
 
     #[test]
+    fn windwalk_parry_retimes_stealth_and_speed_to_the_same_deadline() {
+        let dt = Fix64::from_num(1.0 / 64.0);
+        for elapsed_ticks in [0, 256] {
+            let mut w = World::new(2, 42);
+            w.obstacles.clear();
+            w.sandbox = true;
+            w.players[0].team = 0;
+            w.players[1].team = 1;
+            w.players[0].pos = Vec2::ZERO;
+            w.players[1].pos = Vec2::new(Fix64::from_num(500.0), Fix64::ZERO);
+            w.players[0].item_fx.buff_dur_mult = 1.25;
+            w.players[0].dur_mult = 1.2;
+            w.players[0].forms[SkillId::S010.as_u32() as usize] = true;
+            let baseline_speed = w.players[0].base_speed_for_test();
+            w.step(vec![
+                PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() },
+                PlayerInput::default(),
+            ], dt);
+            for _ in 0..elapsed_ticks {
+                w.step(vec![PlayerInput::default(); 2], dt);
+            }
+            let before = w.players[0].windwalk_state;
+            let expected = (before + Fix64::from_num(1.5 * 1.25)).min(Fix64::from_num(5.0));
+            assert!(before > Fix64::ZERO);
+            assert_eq!(expected == Fix64::from_num(5.0), elapsed_ticks == 0);
+            w.players[0].contact_by_enemy = Some(1);
+            w.process_parry(dt);
+            assert_eq!(w.players[0].windwalk_state, expected);
+
+            let snapshot = crate::world_ser::world_to_bytes(&w);
+            let mut w = crate::world_ser::world_from_bytes(&snapshot).expect("restore windwalk snapshot");
+            assert_eq!(crate::world_ser::world_to_bytes(&w), snapshot);
+            let p = &mut w.players[0];
+            p.tick_buffs(expected - dt);
+            assert!(p.stealth(), "stealth must survive until one tick before expiry");
+            assert_eq!(p.base_speed_for_test(), baseline_speed + Fix64::from_num(100.0));
+            p.tick_buffs(dt);
+            assert!(!p.stealth(), "stealth must expire at the refreshed deadline");
+            assert_eq!(p.base_speed_for_test(), baseline_speed, "speed must expire at the refreshed deadline");
+        }
+    }
+
+    #[test]
     fn windwalk_parry_ignores_allies_and_non_windwalkers() {
         let mut w = World::new(2, 42);
         w.obstacles.clear();
@@ -10362,11 +11230,12 @@ mod tests {
         w.players[0].pos = Vec2::ZERO;
         w.players[1].pos = Vec2::new(d60(5.0), Fix64::ZERO);
         // 进入风步状态（隐身 + 移速 + 风步计时 + 招架就绪）。
-        w.players[0].add_buff(crate::player::BuffKind::Stealth, 5.0);
-        w.players[0].add_buff(crate::player::BuffKind::Speed(100.0), 5.0);
         w.players[0].windwalk_state = Fix64::from_num(5.0);
+        w.players[0].set_windwalk_buffs(100.0);
         w.players[0].parry_ready = true;
         assert!(w.players[0].stealth());
+        w.players[0].add_buff(BuffKind::FlatSpeed(60.0), 7.0);
+        w.players[0].add_buff(BuffKind::Speed(1.1), 7.0);
 
         // 施放火球（非风步技能）→ 施法成功的那一帧应立即结束风步。
         let input = vec![
@@ -10378,9 +11247,11 @@ mod tests {
         assert_eq!(w.players[0].windwalk_state, Fix64::ZERO, "施法后风步计时应清零");
         assert!(!w.players[0].parry_ready, "施法后招架就绪应清除");
         assert!(
-            !w.players[0].has_buff(crate::player::BuffKind::Speed(0.0)),
+            !w.players[0].has_buff(BuffKind::WindwalkSpeed(0.0)),
             "风步附带的移速 buff 应随风步结束而移除"
         );
+        assert!(w.players[0].has_buff(BuffKind::FlatSpeed(0.0)));
+        assert_eq!(w.players[0].buff_value(BuffKind::Speed(0.0)), 1.1);
     }
 
     #[test]
@@ -10779,6 +11650,373 @@ mod tests {
             !world.projectiles.iter().any(|p| p.alive && p.owner == 1 && matches!(p.kind, ProjectileKind::W098b { .. })),
             "敌方弹体应被闪电引爆并销毁"
         );
+    }
+
+    fn fireball_collision_fixture(paths: &[(i32, i32, i32)]) -> World {
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut world = World::new(paths.len() as u32, 2195);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.sandbox = true;
+        for (id, player) in world.players.iter_mut().enumerate() {
+            player.pos = point(-500, 200 + 200 * id as i32);
+            player.team = u8::from(id != 0);
+        }
+        let casts: Vec<_> = (0..paths.len() as u32)
+            .map(|id| (id, SkillId::S000, Some(point(800, 0))))
+            .collect();
+        execute_effects(&mut world, &casts);
+        assert_eq!(world.projectiles.len(), paths.len());
+        for (projectile, &(x, y, vx)) in world.projectiles.iter_mut().zip(paths) {
+            projectile.pos = point(x, y);
+            let ProjectileKind::W098b { vel, radius, is_fireball, .. } = &mut projectile.kind else {
+                panic!("expected a fireball");
+            };
+            assert!(*is_fireball);
+            assert_eq!(*radius, Fix64::from_num(25));
+            *vel = point(vx, 0);
+        }
+        world
+    }
+
+    #[test]
+    fn hostile_fireballs_intercept_between_frame_endpoints() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut hit = fireball_collision_fixture(&[(-8, 0, 1000), (8, 49, -1000)]);
+        let mut near_miss = hit.clone();
+        near_miss.projectiles[1].pos.y = Fix64::from_num(51);
+        let mut friendly = hit.clone();
+        friendly.players[1].team = 0;
+        let mut masked = hit.clone();
+        let ProjectileKind::W098b { col_mask, .. } = &mut masked.projectiles[1].kind else {
+            unreachable!("expected fireball");
+        };
+        *col_mask &= !W098B_COL_MISSILE;
+        for world in [&mut near_miss, &mut friendly, &mut masked] {
+            world.step_projectiles(dt, &[]);
+            assert_eq!(world.projectiles.len(), 2);
+        }
+
+        hit.step_projectiles(dt, &[]);
+        assert!(hit.projectiles.is_empty(), "the paths intersect even though both frame endpoints miss");
+    }
+
+    #[test]
+    fn fireball_sweeps_a_moving_player_using_only_its_live_path() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut hit = fireball_collision_fixture(&[(0, 0, 0), (500, 500, 0)]);
+        hit.projectiles.pop();
+        let reach = hit.players[1].radius + Fix64::from_num(25);
+        hit.projectiles[0].pos.x = reach - Fix64::from_num(0.1);
+        let ProjectileKind::W098b { vel, .. } = &mut hit.projectiles[0].kind else {
+            panic!("expected a fireball");
+        };
+        vel.y = Fix64::from_num(1000);
+        let target = &mut hit.players[1];
+        target.pos = Vec2::new(Fix64::ZERO, Fix64::from_num(-5));
+        target.dash_active = true;
+        target.dash_vel = Vec2::new(Fix64::ZERO, Fix64::from_num(1600));
+        let mut miss = hit.clone();
+        miss.projectiles[0].pos.x = reach + Fix64::from_num(0.1);
+        let mut expires = hit.clone();
+        if let ProjectileKind::W098b { remaining, .. } = &mut expires.projectiles[0].kind {
+            *remaining = Fix64::from_num(0.002);
+        }
+        let mut shield = hit.clone();
+        shield.players[1].add_buff_fixed(BuffKind::Reflect, 1.0);
+        let mut restored = crate::world_ser::world_from_bytes(&crate::world_ser::world_to_bytes(&hit))
+            .expect("restore before impact");
+        for world in [&mut hit, &mut miss, &mut expires, &mut shield, &mut restored] {
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        assert_eq!(hit.players[1].last_hit_by, Some(0));
+        assert!(hit.projectiles.is_empty());
+        assert_eq!(miss.players[1].last_hit_by, None);
+        assert_eq!(miss.projectiles.len(), 1);
+        assert_eq!(expires.players[1].last_hit_by, None);
+        assert!(expires.projectiles.is_empty());
+        assert_eq!(shield.projectiles.len(), 1);
+        assert_eq!(shield.projectiles[0].owner, 1);
+        assert_eq!(shield.players[1].last_hit_by, None);
+        assert_eq!(crate::world_ser::state_hash(&hit), crate::world_ser::state_hash(&restored));
+    }
+
+    #[test]
+    fn fireball_interception_competes_with_the_player_and_shield() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for shield in [false, true] {
+            let mut base = fireball_collision_fixture(&[(-64, 0, 1000), (-13, 0, 0)]);
+            base.players[1].pos = Vec2::ZERO;
+            if shield {
+                base.players[1].add_buff_fixed(BuffKind::Reflect, 1.0);
+            }
+            let mut interception_first = base.clone();
+            let mut tied = base.clone();
+            let mut player_first = base;
+            player_first.projectiles[1].pos.x = Fix64::from_num(-3);
+            tied.projectiles[1].pos.x = -(tied.players[1].radius + Fix64::from_num(25)) + Fix64::from_num(50);
+            interception_first.step_projectiles(dt, &[]);
+            player_first.step_projectiles(dt, &[]);
+            tied.step_projectiles(dt, &[]);
+
+            assert!(interception_first.projectiles.is_empty());
+            assert_eq!(interception_first.players[1].last_hit_by, None);
+            assert_eq!(player_first.projectiles.len(), if shield { 2 } else { 1 });
+            assert!(player_first.projectiles.iter().all(|projectile| projectile.owner == 1));
+            assert_eq!(player_first.players[1].last_hit_by, if shield { None } else { Some(0) });
+            assert_eq!(tied.projectiles.len(), player_first.projectiles.len(), "world contact wins a tie");
+            assert_eq!(tied.players[1].last_hit_by, player_first.players[1].last_hit_by);
+        }
+    }
+
+    #[test]
+    fn fireball_interception_competes_with_the_pillar() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut interception_first = fireball_collision_fixture(&[(-64, 0, 1000), (-64, 49, 0)]);
+        interception_first.obstacles.push(Obstacle::new(Vec2::ZERO, 30.0));
+        let mut pillar_first = interception_first.clone();
+        pillar_first.projectiles[1].pos.x = Fix64::from_num(-42);
+        interception_first.step_projectiles(dt, &[]);
+        pillar_first.step_projectiles(dt, &[]);
+
+        assert!(interception_first.projectiles.is_empty());
+        assert_eq!(interception_first.obstacles[0].hp, 40);
+        assert_eq!(pillar_first.obstacles[0].hp, 33);
+        assert_eq!(pillar_first.projectiles.len(), 1);
+        assert_eq!(pillar_first.projectiles[0].owner, 1);
+    }
+
+    #[test]
+    fn fireball_interception_reconsiders_a_pillar_destroyed_earlier_in_the_tick() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut early_break = fireball_collision_fixture(&[
+            (-64, 0, 1000), (-42, 49, 0), (59, 0, -1000),
+        ]);
+        early_break.obstacles.push(Obstacle { hp: 7, ..Obstacle::new(Vec2::ZERO, 30.0) });
+        let mut late_break = early_break.clone();
+        late_break.projectiles[2].pos.x = Fix64::from_num(69);
+        let mut survives_first_hit = early_break.clone();
+        survives_first_hit.obstacles[0].hp = 14;
+        let mut reversed = early_break.clone();
+        reversed.projectiles.reverse();
+
+        for (world, owners) in [
+            (&mut early_break, &[][..]),
+            (&mut reversed, &[][..]),
+            (&mut late_break, &[1, 2][..]),
+            (&mut survives_first_hit, &[1][..]),
+        ] {
+            world.step_projectiles(dt, &[]);
+            assert!(world.obstacles.is_empty());
+            assert_eq!(world.projectiles.iter().map(|p| p.owner).collect::<Vec<_>>(), owners);
+            assert_eq!(world.combat_events.iter().filter(|event| matches!(event, CombatEvent::PillarBreak { .. })).count(), 1);
+        }
+    }
+
+    #[test]
+    fn fireball_interception_honors_both_remaining_lifetimes() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for expiring in [0, 1] {
+            let base = fireball_collision_fixture(&[(-64, 0, 1000), (-12, 0, 0)]);
+            for (lifetime, survivors) in [(0.006, 0), (0.001, 1)] {
+                let mut world = base.clone();
+                let ProjectileKind::W098b { remaining, .. } = &mut world.projectiles[expiring].kind else {
+                    panic!("expected a fireball");
+                };
+                *remaining = Fix64::from_num(lifetime);
+                world.step_projectiles(dt, &[]);
+                assert_eq!(world.projectiles.len(), survivors, "projectile {expiring}, lifetime {lifetime}");
+            }
+        }
+    }
+
+    #[test]
+    fn fireball_does_not_hit_across_an_expiring_shadow_teleport() {
+        let mut world = fireball_collision_fixture(&[(0, 0, 1000), (500, 500, 0)]);
+        world.projectiles.pop();
+        let target = &mut world.players[1];
+        target.pos.y = Fix64::from_num(-100);
+        target.pos.x = Fix64::ZERO;
+        let destination = Vec2::new(Fix64::ZERO, Fix64::from_num(100));
+        target.shadow_anchor = Some(destination);
+        target.shadow_window = Fix64::from_num(0.001);
+        world.step(vec![PlayerInput::default(); 2], Fix64::from_num(1.0 / 60.0));
+        assert_eq!(world.players[1].pos, destination);
+        assert_eq!(world.players[1].last_hit_by, None);
+        assert_eq!(world.projectiles.len(), 1);
+    }
+
+    #[test]
+    fn fireball_intercepts_the_earlier_of_two_hostile_fireballs() {
+        for paths in [
+            [(-55, 0, 1000), (3, 0, 0), (0, 0, 0)],
+            [(-55, 0, 1000), (3, 0, 0), (-5, 0, 1000)],
+        ] {
+            let world = fireball_collision_fixture(&paths);
+            for reverse in [false, true] {
+                let mut run = world.clone();
+                if reverse {
+                    run.projectiles.reverse();
+                }
+                run.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+                assert_eq!(run.projectiles.len(), 1);
+                assert_eq!(run.projectiles[0].owner, 1, "the later contact remains");
+            }
+
+            let mut restored = crate::world_ser::world_from_bytes(&crate::world_ser::world_to_bytes(&world))
+                .expect("restore before impact");
+            restored.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+            assert_eq!(restored.projectiles.len(), 1);
+            assert_eq!(restored.projectiles[0].owner, 1);
+        }
+    }
+
+    #[test]
+    fn consumed_split_shot_does_not_intercept_or_explode_twice() {
+        let mut world = fireball_collision_fixture(&[(400, 0, 0), (10, 0, 0), (-10, 0, 0)]);
+        world.projectiles.remove(0);
+        world.players[0].mastery[1] = 1;
+        execute_effects(&mut world, &[(0, SkillId::S009, Some(Vec2::ZERO))]);
+        let mut parent = world.projectiles.pop().expect("S009 casts a parent projectile");
+        let ProjectileKind::W098b { vel, s009_role, .. } = &mut parent.kind else {
+            panic!("expected a split shot");
+        };
+        assert_eq!(*s009_role, S009_ROLE_A_PARENT);
+        *vel = Vec2::ZERO;
+        parent.pos = Vec2::ZERO;
+        world.projectiles.insert(0, parent);
+
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+        assert_eq!(world.projectiles.iter().filter(|p| matches!(
+            p.kind, ProjectileKind::W098b { s009_role: S009_ROLE_A_FRAGMENT, .. }
+        )).count(), 1);
+        assert_eq!(world.combat_events.iter().filter(|event| matches!(event, CombatEvent::Explode { .. })).count(), 1);
+        assert!(world.projectiles.iter().any(|p| p.owner == 2));
+    }
+
+    #[test]
+    fn lightning_detonation_inherits_fireball_owner_and_applies_radial_knockback() {
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut base = World::new(3, 2102);
+        base.obstacles.clear();
+        base.ice.clear();
+        base.sandbox = true;
+        base.players[0].team = 0;
+        base.players[1].team = 0;
+        base.players[2].team = 1;
+        base.players[0].pos = point(30, 0);
+        base.players[1].pos = point(250, 200);
+        base.players[2].pos = point(250, 115);
+        let aim = point(800, 0);
+        execute_effects(&mut base, &[(1, SkillId::S000, Some(aim))]);
+        assert_eq!(base.projectiles.len(), 1);
+        base.projectiles[0].pos = point(250, 0);
+
+        for hp in [100, 5] {
+            let mut world = base.clone();
+            world.players[2].hp = Fix64::from_num(hp);
+            execute_effects(&mut world, &[(0, SkillId::S002, Some(aim))]);
+            assert!(!world.projectiles[0].alive);
+            assert_eq!(world.players[2].last_hit_by, Some(1), "credit the fireball's owner");
+            assert_eq!(world.damage_matrix[0][2], Fix64::ZERO);
+            assert!(world.damage_matrix[1][2] > Fix64::from_num(5));
+            assert_eq!(world.players[0].hp, base.players[0].hp);
+            assert_eq!(world.players[1].hp, base.players[1].hp);
+            assert_eq!(world.players[0].kb_vel, Vec2::ZERO);
+            assert_eq!(world.players[1].kb_vel, Vec2::ZERO);
+            if hp == 5 {
+                assert_eq!(world.take_kills(), [(1, 2)]);
+            } else {
+                assert_eq!(world.players[2].kb_vel.x, Fix64::ZERO);
+                assert!((world.players[2].kb_vel.y - Fix64::from_num(560)).abs() < Fix64::from_num(0.01),
+                    "at half-radius lightning damage 7 gives 100 × 7 × 0.8");
+            }
+        }
+    }
+
+    fn point(x: i32, y: i32) -> Vec2 {
+        Vec2::new(Fix64::from_num(x), Fix64::from_num(y))
+    }
+
+    fn reflected_fireball_for_lightning(shooter_mastery: u8, shield_mastery: u8, staff: bool) -> World {
+        let mut world = World::new(3, 2102);
+        world.sandbox = true;
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = point(-500, 0);
+        world.players[0].team = 0;
+        world.players[0].set_skill_level(SkillId::S000, 1);
+        world.players[0].mastery[1] = shooter_mastery;
+        world.players[0].item_fx.fireball_burn = staff;
+        world.players[1].pos = Vec2::ZERO;
+        world.players[1].team = 1;
+        world.players[1].set_skill_level(SkillId::S000, 5);
+        world.players[1].mastery[1] = shield_mastery;
+        world.players[2].pos = point(-400, 350);
+        world.players[2].team = 0;
+        execute_effects(&mut world, &[
+            (0, SkillId::S000, Some(Vec2::ZERO)),
+            (1, SkillId::S005, None),
+        ]);
+        world.projectiles[0].pos = point(-59, 0);
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+        assert_eq!(world.projectiles.len(), 1);
+        assert_eq!(world.projectiles[0].owner, 1);
+        world
+    }
+
+    #[test]
+    fn enemy_lightning_breaks_reflected_fireball_using_shield_owners_mastery() {
+        for (shooter_mastery, shield_mastery) in [(0, 2), (2, 0)] {
+            let mut world = reflected_fireball_for_lightning(shooter_mastery, shield_mastery, false);
+            let center = world.projectiles[0].pos;
+            world.players[0].pos = center + point(0, 185);
+            world.players[2].pos = point(-400, 0);
+            execute_effects(&mut world, &[(2, SkillId::S002, Some(center))]);
+            assert!(!world.projectiles[0].alive);
+            let damage = world.damage_matrix[1][0];
+            if shield_mastery > 0 {
+                let radius = Fix64::from_num(198.4);
+                assert!(world.combat_events.iter().any(|event| matches!(
+                    event, CombatEvent::Explode { radius: r, .. } if *r == radius
+                )));
+                let expected = Fix64::from_num(7) * (Fix64::from_num(0.3)
+                    + Fix64::from_num(0.7) * (Fix64::ONE - Fix64::from_num(185) / radius));
+                assert!((damage - expected).abs() < Fix64::from_num(0.0001), "damage {damage}");
+            } else {
+                assert_eq!(damage, Fix64::ZERO);
+                assert!(!world.combat_events.iter().any(|event| matches!(event, CombatEvent::Explode { .. })));
+            }
+            assert_eq!(world.damage_matrix[2][0], Fix64::ZERO);
+        }
+    }
+
+    #[test]
+    fn allied_lightning_detonates_reflected_fireball_at_shield_owners_skill_level() {
+        let mut world = reflected_fireball_for_lightning(0, 0, false);
+        let center = world.projectiles[0].pos;
+        world.players[0].pos = center + point(0, 115);
+        world.players[1].pos = point(-400, 0);
+        world.players[0].mana = 0.0;
+
+        execute_effects(&mut world, &[(1, SkillId::S002, Some(center))]);
+
+        assert!(!world.projectiles[0].alive);
+        let damage = world.damage_matrix[1][0];
+        // 1 级闪电 7 点、盾主 5 级火球 9.8 点，半径中点衰减到 0.8。
+        assert!((damage - Fix64::from_num(8.96)).abs() < Fix64::from_num(0.0001), "damage {damage}");
+        assert!((world.players[0].kb_vel.y - Fix64::from_num(560)).abs() < Fix64::from_num(0.01));
+    }
+
+    #[test]
+    fn allied_lightning_passes_a_reflected_fire_staff_projectile() {
+        let mut world = reflected_fireball_for_lightning(0, 0, true);
+        let center = world.projectiles[0].pos;
+        world.players[0].pos = point(-70, 0);
+        world.players[1].pos = point(-400, 0);
+        execute_effects(&mut world, &[(1, SkillId::S002, Some(center))]);
+        assert!(world.projectiles[0].alive);
+        assert_eq!(world.damage_matrix[1][0], Fix64::from_num(7));
     }
 
     /// S002 闪电 `xi>0`（范围精通）命中时在撞击点做 AoE（098c `Bb` → `sI`）。
@@ -11449,7 +12687,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: S006 rewind delay does not include duration multiplier"]
     fn audit_s006_rewind_delay_scales_with_jn() {
         let mut world = World::new(1, 956);
         world.obstacles.clear();
@@ -11462,7 +12699,66 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: windwalk state timer does not include duration multiplier"]
+    fn s006_lethal_damage_rewinds_before_death_and_only_once() {
+        let mut prepared = World::new(2, 956);
+        prepared.configure_mode(2);
+        prepared.obstacles.clear();
+        prepared.ice.clear();
+        prepared.base_regen = 0.0;
+        prepared.players[0].pos = Vec2::ZERO;
+        prepared.players[1].pos = Vec2::new(Fix64::from_num(300), Fix64::ZERO);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        prepared.step(vec![PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() }, PlayerInput::default()], dt);
+        let anchor = prepared.players[0].rewind.expect("the real cast must arm TimeShift");
+
+        for source in ["hit", "projectile", "explosion", "lightning splash", "lava"] {
+            let mut world = prepared.clone();
+            let impacted_at = Vec2::new(Fix64::from_num(if source == "lava" { 1800 } else { -120 }), Fix64::ZERO);
+            world.players[0].pos = impacted_at;
+            world.players[0].hp = Fix64::from_num(0.1);
+            let damage = Fix64::from_num(50);
+            let radius = Fix64::from_num(100);
+            match source {
+                "hit" => world.damage_player(0, damage, Some(1)),
+                "projectile" => {
+                    world.projectiles.push(Projectile {
+                        owner: 1,
+                        kind: ProjectileKind::Bullet { dir: Vec2::ZERO, speed: Fix64::ZERO, damage, radius, remaining: radius },
+                        pos: impacted_at,
+                        alive: true,
+                    });
+                    world.projectiles.push(Projectile {
+                        owner: 1,
+                        kind: ProjectileKind::Tether {
+                            owner: 1, anchor: TetherAnchor::Player(0), damage_per_sec: Fix64::ZERO, beam_dps: Fix64::ZERO,
+                            pull: TetherPull::TargetToOwner, remaining: None, beam: false, red: false,
+                        },
+                        pos: impacted_at,
+                        alive: true,
+                    });
+                    world.step_projectiles(dt, &[]);
+                    assert!(!world.projectiles.iter().any(|p| matches!(p.kind, ProjectileKind::Tether { .. })));
+                }
+                "explosion" => {
+                    world.explode_at(impacted_at, 1, radius, damage, Fix64::ZERO, true, DeniedMode::Off, DmgFalloff::None, KbAttn::Fixed);
+                }
+                "lightning splash" => {
+                    world.lightning_splash_damage(impacted_at, 1, damage, radius, 0.2, None);
+                }
+                _ => world.step(vec![PlayerInput::default(); 2], dt),
+            }
+            let saved = &world.players[0];
+            assert!(saved.alive && saved.rewind.is_none() && saved.respawn_at.is_none(), "{source}");
+            assert_eq!((saved.pos, saved.hp), (anchor.pos, anchor.hp), "{source}");
+            assert!(world.take_deathmatch_deaths().is_empty(), "{source} cannot award a kill or apply a death penalty");
+
+            world.damage_player(0, Fix64::from_num(250), Some(1));
+            assert!(!world.players[0].alive, "the second lethal hit must kill after {source}");
+            assert_eq!(world.take_kills(), [(1, 0)]);
+        }
+    }
+
+    #[test]
     fn audit_s010_state_timer_scales_with_jn() {
         let dt = Fix64::from_num(1.0 / 60.0);
         let mut mismatches = Vec::new();
@@ -11471,13 +12767,24 @@ mod tests {
             world.obstacles.clear();
             world.sandbox = true;
             world.players[0].item_fx.buff_dur_mult = 1.25;
+            world.players[0].dur_mult = 1.2;
             world.players[0].forms[SkillId::S010.as_u32() as usize] = alt;
             let base = DefTable::def_for(SkillId::S010, alt).stats_at(1).duration.to_num::<f64>();
             world.step(vec![PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() }], dt);
-            let actual = world.players[0].windwalk_state.to_num::<f64>();
-            let expected = base * 1.25 - dt.to_num::<f64>();
+            let player = &world.players[0];
+            let actual = player.windwalk_state.to_num::<f64>();
+            let expected = base * 1.25 * 1.2 - dt.to_num::<f64>();
             if (actual - expected).abs() >= 0.01 {
                 mismatches.push((alt, actual, expected));
+            }
+            let stealth = player.buffs.iter().find(|buff| matches!(buff.kind, BuffKind::WindwalkStealth))
+                .expect("windwalk should have stealth");
+            let speed = player.buffs.iter().find(|buff| matches!(buff.kind, BuffKind::WindwalkSpeed(_)))
+                .expect("windwalk should have a speed buff");
+            assert_eq!(stealth.remaining, player.windwalk_state);
+            assert_eq!(speed.remaining, player.windwalk_state);
+            if !alt {
+                assert_eq!(player.kick.as_ref().expect("charge should have a contact window").remaining, player.windwalk_state);
             }
         }
         assert!(mismatches.is_empty(), "AUDIT_ORIGINAL_WINDWALK_DURATION: (alt, actual, expected): {mismatches:?}");
@@ -13435,7 +14742,7 @@ mod tests {
         world.step(vec![
             PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() },
         ], dt);
-        assert!(world.players[0].has_buff(BuffKind::Stealth), "B 形态应有隐身");
+        assert!(world.players[0].stealth(), "B 形态应有隐身");
         // A 形态（冲锋）：098c RB 两形态都挂 'Agho' 隐身（w3a_strings.txt:1265
         // 「Wind Walk: Charge - Invisibility」；war3map_pretty.j:5781-5804），故冲锋也隐身，同时有踢击窗口。
         let mut world2 = World::new(1, 996);
@@ -13444,7 +14751,7 @@ mod tests {
         world2.step(vec![
             PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() },
         ], dt);
-        assert!(world2.players[0].has_buff(BuffKind::Stealth), "A 形态（冲锋）也应有隐身（098c RB）");
+        assert!(world2.players[0].stealth(), "A 形态（冲锋）也应有隐身（098c RB）");
         assert!(world2.players[0].charging, "A 形态应置 `charging`（098c `fr`）");
         assert!(!world.players[0].charging, "B 形态不应置 `charging`");
         assert!(world2.players[0].kick.is_some(), "A 形态应有接触踢击窗口");
@@ -13773,6 +15080,165 @@ mod tests {
         let d8 = damage_at(8);
         assert!(d1 > 0.0, "S009 父弹应命中并造成伤害");
         assert!((d1 - d8).abs() < 1e-3, "S009 父弹直伤应固定 3（不随等级）：L1={d1} vs L8={d8}");
+    }
+
+    fn magma_at(world: &mut World, owner: u32, x: i32) -> Projectile {
+        world.players[owner as usize].forms[SkillId::S008.as_u32() as usize] = true;
+        execute_effects(world, &[(owner, SkillId::S008, Some(Vec2::ZERO))]);
+        let mut boulder = world.projectiles.pop().expect("S008B casts a magma boulder");
+        let ProjectileKind::W098b { proj, vel, radius, .. } = &mut boulder.kind else {
+            panic!("expected a magma boulder");
+        };
+        assert_eq!(*proj, crate::skill::W098bProjKind::Magma);
+        assert_eq!(*radius, Fix64::from_num(72));
+        *vel = Vec2::ZERO;
+        boulder.pos = Vec2::new(Fix64::from_num(x), Fix64::ZERO);
+        boulder
+    }
+
+    #[test]
+    fn magma_grows_per_eligible_impact_and_keeps_the_radius_after_snapshot() {
+        let mut world = fireball_collision_fixture(&[
+            (0, -60, 0), (96, 0, 0), (103, 0, 0), (0, 50, 0), (-112, 0, 0),
+        ]);
+        let boulder = magma_at(&mut world, 0, 0);
+        world.projectiles.insert(0, boulder);
+        if let ProjectileKind::W098b { col_mask, .. } = &mut world.projectiles[4].kind {
+            *col_mask &= !W098B_COL_MISSILE;
+        }
+        world.projectiles.push(Projectile {
+            owner: 1,
+            kind: ProjectileKind::Star {
+                owner: 1,
+                radius: Fix64::from_num(30),
+                damage_per_sec: Fix64::ZERO,
+                heal_per_sec: Fix64::ZERO,
+                remaining: Fix64::ONE,
+                heal_team: false,
+            },
+            pos: Vec2::ZERO,
+            alive: true,
+        });
+
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step_projectiles(dt, &[]);
+        let ProjectileKind::W098b { radius, blast, remaining, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected the surviving boulder");
+        };
+        let expected = Fix64::from_num(72 * 72 + 2 * 1000).sqrt();
+        assert!((*radius - expected).abs() < Fix64::from_num(0.0001), "both hostile hits add area");
+        let expected_blast = Fix64::from_num(200) * ((Fix64::from_num(128) + expected) / 200).sqrt();
+        let blast = blast.expect("a boulder detonates on expiry");
+        assert!((blast - expected_blast).abs() < Fix64::from_num(0.0001));
+        *remaining = dt;
+        assert_eq!(world.projectiles.iter().map(|p| p.owner).collect::<Vec<_>>(), [0, 0, 3, 4, 1]);
+
+        let mut restored = crate::world_ser::world_from_bytes(&crate::world_ser::world_to_bytes(&world))
+            .expect("restore the enlarged boulder");
+        world.step_projectiles(dt, &[]);
+        restored.step_projectiles(dt, &[]);
+        assert_eq!(crate::world_ser::state_hash(&world), crate::world_ser::state_hash(&restored));
+        assert!(restored.combat_events.iter().any(|event| matches!(
+            event, CombatEvent::Explode { radius, .. } if *radius == blast
+        )));
+    }
+
+    #[test]
+    fn colliding_magma_boulders_detonate_once_and_cannot_absorb_afterwards() {
+        let mut world = fireball_collision_fixture(&[(0, 0, 0), (0, 0, 0), (230, 0, 0)]);
+        world.players[2].team = 2;
+        world.projectiles.drain(..2);
+        let first = magma_at(&mut world, 0, 0);
+        let second = magma_at(&mut world, 1, 130);
+        world.projectiles.splice(..0, [first, second]);
+
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+
+        assert_eq!(world.projectiles.len(), 1, "the later fireball survives");
+        assert_eq!(world.projectiles[0].owner, 2);
+        let blast_centers: Vec<_> = world.combat_events.iter().filter_map(|event| match event {
+            CombatEvent::Explode { pos, .. } => Some(*pos),
+            _ => None,
+        }).collect();
+        assert_eq!(blast_centers, [first.pos, second.pos]);
+    }
+
+    #[test]
+    fn magma_impact_resolves_a_twin_pair_once() {
+        use crate::skill::SkillTree;
+
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut world = fireball_collision_fixture(&[(0, 0, 0); 3]);
+        world.projectiles.clear();
+        world.players[2].team = 2;
+        world.players[2].pos = point(90, 70);
+        let boulder = magma_at(&mut world, 0, 0);
+        world.projectiles.push(boulder);
+        world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+        execute_effects(&mut world, &[(1, SkillId::S017, Some(point(800, 0)))]);
+        assert_eq!(world.projectiles.len(), 3);
+        for (endpoint, pos) in world.projectiles[1..].iter_mut().zip([point(90, 0), point(90, 140)]) {
+            endpoint.pos = pos;
+            let ProjectileKind::W098b { vel, .. } = &mut endpoint.kind else {
+                panic!("expected a twin endpoint");
+            };
+            *vel = Vec2::ZERO;
+        }
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+        assert_eq!(world.projectiles.len(), 1);
+        assert_eq!(world.lightning_visual.len(), 1);
+        assert!(world.players[2].tree_silenced(SkillTree::D));
+    }
+
+    fn check_fireball_blast_on_interception(interceptor: SkillId) {
+        let mut world = fireball_collision_fixture(&[(0, 0, 0); 3]);
+        world.projectiles.clear();
+        world.players[0].mastery[1] = 2;
+        world.players[2].pos = point(0, 120);
+        execute_effects(&mut world, &[(0, SkillId::S000, Some(point(400, 0)))]);
+        world.projectiles[0].pos = Vec2::ZERO;
+        let ProjectileKind::W098b { vel, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected a fireball");
+        };
+        *vel = Vec2::ZERO;
+
+        if interceptor == SkillId::S008 {
+            let boulder = magma_at(&mut world, 1, 90);
+            world.projectiles.push(boulder);
+        } else {
+            world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+            execute_effects(&mut world, &[(1, SkillId::S017, Some(point(800, 0)))]);
+            for (endpoint, pos) in world.projectiles[1..].iter_mut().zip([point(45, 0), point(45, 180)]) {
+                endpoint.pos = pos;
+                let ProjectileKind::W098b { vel, .. } = &mut endpoint.kind else {
+                    panic!("expected a twin endpoint");
+                };
+                *vel = Vec2::ZERO;
+            }
+        }
+
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+        assert_eq!(world.combat_events.iter().filter(|event| matches!(
+            event, CombatEvent::Explode { pos, radius } if *pos == Vec2::ZERO && *radius == Fix64::from_num(198.4)
+        )).count(), 1, "{interceptor:?}");
+        assert!(world.damage_matrix[0][2] > Fix64::ZERO, "{interceptor:?}");
+        if interceptor == SkillId::S008 {
+            assert_eq!(world.projectiles.len(), 1);
+            assert_eq!(world.projectiles[0].owner, 1);
+        } else {
+            assert!(world.projectiles.is_empty());
+            assert_eq!(world.lightning_visual.len(), 1);
+        }
+    }
+
+    #[test]
+    fn fireball_blast_is_preserved_when_intercepted_by_twins() {
+        check_fireball_blast_on_interception(SkillId::S017);
+    }
+
+    #[test]
+    fn fireball_blast_is_preserved_when_intercepted_by_magma() {
+        check_fireball_blast_on_interception(SkillId::S008);
     }
 
     /// S008 岩浆滚石（B 形态）：接触敌人施加「肉饼」减速，寿命尽爆炸。
@@ -14260,9 +15726,59 @@ mod tests {
 
     // ===== B4-Y 形态机制 =====
 
+    #[test]
+    fn lightning_stops_at_enemy_twins_without_disabling_their_silence() {
+        use crate::skill::SkillTree;
+
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut world = World::new(4, 1308);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.sandbox = true;
+        for (player, (x, y, team)) in world.players.iter_mut().zip([
+            (-500, 300, 0), (0, -80, 1), (450, -80, 2), (200, 0, 2),
+        ]) {
+            player.pos = point(x, y);
+            player.team = team;
+        }
+        world.players[0].forms[SkillId::S017.as_u32() as usize] = true;
+        execute_effects(&mut world, &[(0, SkillId::S017, Some(point(900, 0)))]);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        assert_eq!(world.projectiles.len(), 2);
+        for (projectile, y) in world.projectiles.iter_mut().zip([-80, 80]) {
+            projectile.pos = point(200, y);
+            let ProjectileKind::W098b { vel, remaining, radius, .. } = &mut projectile.kind else {
+                panic!("expected a twin endpoint");
+            };
+            *vel = Vec2::ZERO;
+            *remaining = dt;
+            assert_eq!(*radius, Fix64::from_num(23));
+        }
+
+        let aim = Some(point(550, -80));
+        let hp_behind = world.players[2].hp;
+        let mut friendly = world.clone();
+        friendly.players[1].team = 0;
+        execute_effects(&mut friendly, &[(1, SkillId::S002, aim)]);
+        assert!(friendly.players[2].hp < hp_behind, "a friendly twin does not stop the bolt");
+
+        execute_effects(&mut world, &[(1, SkillId::S002, aim)]);
+        assert_eq!(world.lightning_visual.len(), 1);
+        let ray_end = world.lightning_visual[0].1;
+        assert!((ray_end.x - Fix64::from_num(177)).abs() < Fix64::from_num(0.01));
+        assert_eq!(world.players[2].hp, hp_behind);
+        assert!(world.projectiles.iter().all(|p| p.alive), "lightning leaves both twins aloft");
+        assert!(!world.players[3].tree_silenced(SkillTree::D));
+
+        world.step_projectiles(dt, &[]);
+        assert!(world.projectiles.is_empty());
+        assert_eq!(world.lightning_visual.len(), 2);
+        assert!(world.players[3].tree_silenced(SkillTree::D), "the pair still connects on expiry");
+    }
+
     /// S017B 双生弹（098c `CC`/`cC`/`BC`）：两枚孪生弹到期后，在双弹间连一条线段，
     /// 对到线段**垂距 <100 且落在线段内**的异队施加沉默（我方 
-    /// `W098bOnHit::TwinSilence` + 帧末 `twin_ends` 配对）。
+    /// `W098bOnHit::TwinSilence` 的固定配对）。
     #[test]
     fn s017b_twins_silence_along_line_at_expiry() {
         let mut world = World::new(2, 1308);
@@ -14291,6 +15807,126 @@ mod tests {
             }
         }
         assert!(silenced, "双生弹到期应在两弹间连线并逐槽沉默线段附近的敌人");
+    }
+
+    #[test]
+    fn s017b_interception_resolves_the_pair_at_missile_range() {
+        use crate::skill::SkillTree;
+
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut base = World::new(4, 1308);
+        base.obstacles.clear();
+        base.sandbox = true;
+        for (player, (x, y, team)) in base.players.iter_mut().zip([
+            (-500, -500, 0), (200, 0, 1), (200, 70, 0), (301, 0, 3),
+        ]) {
+            player.pos = point(x, y);
+            player.team = team;
+        }
+        base.players[0].forms[SkillId::S017.as_u32() as usize] = true;
+        execute_effects(&mut base, &[
+            (0, SkillId::S017, Some(point(900, 0))),
+            (1, SkillId::S000, Some(point(900, 0))),
+        ]);
+        assert_eq!(base.projectiles.len(), 3);
+        assert!(base.projectiles[0].kind.twin_pair_id().is_some());
+        assert_eq!(base.projectiles[0].kind.twin_pair_id(), base.projectiles[1].kind.twin_pair_id());
+        for (projectile, (x, y)) in base.projectiles.iter_mut().zip([
+            (200, -80), (200, 80), (247, -80),
+        ]) {
+            projectile.pos = point(x, y);
+            let ProjectileKind::W098b { vel, .. } = &mut projectile.kind else { panic!("expected W098b") };
+            *vel = Vec2::ZERO;
+        }
+
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut near_miss = base.clone();
+        near_miss.projectiles[2].pos.x = Fix64::from_num(249);
+        near_miss.step_projectiles(dt, &[]);
+        assert_eq!(near_miss.projectiles.len(), 3);
+        assert!(near_miss.lightning_visual.is_empty());
+
+        let mut friendly = base.clone();
+        friendly.projectiles[2].owner = 2;
+        friendly.step_projectiles(dt, &[]);
+        assert_eq!(friendly.projectiles.len(), 3);
+        assert!(friendly.lightning_visual.is_empty());
+
+        let mut blocked = base.clone();
+        let fireball = blocked.projectiles.pop().unwrap();
+        let blocker = Projectile { owner: 0, ..fireball };
+        blocked.projectiles.splice(..0, [fireball, blocker]);
+        blocked.step_projectiles(dt, &[]);
+        assert_eq!(blocked.projectiles.len(), 2, "the first clash consumes both fireballs");
+        assert!(blocked.projectiles.iter().all(|p| p.kind.is_twin()));
+        assert!(blocked.lightning_visual.is_empty());
+
+        base.step_projectiles(dt, &[]);
+        assert!(base.projectiles.is_empty(), "the hit removes both twins and the fireball");
+        assert_eq!(base.lightning_visual.as_slice(), &[
+            (point(200, -80), point(200, 80), Fix64::from_num(0.4)),
+        ]);
+        assert!(base.players[1].tree_silenced(SkillTree::D));
+        assert!(!base.players[2].tree_silenced(SkillTree::D), "ally is inside the line");
+        assert!(!base.players[3].tree_silenced(SkillTree::D), "enemy is outside the line");
+        base.step_projectiles(dt, &[]);
+        assert_eq!(base.lightning_visual.len(), 1, "the removed pair cannot trigger twice");
+    }
+
+    #[test]
+    fn s017b_snapshot_preserves_interleaved_pairs_from_one_caster() {
+        use crate::skill::SkillTree;
+        use crate::world_ser::{state_hash, world_from_bytes, world_to_bytes};
+
+        let point = |x, y| Vec2::new(Fix64::from_num(x), Fix64::from_num(y));
+        let mut world = World::new(4, 1308);
+        world.obstacles.clear();
+        world.sandbox = true;
+        for (player, (x, y, team)) in world.players.iter_mut().zip([
+            (0, 0, 0), (200, 0, 1), (600, 0, 2), (400, 0, 3),
+        ]) {
+            player.pos = point(x, y);
+            player.team = team;
+        }
+        world.players[0].forms[SkillId::S017.as_u32() as usize] = true;
+        // Two controlled executions of the real effect with both casts alive.
+        execute_effects(&mut world, &[
+            (0, SkillId::S017, Some(point(900, 0))),
+            (0, SkillId::S017, Some(point(850, 0))),
+        ]);
+        assert_eq!(world.projectiles.len(), 4);
+        let pairs: Vec<_> = world.projectiles.iter().map(|p| p.kind.twin_pair_id()).collect();
+        assert!(pairs.iter().all(Option::is_some));
+        assert_eq!(pairs[0], pairs[1]);
+        assert_eq!(pairs[2], pairs[3]);
+        assert_ne!(pairs[0], pairs[2]);
+
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for (i, (projectile, (x, y))) in world.projectiles.iter_mut().zip([
+            (200, -80), (200, 80), (600, -80), (600, 80),
+        ]).enumerate() {
+            projectile.pos = point(x, y);
+            let ProjectileKind::W098b { vel, remaining, .. } = &mut projectile.kind else { panic!("expected W098b") };
+            *vel = Vec2::ZERO;
+            // Pair 0 must finish even though one endpoint has time left.
+            *remaining = if i == 1 { Fix64::ONE } else { dt };
+        }
+        world.projectiles.swap(1, 2);
+        let mut restored = world_from_bytes(&world_to_bytes(&world)).unwrap();
+        assert_eq!(restored.projectiles, world.projectiles);
+        world.step_projectiles(dt, &[]);
+        restored.step_projectiles(dt, &[]);
+
+        assert!(restored.projectiles.is_empty());
+        assert_eq!(restored.lightning_visual, world.lightning_visual);
+        assert_eq!(restored.lightning_visual.as_slice(), &[
+            (point(200, -80), point(200, 80), Fix64::from_num(0.4)),
+            (point(600, -80), point(600, 80), Fix64::from_num(0.4)),
+        ]);
+        assert!(restored.players[1].tree_silenced(SkillTree::D));
+        assert!(restored.players[2].tree_silenced(SkillTree::D));
+        assert!(!restored.players[3].tree_silenced(SkillTree::D), "the gap between casts stays clear");
+        assert_eq!(state_hash(&restored), state_hash(&world));
     }
 
     /// 098c `AC` 沉默：**逐技能槽** + 时长随**等级差**（`(5+diff)`）、`diff<-2` 免、R 槽 ×0.5。
@@ -14599,6 +16235,277 @@ mod tests {
         assert!((200.0..=340.0).contains(&d), "撞柱应把施法者搬到柱子处（≈240~300），实际 {d}");
     }
 
+    fn carry_fixture() -> World {
+        let mut world = World::new(3, 1009);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.sandbox = true;
+        world.players[0].team = 0;
+        world.players[0].pos = point(-400, 0);
+        world.players[0].move_target = Some(point(-350, 0));
+        world.players[0].forms[SkillId::S013.as_u32() as usize] = true;
+        world.players[1].team = 1;
+        world.players[1].pos = point(600, 400);
+        world.players[1].mastery[1] = 2;
+        world.players[2].team = 2;
+        world.players[2].pos = point(600, -400);
+        execute_effects(&mut world, &[(0, SkillId::S013, Some(point(500, 0)))]);
+        world.projectiles[0].pos = point(304, 0);
+        let ProjectileKind::W098b { vel, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected a carrier");
+        };
+        *vel = Vec2::ZERO;
+        world
+    }
+
+    fn carry_fireball_fixture() -> World {
+        let mut world = carry_fixture();
+        execute_effects(&mut world, &[(1, SkillId::S000, Some(point(1500, 400)))]);
+        world.projectiles[1].pos = point(360, 0);
+        let ProjectileKind::W098b { vel, .. } = &mut world.projectiles[1].kind else {
+            panic!("expected a fireball");
+        };
+        *vel = Vec2::ZERO;
+        world
+    }
+
+    fn carry_shield_fixture() -> World {
+        let mut world = carry_fixture();
+        world.players[1].pos = Vec2::ZERO;
+        execute_effects(&mut world, &[(1, SkillId::S005, None)]);
+        world.projectiles[0].pos = point(-75, 0);
+        let ProjectileKind::W098b { vel, target, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected a carrier");
+        };
+        *vel = point(800, 0);
+        // Older snapshots don't store the original caster separately.
+        *target = None;
+        world
+    }
+
+    #[test]
+    fn s013b_reflects_but_expiry_still_moves_the_original_caster() {
+        let mut world = carry_shield_fixture();
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step_projectiles(dt, &[]);
+        assert_eq!(world.projectiles[0].owner, 1);
+        assert_eq!(world.players[0].pos, point(-400, 0));
+        assert_eq!(world.players[1].pos, Vec2::ZERO);
+        let ProjectileKind::W098b { vel, target, remaining, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected a carrier");
+        };
+        assert_eq!(*vel, point(-800, 0));
+        assert_eq!(*target, Some(0));
+        *remaining = Fix64::from_num(0.005);
+        let landing = world.projectiles[0].pos - point(4, 0);
+
+        let mut restored = crate::world_ser::world_from_bytes(&crate::world_ser::world_to_bytes(&world))
+            .expect("restore a reflected carrier");
+        restored.step_projectiles(dt, &[]);
+        assert!(restored.projectiles.is_empty());
+        assert!((restored.players[0].pos.x - landing.x).abs() < Fix64::from_num(0.0001));
+        assert_eq!(restored.players[1].pos, Vec2::ZERO);
+
+        world.obstacles.push(Obstacle::new(point(-155, 0), 36.0));
+        world.step_projectiles(dt, &[]);
+        assert!(world.projectiles.is_empty());
+        assert_eq!(world.players[0].pos, point(-155, 0));
+        assert_eq!(world.obstacles[0].pos, point(-400, 0));
+    }
+
+    #[test]
+    fn s013b_passes_unshielded_bodies_and_misses_outside_the_shield_edge() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut unshielded = carry_shield_fixture();
+        unshielded.players[1].remove_buff(BuffKind::Reflect);
+        let mut miss = carry_shield_fixture();
+        let ProjectileKind::W098b { radius, .. } = miss.projectiles[0].kind else {
+            panic!("expected a carrier");
+        };
+        miss.projectiles[0].pos.y = miss.players[1].radius + radius + Fix64::ONE;
+        for world in [&mut unshielded, &mut miss] {
+            for _ in 0..10 {
+                world.step_projectiles(dt, &[]);
+            }
+            assert_eq!(world.projectiles.len(), 1);
+            assert_eq!(world.projectiles[0].owner, 0);
+            assert!(world.projectiles[0].pos.x > world.players[1].radius);
+            assert_eq!(world.players[0].pos, point(-400, 0));
+        }
+    }
+
+    #[test]
+    fn s013b_uses_the_first_pillar_or_shield_and_keeps_its_caster_for_missile_swaps() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut world = carry_shield_fixture();
+        let mut pillar_first = world.clone();
+        pillar_first.projectiles[0].pos = point(-80, 0);
+        pillar_first.obstacles.push(Obstacle::new(point(-5, 0), 32.0));
+        pillar_first.step_projectiles(dt, &[]);
+        assert!(pillar_first.projectiles.is_empty());
+        assert_eq!(pillar_first.players[0].pos, point(-5, 0));
+        assert_eq!(pillar_first.obstacles[0].pos, point(-400, 0));
+        assert_eq!(pillar_first.players[1].pos, Vec2::ZERO);
+
+        world.step_projectiles(dt, &[]);
+        assert_eq!(world.projectiles[0].owner, 1);
+        execute_effects(&mut world, &[(2, SkillId::S000, Some(point(1500, -400)))]);
+        world.projectiles[1].pos = point(-138, 0);
+        let ProjectileKind::W098b { vel, .. } = &mut world.projectiles[1].kind else {
+            panic!("expected a fireball");
+        };
+        *vel = Vec2::ZERO;
+        world.step_projectiles(dt, &[]);
+        assert_eq!(world.players[0].pos, point(-138, 0));
+        assert_eq!(world.players[1].pos, Vec2::ZERO);
+        assert_eq!(world.projectiles.len(), 1);
+        assert_eq!(world.projectiles[0].pos, point(-400, 0));
+        assert_eq!(world.projectiles[0].owner, 2);
+    }
+
+    #[test]
+    fn s013b_carries_one_twin_endpoint_and_the_pair_still_links_at_expiry() {
+        let mut world = carry_fixture();
+        world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+        world.players[2].pos = point(0, 60);
+        execute_effects(&mut world, &[(1, SkillId::S017, Some(point(1500, 400)))]);
+        for (endpoint, position) in world.projectiles[1..].iter_mut().zip([point(350, 0), point(450, 0)]) {
+            endpoint.pos = position;
+            let ProjectileKind::W098b { vel, .. } = &mut endpoint.kind else {
+                panic!("expected a twin endpoint");
+            };
+            *vel = Vec2::ZERO;
+        }
+
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step_projectiles(dt, &[]);
+        assert_eq!(world.players[0].pos, point(350, 0));
+        assert_eq!(world.projectiles.len(), 2);
+        assert_eq!(world.projectiles[0].pos, point(-400, 0));
+        assert_eq!(world.projectiles[1].pos, point(450, 0));
+        assert!(world.lightning_visual.is_empty());
+        assert!(world.projectiles[0].kind.twin_pair_id().is_some());
+        assert_eq!(world.projectiles[0].kind.twin_pair_id(), world.projectiles[1].kind.twin_pair_id());
+        let ProjectileKind::W098b { remaining, .. } = &mut world.projectiles[0].kind else {
+            panic!("expected a twin endpoint");
+        };
+        *remaining = dt;
+
+        world.step_projectiles(dt, &[]);
+        assert!(world.projectiles.is_empty());
+        assert_eq!(world.lightning_visual.len(), 1);
+        assert!(world.players[2].tree_silenced(crate::skill::SkillTree::D));
+    }
+
+    #[test]
+    fn s013b_carries_magma_without_growing_it_or_absorbing_at_its_old_position() {
+        let mut world = carry_fixture();
+        let boulder = magma_at(&mut world, 1, 400);
+        world.projectiles.push(boulder);
+        execute_effects(&mut world, &[(2, SkillId::S000, Some(point(1500, -400)))]);
+        world.projectiles[2].pos = point(490, 0);
+        let ProjectileKind::W098b { vel, .. } = &mut world.projectiles[2].kind else {
+            panic!("expected a fireball");
+        };
+        *vel = Vec2::ZERO;
+
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+        assert_eq!(world.players[0].pos, point(400, 0));
+        assert_eq!(world.projectiles.len(), 2);
+        assert_eq!(world.projectiles[0].pos, point(-400, 0));
+        assert_eq!(world.projectiles[0].owner, 1);
+        assert_eq!(world.projectiles[0].kind.missile_radius(), Fix64::from_num(72));
+        assert_eq!(world.projectiles[1].pos, point(490, 0));
+        assert!(!world.combat_events.iter().any(|e| matches!(e, CombatEvent::Explode { .. })));
+    }
+
+    #[test]
+    fn s013b_swaps_caster_with_enemy_fireball_without_detonating_it() {
+        let mut base = carry_fireball_fixture();
+        let ProjectileKind::W098b { vel, remaining, .. } = &mut base.projectiles[1].kind else {
+            panic!("expected a fireball");
+        };
+        *vel = point(400, 0);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let remaining = *remaining - dt;
+        let destination = point(360, 0) + point(400, 0) * dt;
+
+        for reverse in [false, true] {
+            let mut world = base.clone();
+            if reverse {
+                world.projectiles.reverse();
+            }
+            world.step_projectiles(dt, &[]);
+            assert_eq!(world.players[0].pos, destination);
+            assert_eq!(world.players[0].move_target, None);
+            assert_eq!(world.projectiles.len(), 1);
+            let fireball = &world.projectiles[0];
+            assert_eq!(fireball.owner, 1);
+            assert_eq!(fireball.pos, point(-400, 0));
+            assert!(matches!(fireball.kind, ProjectileKind::W098b {
+                is_fireball: true, vel, remaining: left, ..
+            } if vel == point(400, 0) && left == remaining));
+            assert!(!world.combat_events.iter().any(|e| matches!(e, CombatEvent::Explode { .. })));
+
+            let bytes = crate::world_ser::world_to_bytes(&world);
+            let mut restored = crate::world_ser::world_from_bytes(&bytes).expect("restore after relocation");
+            world.step_projectiles(dt, &[]);
+            restored.step_projectiles(dt, &[]);
+            assert_eq!(world.projectiles[0].pos, point(-400, 0) + point(400, 0) * dt);
+            assert_eq!(crate::world_ser::state_hash(&world), crate::world_ser::state_hash(&restored));
+        }
+    }
+
+    #[test]
+    fn s013b_fireball_swap_invalidates_cached_contact_at_original_position() {
+        let mut world = carry_fireball_fixture();
+        world.players[2].forms[SkillId::S017.as_u32() as usize] = true;
+        execute_effects(&mut world, &[(2, SkillId::S017, Some(point(1500, -400)))]);
+        for (endpoint, position) in world.projectiles[2..].iter_mut().zip([point(404, 0), point(404, 180)]) {
+            endpoint.pos = position;
+            let ProjectileKind::W098b { vel, .. } = &mut endpoint.kind else {
+                panic!("expected a twin endpoint");
+            };
+            *vel = Vec2::ZERO;
+        }
+
+        world.step_projectiles(Fix64::from_num(1.0 / 60.0), &[]);
+
+        assert_eq!(world.players[0].pos, point(360, 0));
+        assert_eq!(world.projectiles.len(), 3);
+        assert_eq!(world.projectiles[0].pos, point(-400, 0));
+        assert!(world.lightning_visual.is_empty());
+    }
+
+    #[test]
+    fn s013b_fireball_swap_preserves_the_shooters_lava_attribution() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        for previous_attacker in [None, Some(2)] {
+            let mut world = carry_fireball_fixture();
+            if let Some(attacker) = previous_attacker {
+                world.damage_player(1, Fix64::from_num(7), Some(attacker));
+            }
+            let prior_damage = world.damage_matrix[2][1];
+            world.step_projectiles(dt, &[]);
+            assert_eq!(world.players[0].pos, point(360, 0));
+            assert_eq!(world.players[1].last_hit_by, previous_attacker);
+
+            world.sandbox = false;
+            world.configure_regen(0.0);
+            world.players[1].pos = Vec2::new(world.arena_radius + Fix64::from_num(200), Fix64::ZERO);
+            world.players[1].hp = Fix64::from_num(0.25);
+            world.step(vec![PlayerInput::default(); 3], dt);
+            assert!(world.players[1].alive);
+            assert_eq!(world.damage_matrix[0][1], Fix64::ZERO);
+            assert_eq!(world.damage_matrix[2][1] > prior_damage, previous_attacker.is_some());
+
+            world.step(vec![PlayerInput::default(); 3], dt);
+            assert!(!world.players[1].alive);
+            let expected_kills: Vec<_> = previous_attacker.into_iter().map(|attacker| (attacker, 1)).collect();
+            assert_eq!(world.take_kills(), expected_kills);
+        }
+    }
+
     /// S012B 凤凰：冲刺中转向 → 转向处发射凤凰弹。
     #[test]
     fn s012b_phoenix_redirect_spawns_missile() {
@@ -14633,6 +16540,86 @@ mod tests {
         }
         assert!(spawned, "凤凰转向应发射凤凰弹");
         assert!(world.players[1].hp < world.players[1].max_hp, "凤凰弹/接触应伤害敌人");
+    }
+
+    #[test]
+    fn s012b_phoenix_hits_stack_cast_tension_until_individual_deadlines() {
+        use crate::item::ItemId;
+        use crate::world_ser::{world_from_bytes, world_to_bytes};
+
+        let mut world = World::new(2, 1010);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.players[0].team = 0;
+        world.players[1].team = 1;
+        world.players[0].set_skill_level(SkillId::S012, 5);
+        world.players[0].set_skill_level(SkillId::S010, 3);
+        for (p, item) in world.players.iter_mut().zip([ItemId::PocketWatch2, ItemId::PocketWatch1]) {
+            p.items.push(item);
+            p.recompute_item_fx();
+        }
+        let target = Vec2::new(Fix64::from_num(120), Fix64::ZERO);
+        let launch = |world: &mut World| {
+            world.players[0].pos = Vec2::ZERO;
+            world.players[0].phoenix_remaining = Fix64::ONE;
+            world.players[0].windwalk_state = Fix64::ONE;
+            world.players[1].pos = target;
+            world.step(vec![
+                PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() },
+                PlayerInput::default(),
+            ], Fix64::ZERO);
+        };
+        let flight = Fix64::from_num(0.1);
+        launch(&mut world);
+        let packed = world_to_bytes(&world);
+        let mut world = world_from_bytes(&packed).expect("restore a flying phoenix missile");
+        let mut reflected = world.clone();
+        reflected.players[1].add_buff(BuffKind::Reflect, 1.0);
+        reflected.step_projectiles(flight, &[]);
+        assert!(reflected.players[1].phoenix_marks.is_empty(), "reflection must not mark the shield owner");
+        assert_eq!(reflected.players[1].mana, 0.0);
+
+        world.step_projectiles(flight, &[]);
+        assert_eq!(world.players[1].mana, 8.0, "impact gives only normal damage tension");
+        assert!((world.players[1].kb_vel.x - Fix64::from_num(800)).abs() < Fix64::from_num(0.01),
+            "098c Phoenix uses a 1.0 knockback multiplier");
+        let first = world.players[1].phoenix_marks[0];
+        assert_eq!(first.amount, Fix64::from_num(8));
+        assert!((first.expires_at.to_num::<f64>() - 6.0 * 1.25 / 1.15).abs() < 0.0001);
+
+        world.time += Fix64::ONE;
+        launch(&mut world);
+        world.step_projectiles(flight, &[]);
+        let second = world.players[1].phoenix_marks[1];
+        assert_eq!(second.expires_at - first.expires_at, Fix64::ONE);
+        let packed = world_to_bytes(&world);
+        let mut world = world_from_bytes(&packed).expect("restore stacked phoenix marks");
+        assert_eq!(world.players[1].phoenix_marks, [first, second]);
+
+        // A cast rejected by silence must not add the bonus.
+        let cast = vec![PlayerInput::default(), PlayerInput {
+            cast: Some((SkillId::S010, None)), ..Default::default()
+        }];
+        world.players[1].add_debuff(BuffKind::Silenced, 1.0, 1.0);
+        let before = world.players[1].mana;
+        world.step(cast.clone(), Fix64::ZERO);
+        assert_eq!(world.players[1].mana, before);
+        world.players[1].remove_buff(BuffKind::Silenced);
+
+        for (at, expected) in [(world.time, 16.0), (first.expires_at, 8.0), (second.expires_at, 0.0)] {
+            let mut trial = world.clone();
+            trial.time = at;
+            trial.step(cast.clone(), Fix64::ZERO);
+            assert!(trial.players[1].charging, "test cast must resolve at {at}");
+            assert_eq!(trial.players[1].mana - before, expected);
+        }
+        let mut scrubbed = world.clone();
+        scrubbed.players[1].clear_debuffs();
+        assert!(scrubbed.players[1].phoenix_marks.is_empty());
+        world.players[1].hp = Fix64::ONE;
+        world.damage_player(1, Fix64::from_num(100), Some(0));
+        assert!(!world.players[1].alive);
+        assert!(world.players[1].phoenix_marks.is_empty());
     }
 
     /// S012B 凤凰弹数值（098c `tB`/`sB`）：速度 1000、半径 44、寿命 1.4×(1+.1ei)、伤害 4+0.5×(R+E)。

@@ -49,13 +49,28 @@ fn preserve_local_learning_config(
     current_slot: u8,
     recovery: &mut net::lockstep::RejoinedWorld,
 ) {
+    preserve_local_shop_config(current, current_seq, current_slot, false, recovery);
+}
+
+#[cfg(any(feature = "steam", test))]
+fn preserve_local_shop_config(
+    current: &MatchState,
+    current_seq: u64,
+    current_slot: u8,
+    cutoff: bool,
+    recovery: &mut net::lockstep::RejoinedWorld,
+) {
     let restored = &mut recovery.meta;
+    let same_shop = if cutoff && current.phase == MatchPhase::Fighting {
+        current.round == restored.round + u32::from(!restored.is_first_config())
+    } else {
+        current.phase == MatchPhase::Learning && current.round == restored.round
+            && current.is_first_config() == restored.is_first_config()
+    };
     if current_seq != recovery.seq
         || current_slot != recovery.index
-        || current.phase != MatchPhase::Learning
         || restored.phase != MatchPhase::Learning
-        || current.round != restored.round
-        || current.is_first_config() != restored.is_first_config()
+        || !same_shop
     {
         return;
     }
@@ -64,9 +79,7 @@ fn preserve_local_learning_config(
     let Some(profile) = restored.profiles.iter_mut().find(|profile| profile.player_id == id) else { return; };
     // Learning purchases are made by the slot owner. Preserve that slot's
     // newest local config and keep the authoritative snapshot's team and stats.
-    let mut config = game_core::progress::PlayerConfig::from_profile(local);
-    config.team = profile.team;
-    config.apply_to(profile);
+    game_core::progress::PlayerConfig::from_profile(local).apply_to(profile);
 }
 
 /// R3'：确定性选举新 host = Steam 仲裁的当前 `lobby_owner`（`owner`），全员从后端读到同一值。
@@ -253,12 +266,17 @@ impl Game {
             return false;
         }
         let previous_seq = cli.expect_seq();
+        let cutoff = matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_));
         let Ok(Some(mut rejoin)) = cli.recv_rejoined_world_if(rcv, |world, meta, seq| {
-            migrated || accepts_same_host_recovery(&self.meta, previous_seq, world, meta, seq)
+            migrated || (cutoff && seq == previous_seq && meta.phase == MatchPhase::Learning
+                && self.meta.round == meta.round + u32::from(!meta.is_first_config()))
+                || accepts_same_host_recovery(&self.meta, previous_seq, world, meta, seq)
         }) else {
             return false;
         };
-        if migrated {
+        if cutoff {
+            preserve_local_shop_config(&self.meta, previous_seq, self.steam_my_index, true, &mut rejoin);
+        } else if migrated {
             preserve_local_learning_config(&self.meta, previous_seq, self.steam_my_index, &mut rejoin);
         }
         let seq = rejoin.seq;
@@ -287,11 +305,23 @@ impl Game {
     fn steam_do_takeover(&mut self, mut cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>) -> GameResult {
         // Consume the cache once. HostLockstep cannot reselect it after
         // the game and frame sequence have been bound to the same baseline.
+        let cutoff = matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_));
         let seq = if let Some(mut baseline) = cli.take_takeover_world() {
             let seq = baseline.seq;
-            preserve_local_learning_config(&self.meta, cli.expect_seq(), self.steam_my_index, &mut baseline);
+            if cutoff && baseline.meta.phase == MatchPhase::Fighting && baseline.seq <= cli.expect_seq() {
+                eprintln!("[cfg-sync] takeover has no recoverable shop snapshot");
+                self.steam_cli_ls = Some(cli);
+                self.reset_to_main_menu(true);
+                return Ok(());
+            }
+            preserve_local_shop_config(&self.meta, cli.expect_seq(), self.steam_my_index, cutoff, &mut baseline);
             self.install_rejoined_world(baseline);
             seq
+        } else if cutoff {
+            eprintln!("[cfg-sync] takeover has no recoverable shop snapshot");
+            self.steam_cli_ls = Some(cli);
+            self.reset_to_main_menu(true);
+            return Ok(());
         } else {
             self.clear_transient_input();
             cli.expect_seq()
@@ -433,6 +463,8 @@ impl Game {
         self.meta = rejoin.meta;
         self.steam_my_index = rejoin.index;
         self.pre_game_config = self.meta.is_first_config();
+        self.net_cfg = NetCfgSync::Idle;
+        self.steam_cfg_wait_since = 0.0;
         self.clear_transient_input();
     }
 
@@ -942,6 +974,53 @@ mod tests {
         assert_eq!(after_first_round.meta.round, local.round);
         super::preserve_local_learning_config(&local, 40, 1, &mut after_first_round);
         assert!(after_first_round.meta.profiles[1].items.is_empty());
+    }
+
+    #[test]
+    fn learning_migration_keeps_a_sale_against_an_older_snapshot() {
+        use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World};
+        use net::lockstep::RejoinedWorld;
+
+        let mut cached = MatchState::new(MatchConfig { starting_gold: 100, ..Default::default() }, &[0, 1, 2], 8);
+        cached.begin_first_round_config();
+        assert!(cached.profiles[2].buy_item(ItemId::Boots1));
+        let mut local = cached.clone();
+        assert!(local.profiles[2].sell_item(ItemId::Boots1));
+        assert!(cached.profiles[1].buy_item(ItemId::Boots1));
+
+        let mut recovery = RejoinedWorld { world: World::new(3, 42), meta: cached, seq: 40, index: 2 };
+        super::preserve_local_learning_config(&local, 40, 2, &mut recovery);
+
+        assert_eq!(recovery.meta.profiles[2].gold, 99);
+        assert!(!recovery.meta.profiles[2].items.contains(&ItemId::Boots1));
+        assert_eq!(recovery.meta.profiles[1].gold, 95);
+        assert!(recovery.meta.profiles[1].items.contains(&ItemId::Boots1));
+    }
+
+    #[test]
+    fn cutoff_recovery_keeps_only_the_local_sale_at_the_same_shop_boundary() {
+        use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World};
+        use net::lockstep::RejoinedWorld;
+
+        let mut cached = MatchState::new(MatchConfig { starting_gold: 100, ..Default::default() }, &[0, 1, 2], 8);
+        cached.begin_first_round_config();
+        assert!(cached.profiles[2].buy_item(ItemId::Boots1));
+        let mut local = cached.clone();
+        assert!(local.profiles[2].sell_item(ItemId::Boots1));
+        local.finish_first_round_config();
+        let saved = |seq| RejoinedWorld { world: World::new(3, 42), meta: cached.clone(), seq, index: 2 };
+
+        let mut same = saved(40);
+        super::preserve_local_shop_config(&local, 40, 2, true, &mut same);
+        assert_eq!(same.meta.profiles[2].gold, 99);
+        assert!(same.meta.profiles[2].items.is_empty());
+
+        let mut newer = saved(41);
+        super::preserve_local_shop_config(&local, 40, 2, true, &mut newer);
+        assert_eq!(newer.meta.profiles[2].gold, 95);
+        let mut fighting = saved(40);
+        super::preserve_local_shop_config(&local, 40, 2, false, &mut fighting);
+        assert_eq!(fighting.meta.profiles[2].gold, 95);
     }
 
     #[test]

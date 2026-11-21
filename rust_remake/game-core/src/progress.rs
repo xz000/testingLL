@@ -88,7 +88,7 @@ impl PlayerConfig {
     }
 
     /// 把快照应用回 `PlayerProfile`（供本端学习阶段后/收到 host 广播后同步本地档案）。
-    /// 只回写可同步字段（等级/绑定/金币），不覆盖击杀/名次等统计（那些本端一致不用同步）。
+    /// 回写购物字段。队伍由对局分配，保留档案中的权威队伍。
     pub fn apply_to(&self, p: &mut PlayerProfile) {
         let n = p.skill_levels.len();
         for (i, lv) in self.skill_levels.iter().enumerate().take(n) {
@@ -106,7 +106,6 @@ impl PlayerConfig {
             time: self.mastery[2],
             backpack: self.mastery[3],
         };
-        p.team = self.team;
         p.jordan_breaks = self.jordan_breaks;
         p.spell_buys = self.spell_buys;
         let n = p.forms.len();

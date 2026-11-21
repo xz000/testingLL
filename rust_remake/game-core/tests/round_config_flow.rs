@@ -138,7 +138,6 @@ fn three_round_match_settles_purchases_and_restores_between_rounds() {
 }
 
 #[test]
-#[ignore = "audit: three-player Steam-style setup does not copy profile teams into world"]
 fn audit_three_player_team_setup_copies_teams_before_round_start() {
     let mut observed_teams = Vec::new();
     for mode in [1, 4] {
@@ -167,7 +166,7 @@ fn audit_three_player_team_setup_copies_teams_before_round_start() {
         world.reset_round();
         control.reset_round();
         let actual_teams: Vec<_> = world.players.iter().map(|p| p.team).collect();
-        assert_eq!(actual_teams, vec![0, 1, 2]);
+        assert_eq!(actual_teams, profile_teams);
         let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
         let (mut restored, restored_meta) = snapshot_from_bytes(&snapshot).expect("restore teams");
         assert_eq!(restored.players.iter().map(|p| p.team).collect::<Vec<_>>(), actual_teams);
@@ -178,13 +177,13 @@ fn audit_three_player_team_setup_copies_teams_before_round_start() {
         restored.reset_round();
         assert_eq!(restored.players.iter().map(|p| p.team).collect::<Vec<_>>(), actual_teams);
         if mode == 4 {
-            assert_eq!(world.kings.len(), 3);
+            assert_eq!(world.kings.len(), 2);
             assert_eq!(control.kings.len(), 2);
         }
         // Model the opponent's death to isolate the team-based end condition.
         world.players[2].alive = false;
         control.players[2].alive = false;
-        assert!(!world.round_over());
+        assert!(world.round_over());
         assert!(control.round_over());
         observed_teams.push((mode, actual_teams, profile_teams));
     }
@@ -193,7 +192,6 @@ fn audit_three_player_team_setup_copies_teams_before_round_start() {
 }
 
 #[test]
-#[ignore = "audit: pre-rebuild player config can overwrite freshly assigned king team"]
 fn audit_king_first_config_does_not_restore_stale_profile_team() {
     // Model a client that joined while the room was FFA, with three profiles already allocated.
     let mut before = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
@@ -206,16 +204,14 @@ fn audit_king_first_config_does_not_restore_stale_profile_team() {
     let mut staged = MatchState::new(king_cfg, &[0, 1, 2], 8);
     assert_eq!(staged.profiles.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 0, 1]);
     PlayerConfig::decode(&old_cfg).unwrap().apply_to(&mut staged.profiles[1]);
-    assert_eq!(staged.profiles.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 1, 1]);
-    // Even a hypothetical profile-to-world copy would carry the stale assignment forward.
+    assert_eq!(staged.profiles.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 0, 1]);
     let mut world = World::new(3, 21);
     world.configure_mode(4);
     for (player, profile) in world.players.iter_mut().zip(&staged.profiles) {
         player.apply_profile_sync(profile);
-        player.team = profile.team;
     }
     world.reset_round();
-    assert_eq!(world.players.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 1, 1]);
+    assert_eq!(world.players.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 0, 1]);
     assert_eq!(world.kings.len(), 2);
     assert_eq!(staged.profiles[1].team, 0,
         "AUDIT_STALE_KING_TEAM: the new three-player king assignment should not be replaced by old FFA team 1");
@@ -300,7 +296,6 @@ fn audit_eliminated_teammate_receives_team_victory_gold() {
 }
 
 #[test]
-#[ignore = "audit: deathmatch currently uses ordinary last-survivor round-over check"]
 fn audit_deathmatch_single_death_does_not_end_match() {
     let mut world = World::new(2, 21);
     world.configure_mode(2);
@@ -315,6 +310,17 @@ fn audit_deathmatch_single_death_does_not_end_match() {
     }
     assert!(world.players[0].alive && !world.players[1].alive);
     assert!(!world.round_over(), "AUDIT_DEATHMATCH_SINGLE_DEATH: deathmatch should wait for the score target, not end the round on one death");
+    let mut meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1], 8);
+    meta.enter_first_round();
+    world.players[1].pos = Vec2::ZERO;
+    for _ in 0..300 {
+        if world.players[1].alive { break; }
+        assert!(!meta.settle_deathmatch_frame(&mut world));
+        world.step(vec![PlayerInput::default(); 2], dt);
+    }
+    assert!(world.players[1].alive, "play must continue until the victim respawns");
+    assert_eq!(meta.phase, MatchPhase::Fighting);
+    assert!(meta.round_placements.is_empty());
 }
 
 #[test]
@@ -336,7 +342,6 @@ fn avatar_mode_keeps_damage_points() {
 }
 
 #[test]
-#[ignore = "audit: client may run both deathmatch finish and generic round settlement"]
 fn audit_deathmatch_score_target_settles_only_once() {
     let config = MatchConfig { game_mode: 2, win_score: 1, ..Default::default() };
     let mut meta = MatchState::new(config, &[0, 1], 8);
@@ -353,23 +358,17 @@ fn audit_deathmatch_score_target_settles_only_once() {
         if !world.players[1].alive { break; }
         world.step(vec![PlayerInput::default(); 2], dt);
     }
-    let kills = world.take_kills();
-    assert_eq!(kills, vec![(0, 1)], "scenario needs an attributed kill");
-    for (killer, victim) in kills { meta.register_kill(killer); meta.register_death(victim); }
-    assert!(meta.profiles[0].score >= meta.config.win_score);
-    // Follow the current client's two consecutive post-step branches.
-    let placement = meta.final_ranking().into_iter().map(|(id, _)| id).collect();
-    meta.finish_round(placement);
+    assert!(meta.settle_deathmatch_frame(&mut world));
     assert_eq!(meta.phase, MatchPhase::Finished);
-    if world.round_over() {
-        for winner in world.round_winners() { meta.register_round_win(winner); }
-        meta.finish_round(world.placement());
-    }
+    assert_eq!(meta.profiles[0].total_kills, 1);
+    assert_eq!(meta.profiles[0].current_streak, 1);
+    assert_eq!(meta.profiles[0].score, meta.config.win_score);
+    assert!(!meta.settle_deathmatch_frame(&mut world));
+    assert!(!world.round_over());
     assert_eq!(meta.round_placements.len(), 1, "AUDIT_DEATHMATCH_DOUBLE_SETTLE: one match should have one terminal settlement");
 }
 
 #[test]
-#[ignore = "audit: three-player deathmatch can perform two settlements after the score target"]
 fn audit_three_player_deathmatch_terminal_settlement_once() {
     let config = MatchConfig { game_mode: 2, win_score: 1, gold_per_round: 3, ..Default::default() };
     let mut meta = MatchState::new(config, &[0, 1, 2], 8);
@@ -389,7 +388,7 @@ fn audit_three_player_deathmatch_terminal_settlement_once() {
     }
     assert!(!world.players[2].alive && !world.round_over(), "one death must leave two opposing players alive");
     assert!(world.take_kills().is_empty(), "environment death has no killer in this scenario");
-    // Represent earlier recorded damage; S001's area damage does not populate this matrix.
+    // Preserve earlier damage alongside the final hit.
     world.damage_matrix[0][1] = Fix64::from_num(10);
     // Set up a final attributed kill before the first victim's scheduled respawn.
     world.players[1].hp = Fix64::from_num(5);
@@ -399,35 +398,25 @@ fn audit_three_player_deathmatch_terminal_settlement_once() {
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(!world.players[1].alive && !world.players[2].alive && world.players[0].alive);
-    for (killer, victim) in world.take_kills() { meta.register_kill(killer); meta.register_death(victim); }
-    assert!(meta.profiles[0].score >= meta.config.win_score);
-    // Follow the client's current score-target branch, then its generic round-over branch.
     let damage = world.round_damage_of(0);
-    assert_eq!(damage, 10.0, "the earlier recorded damage must remain available");
-    for p in 0..world.players.len() {
-        meta.profiles[p].total_damage += world.round_damage_of(p as u32);
-    }
-    let placement = meta.final_ranking().into_iter().map(|(id, _)| id).collect();
-    meta.finish_round(placement);
+    assert_eq!(damage, 20.0, "includes the earlier hit and the final lethal hit");
+    let starting_gold = meta.profiles[0].gold;
+    assert!(meta.settle_deathmatch_frame(&mut world));
     assert_eq!(meta.phase, MatchPhase::Finished);
     assert_eq!(meta.profiles[0].total_damage, damage);
+    assert_eq!(meta.profiles[0].score, meta.config.win_score);
+    assert_eq!(meta.profiles[0].total_kills, 1);
+    assert_eq!(meta.profiles[0].gold, starting_gold + meta.config.kill_gold() + 3);
+    assert_eq!(meta.round_placements.len(), 1);
     let after_first = (meta.round_placements.len(), meta.profiles[0].gold, meta.profiles[0].score, meta.profiles[0].rounds_survived);
-    if world.round_over() {
-        for p in 0..world.players.len() {
-            let round_damage = world.round_damage_of(p as u32);
-            meta.register_damage_score(p as u32, round_damage);
-            meta.profiles[p].total_damage += round_damage;
-        }
-        for winner in world.round_winners() { meta.register_round_win(winner); }
-        meta.finish_round(world.placement());
-    }
-    assert_eq!(meta.profiles[0].total_damage, 2.0 * damage, "the same matrix is counted in both branches");
+    assert!(!meta.settle_deathmatch_frame(&mut world));
+    assert!(!world.round_over());
+    assert_eq!(meta.profiles[0].total_damage, damage, "terminal damage must be credited once");
     let after_both = (meta.round_placements.len(), meta.profiles[0].gold, meta.profiles[0].score, meta.profiles[0].rounds_survived);
     assert_eq!(after_both, after_first, "AUDIT_THREE_PLAYER_DM_DOUBLE_SETTLE: one match must not receive a second settlement");
 }
 
 #[test]
-#[ignore = "audit: a posthumous projectile kill can restart the dead shooter's streak"]
 fn audit_deathmatch_posthumous_kill_does_not_restart_dead_streak() {
     let mut world = World::new(3, 1001);
     world.configure_mode(2);
@@ -440,8 +429,9 @@ fn audit_deathmatch_posthumous_kill_does_not_restart_dead_streak() {
     world.players[2].pos = Vec2::new(Fix64::from_num(-450), Fix64::from_num(120));
     world.players[0].hp = Fix64::from_num(5);
     world.players[1].hp = Fix64::from_num(5);
-    let mut meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1, 2], 8);
+    let mut meta = MatchState::new(MatchConfig { game_mode: 2, gold_per_kill: 2, ..Default::default() }, &[0, 1, 2], 8);
     meta.enter_first_round();
+    let opening_gold = meta.profiles[0].gold;
     meta.profiles[0].current_streak = 3; // Pre-existing streak isolates its lifecycle.
     let dt = Fix64::from_num(1.0 / 60.0);
     world.step(vec![PlayerInput { cast: Some((SkillId::S000, Some(Vec2::new(Fix64::from_num(450), Fix64::ZERO)))), ..Default::default() }, PlayerInput::default(), PlayerInput::default()], dt);
@@ -453,11 +443,15 @@ fn audit_deathmatch_posthumous_kill_does_not_restart_dead_streak() {
     world.step(vec![PlayerInput::default(), PlayerInput::default(), PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() }], dt);
     let mut recorded = Vec::new();
     for _ in 0..120 {
-        for (killer, victim) in world.take_kills() {
-            recorded.push((killer, victim));
-            meta.register_kill(killer);
-            meta.register_death(victim);
-            if victim == 0 { assert_eq!(meta.profiles[0].current_streak, 0, "death clears A's pre-existing streak"); }
+        let kills = world.clone().take_kills();
+        recorded.extend_from_slice(&kills);
+        if kills.contains(&(0, 1)) {
+            world = game_core::world_ser::world_from_bytes(&world_to_bytes(&world))
+                .expect("a snapshot preserves the pending posthumous kill");
+        }
+        assert!(!meta.settle_deathmatch_frame(&mut world));
+        if kills.contains(&(2, 0)) {
+            assert_eq!(meta.profiles[0].current_streak, 0, "death clears A's pre-existing streak");
         }
         if !world.players[1].alive { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
@@ -465,11 +459,12 @@ fn audit_deathmatch_posthumous_kill_does_not_restart_dead_streak() {
     assert_eq!(recorded, vec![(2, 0), (0, 1)], "C must kill A before A's in-flight fireball kills B");
     assert!(!world.players[0].alive && !world.players[1].alive && world.players[2].alive);
     assert_eq!(meta.profiles[0].total_kills, 1, "posthumous kill is still recorded");
+    assert_eq!(meta.profiles[0].score, 1);
+    assert_eq!(meta.profiles[0].gold, opening_gold + 2);
     assert_eq!(meta.profiles[0].current_streak, 0, "AUDIT_POSTHUMOUS_STREAK: a dead shooter should not restart the streak before respawning");
 }
 
 #[test]
-#[ignore = "audit: revived players may remain in eliminated order"]
 fn audit_revived_player_appears_once_in_final_placement() {
     let mut world = World::new(3, 21);
     world.configure_mode(2);
@@ -495,10 +490,10 @@ fn audit_revived_player_appears_once_in_final_placement() {
         world.players[i].pos = Vec2::new(Fix64::from_num(if i == 0 { -1800 } else { 1800 }), Fix64::ZERO);
     }
     for _ in 0..600 {
-        if world.round_over() { break; }
+        if !world.players[0].alive && !world.players[2].alive { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
     }
-    assert!(world.round_over());
+    assert!(!world.players[0].alive && !world.players[2].alive);
     assert_eq!(world.round_winners(), vec![1]);
     let placement = world.placement();
     let mut sorted = placement.clone();
@@ -507,10 +502,10 @@ fn audit_revived_player_appears_once_in_final_placement() {
 }
 
 #[test]
-#[ignore = "audit: repeated deaths can exceed the snapshot decoder's elimination limit"]
 fn audit_deathmatch_repeated_deaths_snapshot_roundtrip() {
     let config = MatchConfig { game_mode: 2, ..Default::default() };
-    let meta = MatchState::new(config, &[0, 1, 2], 8);
+    let mut meta = MatchState::new(config, &[0, 1, 2], 8);
+    meta.enter_first_round();
     let mut world = World::new(3, 992);
     world.configure_mode(2);
     world.configure_shrink(1000.0, 90.0);
@@ -526,17 +521,14 @@ fn audit_deathmatch_repeated_deaths_snapshot_roundtrip() {
         for _ in 0..60 {
             if !world.players[1].alive { break; }
             world.step(vec![PlayerInput::default(); 3], dt);
+            assert!(!meta.settle_deathmatch_frame(&mut world));
         }
         assert!(!world.players[1].alive, "death {death} must occur");
         assert!(!world.round_over(), "the other two opposing players must remain alive");
-        assert_eq!(world.placement().len(), death + 2, "two survivors plus each recorded death");
+        assert_eq!(world.placement(), vec![0, 2, 1]);
         let bytes = pack_snapshot(&world_to_bytes(&world), &meta);
-        if death == 64 {
-            assert!(snapshot_from_bytes(&bytes).is_some(), "64 records must round-trip in this scenario");
-        }
-        if death == 65 {
-            assert!(snapshot_from_bytes(&bytes).is_some(), "AUDIT_DM_REPEATED_DEATH_SNAPSHOT: a world produced by normal death and respawn should remain decodable");
-        }
+        let (restored, _) = snapshot_from_bytes(&bytes).expect("repeated deaths must remain decodable");
+        assert_eq!(world_to_bytes(&restored), world_to_bytes(&world));
         for _ in 0..300 {
             if world.players[1].alive { break; }
             world.step(vec![PlayerInput::default(); 3], dt);
@@ -546,7 +538,6 @@ fn audit_deathmatch_repeated_deaths_snapshot_roundtrip() {
 }
 
 #[test]
-#[ignore = "audit: movement velocity before death can persist across deathmatch respawn"]
 fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
     let mut world = World::new(3, 993);
     world.configure_mode(2);
@@ -563,11 +554,17 @@ fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
     // Force a short environment death without manufacturing the velocity itself.
     world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
     world.players[1].hp = Fix64::from_num(0.1);
+    let queued_move = vec![PlayerInput::default(), PlayerInput {
+        queued: vec![game_core::player::Cmd::Move(Vec2::ZERO)],
+        ..Default::default()
+    }, PlayerInput::default()];
+    world.step(queued_move.clone(), dt);
     for _ in 0..30 {
         if !world.players[1].alive { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(!world.players[1].alive && !world.round_over());
+    assert!(world.players[1].cmd_empty(), "death cancels the previous life's queued movement");
     let death_velocity = world.players[1].cur_vel;
     assert!(death_velocity.length() > Fix64::from_num(10));
     let meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1, 2], 8);
@@ -576,12 +573,13 @@ fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
     assert_eq!(restored.players[1].cur_vel, death_velocity);
     for _ in 0..300 {
         if world.players[1].alive { break; }
-        world.step(vec![PlayerInput::default(); 3], dt);
-        restored.step(vec![PlayerInput::default(); 3], dt);
+        world.step(queued_move.clone(), dt);
+        restored.step(queued_move.clone(), dt);
     }
     assert!(world.players[1].alive && restored.players[1].alive);
     assert_eq!(world_to_bytes(&world), world_to_bytes(&restored));
-    assert_eq!(world.players[1].cur_vel, death_velocity, "velocity remains through death and respawn");
+    assert_eq!(world.players[1].cur_vel, Vec2::ZERO);
+    assert!(world.players[1].cmd_empty(), "commands sent while dead must not execute at respawn");
     let spawn = world.players[1].pos;
     let mut stopped = world.clone();
     stopped.players[1].cur_vel = Vec2::ZERO;
@@ -592,7 +590,6 @@ fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
 }
 
 #[test]
-#[ignore = "audit: S006 rewind can execute after death and restore old movement into a later respawn"]
 fn audit_deathmatch_death_cancels_pending_rewind() {
     let mut world = World::new(3, 994);
     world.configure_mode(2);
@@ -623,23 +620,20 @@ fn audit_deathmatch_death_cancels_pending_rewind() {
     }
     assert_eq!(world.players[1].cur_vel, Vec2::ZERO, "player stops normally before death");
     assert!(world.players[1].rewind.is_some(), "rewind must still be pending when player dies");
-    world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+    // Doom reaches the confirmed-death path, unlike lethal lava which triggers TimeShift.
+    world.players[1].doom = 10.0;
+    world.players[1].doom_remaining = dt;
     world.players[1].hp = Fix64::from_num(0.1);
     for _ in 0..30 {
         if !world.players[1].alive { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(!world.players[1].alive && !world.round_over());
-    for _ in 0..240 {
-        if world.players[1].rewind.is_none() { break; }
-        world.step(vec![PlayerInput::default(); 3], dt);
-    }
-    assert!(!world.players[1].alive, "rewind must trigger before the 4-second respawn in this scenario");
-    assert!(world.players[1].rewind.is_none());
-    assert!(world.players[1].hp > Fix64::ZERO, "rewind restores HP while the player remains dead");
-    assert_eq!(world.players[1].cur_vel, rewind.cur_vel, "rewind restores captured velocity while dead");
+    assert!(world.players[1].rewind.is_none(), "confirmed death cancels a pending rewind");
     for _ in 0..300 {
         if world.players[1].alive { break; }
+        assert_eq!(world.players[1].hp, Fix64::ZERO, "an old rewind must not restore a dead player's HP");
+        assert_eq!(world.players[1].cur_vel, Vec2::ZERO, "an old rewind must not restore velocity");
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(world.players[1].alive);
@@ -653,7 +647,6 @@ fn audit_deathmatch_death_cancels_pending_rewind() {
 }
 
 #[test]
-#[ignore = "audit: an interrupted S015 stream can resume firing after deathmatch respawn"]
 fn audit_deathmatch_respawn_does_not_resume_old_fire_stream() {
     let mut world = World::new(3, 995);
     world.configure_mode(2);
@@ -673,7 +666,7 @@ fn audit_deathmatch_respawn_does_not_resume_old_fire_stream() {
         if world.players[1].sweep.is_some() { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
     }
-    assert!(world.players[1].sweep.is_some(), "normal S015 cast must create the stream");
+    assert!(world.players[1].sweep.is_some_and(|s| s.remaining > 0), "normal S015 cast must create the stream");
     // Control death timing to land before the finite stream has finished.
     world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
     world.players[1].hp = Fix64::from_num(0.1);
@@ -682,25 +675,19 @@ fn audit_deathmatch_respawn_does_not_resume_old_fire_stream() {
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(!world.players[1].alive && !world.round_over());
-    let remaining = world.players[1].sweep.expect("stream must remain unfinished on death").remaining;
-    assert!(remaining > 0);
+    assert!(world.players[1].sweep.is_none(), "death cancels the unfired part of S015");
     for _ in 0..300 {
         if world.players[1].alive { break; }
         world.step(vec![PlayerInput::default(); 3], dt);
     }
     assert!(world.players[1].alive);
-    assert_eq!(world.players[1].sweep.unwrap().remaining, remaining, "dead player does not advance stream");
-    let mut control = world.clone();
-    control.players[1].sweep = None;
+    let owner_shots = |w: &World| w.projectiles.iter().filter(|p| p.owner == 1).count();
     for _ in 0..10 {
+        let old_shots = owner_shots(&world);
         world.step(vec![PlayerInput::default(); 3], dt);
-        control.step(vec![PlayerInput::default(); 3], dt);
+        assert!(owner_shots(&world) <= old_shots, "no new projectiles without a new cast");
     }
-    let remaining_after = world.players[1].sweep.map_or(0, |s| s.remaining);
-    assert!(remaining_after < remaining, "the old stream fires again with no new input");
-    assert!(world.projectiles.len() > control.projectiles.len(), "the old stream spawns projectiles after respawn");
-    assert_eq!(control.players[1].sweep, None);
-    assert_eq!(remaining_after, remaining, "AUDIT_S015_STREAM_AFTER_RESPAWN: the old firing sequence must not resume after death");
+    assert!(world.players[1].sweep.is_none(), "AUDIT_S015_STREAM_AFTER_RESPAWN: the old firing sequence must not resume after death");
 }
 
 #[test]
@@ -958,10 +945,10 @@ fn audit_original_deathmatch_respawn_delay() {
 }
 
 #[test]
-#[ignore = "audit: unattributed environment death is absent from the client's kill-event loop"]
 fn audit_environment_death_clears_deathmatch_streak() {
     let config = MatchConfig { game_mode: 2, ..Default::default() };
     let mut meta = MatchState::new(config, &[0, 1, 2], 8);
+    meta.enter_first_round();
     meta.profiles[1].current_streak = 3;
     meta.profiles[1].score = 3;
     let mut world = World::new(3, 21);
@@ -979,12 +966,14 @@ fn audit_environment_death_clears_deathmatch_streak() {
     }
     assert!(!world.players[1].alive);
     assert!(!world.round_over(), "two opposing players remain alive");
-    // Match the client's deathmatch loop: it processes only attributed kill pairs.
-    for (killer, victim) in world.take_kills() {
-        meta.register_kill(killer);
-        meta.register_death(victim);
-    }
+    let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
+    let (mut world, mut meta) = snapshot_from_bytes(&snapshot).expect("restore an unattributed death before settling");
+    assert!(!meta.settle_deathmatch_frame(&mut world));
     assert_eq!(meta.profiles[1].current_streak, 0, "AUDIT_UNATTRIBUTED_DEATH: death should reset the victim's streak");
+    assert_eq!(meta.profiles[1].score, 2);
+    assert!(!meta.settle_deathmatch_frame(&mut world));
+    assert_eq!(meta.profiles[1].score, 2, "one death is penalized once");
+    assert!(meta.profiles.iter().all(|p| p.total_kills == 0));
 }
 
 #[test]

@@ -64,6 +64,8 @@ pub const TAG_LEAVE: u8 = 22;
 /// 与 `TAG_PARTICIPANTS`（在线子集，供"已离开"标记）区分：此包是学习期就下发的**权威名单**，
 /// 各端据此维护 `steam_participants`（迁移选举/索引），不再靠大厅 roster 兜底。运行期包，不进 World。
 pub const TAG_PARTICIPANTS_ALL: u8 = 23;
+pub const TAG_SKILL_FINAL: u8 = 24;
+pub const TAG_SKILL_VERIFIED: u8 = 25;
 
 /// 一帧内各玩家的 `(玩家序号, 输入字节)`（已拷贝）。
 pub type FrameData = Vec<(u8, Vec<u8>)>;
@@ -88,6 +90,10 @@ pub enum Packet {
     /// client→host：上报本玩家最终配置快照（编码后的 `game_core::progress::PlayerConfig` 字节）。
     /// 学习阶段结束/就绪时发送。
     PlayerCfg { index: u8, round: u32, bytes: Vec<u8> },
+    /// Steam: the player's frozen configuration after the shopping deadline.
+    PlayerCfgFinal { index: u8, round: u32, bytes: Vec<u8> },
+    /// Steam: the player applied and checked the authoritative configuration for this round.
+    PlayerCfgVerified { index: u8, round: u32, digest: u64 },
     /// host→所有端：广播下一局所有玩家的完整配置快照（各端据此确定性初始化下一局）。
     /// `participants`=本局参与玩家的【原 index】有序列表（host=0 在首；new/本局 index = 在列表中的位置），
     /// 供各端把参与玩家收缩成连续 0..P-1 并知道自身 new index（不满员时对齐角色数量）。
@@ -184,15 +190,22 @@ impl Packet {
                 v.extend_from_slice(&seq.to_be_bytes());
                 v
             }
-            Packet::PlayerCfg { index, round, bytes } => {
+            Packet::PlayerCfg { index, round, bytes } | Packet::PlayerCfgFinal { index, round, bytes } => {
                 let mut v = Vec::with_capacity(1 + 1 + 2 + bytes.len());
-                v.push(TAG_SKILL);
+                v.push(if matches!(self, Packet::PlayerCfgFinal { .. }) { TAG_SKILL_FINAL } else { TAG_SKILL });
                 v.push(*index);
                 v.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                 v.extend_from_slice(bytes);
                 if *round != 0 {
                     v.extend_from_slice(&round.to_be_bytes());
                 }
+                v
+            }
+            Packet::PlayerCfgVerified { index, round, digest } => {
+                let mut v = Vec::with_capacity(14);
+                v.extend([TAG_SKILL_VERIFIED, *index]);
+                v.extend(round.to_be_bytes());
+                v.extend(digest.to_be_bytes());
                 v
             }
             Packet::PlayerCfgAll { round, entries, participants } => {
@@ -365,7 +378,7 @@ impl Packet {
             TAG_REQ_FRAME if buf.len() >= 9 => {
                 Some(Packet::ReqFrame { seq: u64::from_be_bytes(buf[1..9].try_into().ok()?) })
             }
-            TAG_SKILL if buf.len() >= 4 => {
+            TAG_SKILL | TAG_SKILL_FINAL if buf.len() >= 4 => {
                 let index = buf[1];
                 let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
                 let end = 4usize + len;
@@ -373,8 +386,18 @@ impl Packet {
                     return None;
                 }
                 let round = cfg_round(&buf[end..])?;
-                Some(Packet::PlayerCfg { index, round, bytes: buf[4..end].to_vec() })
+                let bytes = buf[4..end].to_vec();
+                if buf[0] == TAG_SKILL_FINAL {
+                    Some(Packet::PlayerCfgFinal { index, round, bytes })
+                } else {
+                    Some(Packet::PlayerCfg { index, round, bytes })
+                }
             }
+            TAG_SKILL_VERIFIED if buf.len() == 14 => Some(Packet::PlayerCfgVerified {
+                index: buf[1],
+                round: u32::from_be_bytes(buf[2..6].try_into().ok()?),
+                digest: u64::from_be_bytes(buf[6..14].try_into().ok()?),
+            }),
             TAG_SKILL_ALL if buf.len() >= 3 => {
                 // 顺序：participants(count u16 + 逐 u8)，再 entries。
                 let pcount = u16::from_be_bytes([buf[1], buf[2]]) as usize;

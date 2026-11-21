@@ -135,4 +135,31 @@ pub fn version() -> &'static str {
 // v78 keeps lightning's direction anchored to the caster center.
 // v79 stops lightning at a neutral pillar and applies mastery splash at impact.
 // v80 reflects lightning at the shield surface and transfers the reflected ray's owner.
-pub const PROTOCOL_VERSION: u32 = 80;
+// v81 preserves twin projectile pairing and resolves physical interceptions.
+// v82: Steam shop cutoff commits and verifies loadouts before battle.
+// v83 settles deathmatch scores at the same simulation frame on every peer.
+// v84 preserves ordered deathmatch events in snapshots and clears placement on respawn.
+// v85 prevents confirmed deaths and respawns from carrying over movement and in-progress casts.
+// v86 applies armed TimeShift on lethal damage and scales its delay with duration modifiers.
+// v87 keeps both Windwalk forms and the charge contact window aligned with scaled buffs.
+// v88 persists separate Windwalk buffs and renews both at the capped parry deadline.
+// v89 preserves Windwalk B when starting Phoenix, consumes the combo on launch, and skips a zero-distance impulse.
+// v90 uses combined velocity and fixed-point arithmetic for Phoenix steering and projectile stats.
+// v91 persists Phoenix hit marks and applies their cast tension and knockback.
+// v92 credits lightning-detonated fireballs to their owner and restores the radial knockback.
+// v93 preserves twin endpoints when they intercept lightning.
+// v94 resolves a flying fireball's earliest contact with a player, shield or pillar.
+// v95 sweeps eligible fireball pairs and consumes intercepted projectiles only once.
+// v96 grows magma boulders on missile contact and resolves boulder clashes once.
+// v97 sweeps fireballs relative to continuous player motion within the projectile lifetime.
+// v98 orders straight fireball interceptions against their first world contacts.
+// v99 revalidates straight fireball contacts after earlier impacts break a pillar.
+// v100 sweeps the remaining live segment of a straight fireball after shield reflection.
+// v101 uses the reflected fireball owner's mastery and skill level for lightning interactions.
+// v102 queues a fireball's mastery blast on missile interception.
+// v103 applies CarrySelf to enemy fireballs before the default missile impact.
+// v104 adds CarrySelf contacts with twin endpoints and magma boulders.
+// v105 reflects CarrySelf at shield surfaces while retaining its original caster.
+// v106 uses the defender's body radius for reflected projectiles and lightning.
+// v107 propagates the match-assigned teams into World before round setup.
+pub const PROTOCOL_VERSION: u32 = 107;

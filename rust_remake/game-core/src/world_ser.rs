@@ -7,7 +7,7 @@ use crate::fix::{Fix64, Vec2};
 use crate::meta::MatchState;
 use crate::player::{Buff, BuffKind, Cmd, Control, Kick, Player, SweepState, MAX_CMDS};
 use crate::skill::{CastPhase, Caster, SkillId};
-use crate::world::{Obstacle, ProjClass, Projectile, ProjectileKind, ScatterKind, World};
+use crate::world::{DeathmatchDeath, Obstacle, ProjClass, Projectile, ProjectileKind, ScatterKind, World};
 
 fn wf64(o: &mut Vec<u8>, v: f64) {
     o.extend_from_slice(&v.to_bits().to_be_bytes());
@@ -238,6 +238,11 @@ fn encode_buff(o: &mut Vec<u8>, b: &Buff) {
             wu8(o, 19);
             wf64(o, v);
         }
+        BuffKind::WindwalkStealth => wu8(o, 20),
+        BuffKind::WindwalkSpeed(v) => {
+            wu8(o, 21);
+            wf64(o, v);
+        }
     }
     wfix(o, b.remaining);
 }
@@ -262,6 +267,8 @@ fn decode_buff(b: &[u8], p: &mut usize) -> Option<Buff> {
         14 => BuffKind::Haste,
         18 => BuffKind::FireStaffWindow,
         19 => BuffKind::FlatSpeed(f64::from_bits(u64at(b, p)?)),
+        20 => BuffKind::WindwalkStealth,
+        21 => BuffKind::WindwalkSpeed(f64::from_bits(u64at(b, p)?)),
         _ => return None,
     };
     let remaining = fixat(b, p)?;
@@ -475,6 +482,11 @@ fn encode_player(o: &mut Vec<u8>, p: &Player) {
     wf64(o, p.lava_taken_mult);
     wf64(o, p.role_kb_mult);
     wf64(o, p.role_regen_mult);
+    wu32(o, p.phoenix_marks.len() as u32);
+    for mark in &p.phoenix_marks {
+        wfix(o, mark.amount);
+        wfix(o, mark.expires_at);
+    }
 }
 
 fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
@@ -656,6 +668,17 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
     let lava_taken_mult = f64::from_bits(u64at(b, p)?);
     let role_kb_mult = f64::from_bits(u64at(b, p)?);
     let role_regen_mult = f64::from_bits(u64at(b, p)?);
+    let mark_count = u32at(b, p)? as usize;
+    if mark_count > b.len().saturating_sub(*p) / 16 {
+        return None;
+    }
+    let mut phoenix_marks = Vec::with_capacity(mark_count);
+    for _ in 0..mark_count {
+        phoenix_marks.push(crate::player::PhoenixMark {
+            amount: fixat(b, p)?,
+            expires_at: fixat(b, p)?,
+        });
+    }
 
     let mut pl = Player::new(id, Vec2::ZERO, Fix64::ONE);
     pl.id = id;
@@ -721,6 +744,7 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
     pl.lava_taken_mult = lava_taken_mult;
     pl.role_kb_mult = role_kb_mult;
     pl.role_regen_mult = role_regen_mult;
+    pl.phoenix_marks = phoenix_marks;
     Some(pl)
 }
 
@@ -809,7 +833,7 @@ fn encode_projectile(o: &mut Vec<u8>, pr: &Projectile) {
             wfix(o, *lateral);
             wvec(o, *forward_dir);
             wfix(o, *out_dist);
-            wu8(o, match on_hit { crate::skill::W098bOnHit::Ki => 0, crate::skill::W098bOnHit::Cripple => 1, crate::skill::W098bOnHit::ChainPull => 2, crate::skill::W098bOnHit::Scorched => 3, crate::skill::W098bOnHit::DrainSlow => 4, crate::skill::W098bOnHit::Weaken => 5, crate::skill::W098bOnHit::Recharge => 6, crate::skill::W098bOnHit::RedChain => 7, crate::skill::W098bOnHit::Silence => 8, crate::skill::W098bOnHit::SwapTarget => 9, crate::skill::W098bOnHit::CarrySelf => 10, crate::skill::W098bOnHit::DrainOrb => 11, crate::skill::W098bOnHit::SoulReturn => 12, crate::skill::W098bOnHit::StarField => 13, crate::skill::W098bOnHit::TwinSilence => 14 });
+            wu8(o, match on_hit { crate::skill::W098bOnHit::Ki => 0, crate::skill::W098bOnHit::Cripple => 1, crate::skill::W098bOnHit::ChainPull => 2, crate::skill::W098bOnHit::Scorched => 3, crate::skill::W098bOnHit::DrainSlow => 4, crate::skill::W098bOnHit::Weaken => 5, crate::skill::W098bOnHit::Recharge => 6, crate::skill::W098bOnHit::RedChain => 7, crate::skill::W098bOnHit::Silence => 8, crate::skill::W098bOnHit::SwapTarget => 9, crate::skill::W098bOnHit::CarrySelf => 10, crate::skill::W098bOnHit::DrainOrb => 11, crate::skill::W098bOnHit::SoulReturn => 12, crate::skill::W098bOnHit::StarField => 13, crate::skill::W098bOnHit::TwinSilence => 14, crate::skill::W098bOnHit::Phoenix => 15 });
             wfix(o, *debuff_dur);
             wu8(o, *burst);
             wfix(o, *emit_cooldown);
@@ -934,6 +958,7 @@ fn decode_projectile(b: &[u8], p: &mut usize) -> Option<Projectile> {
         12 => crate::skill::W098bOnHit::SoulReturn,
         13 => crate::skill::W098bOnHit::StarField,
         14 => crate::skill::W098bOnHit::TwinSilence,
+        15 => crate::skill::W098bOnHit::Phoenix,
                 _ => return None,
             };
             let debuff_dur = fixat(b, p)?;
@@ -1074,6 +1099,17 @@ pub fn world_to_bytes(w: &World) -> Vec<u8> {
         wu32(&mut o, *k);
         wu32(&mut o, *v);
     }
+    wu32(&mut o, w.deathmatch_deaths.len() as u32);
+    for death in &w.deathmatch_deaths {
+        wu32(&mut o, death.victim);
+        match death.killer {
+            Some((id, alive)) => {
+                wu8(&mut o, if alive { 2 } else { 1 });
+                wu32(&mut o, id);
+            }
+            None => wu8(&mut o, 0),
+        }
+    }
     // 缩圈倒计时 + 下轮角色（U5 同步修复）：这三个字段此前**从未编码**，解码端只能填
     // 硬编码默认值（10.0 / None / 空），于是每次快照 round-trip 后本端的缩圈节奏与
     // 化身/国王分配都被重置 → 与另一端永久分叉（Steam 双机不同步的根因）。
@@ -1186,6 +1222,26 @@ pub fn world_from_bytes(b: &[u8]) -> Option<World> {
         }
         kills_this_round.push((k, v));
     }
+    let death_count = count_at(b, &mut p, MAX_DECODE_KILLS)?;
+    let mut deathmatch_deaths = Vec::with_capacity(death_count);
+    for _ in 0..death_count {
+        let victim = u32at(b, &mut p)?;
+        if victim as usize >= np {
+            return None;
+        }
+        let killer = match u8at(b, &mut p)? {
+            0 => None,
+            status @ (1 | 2) => {
+                let id = u32at(b, &mut p)?;
+                if id as usize >= np {
+                    return None;
+                }
+                Some((id, status == 2))
+            }
+            _ => return None,
+        };
+        deathmatch_deaths.push(DeathmatchDeath { victim, killer });
+    }
     // 缩圈倒计时 + 下轮角色（U5 同步修复；顺序必须与 `world_to_bytes` 一致）。
     // 化身/国王 id 与 eliminated/kills 同样作为玩家下标使用，越界一律拒绝（D2 下界防护）。
     let shrink_timer = fixat(b, &mut p)?;
@@ -1218,7 +1274,7 @@ pub fn world_from_bytes(b: &[u8]) -> Option<World> {
     let lava_damage_mult = fixat(b, &mut p)?;
     let pillar_mode = u8at(b, &mut p)?;
     let ice_mode = u8at(b, &mut p)?;
-    Some(World { players, arena_radius, base_regen, shrink_delay_secs, shrink_total_secs, shrink_ref_radius, damage_mult, knockback_mult, lava_damage_mult, pillar_mode, ice_mode, sandbox, round_seed, obstacles, projectiles, eliminated_order, kills_this_round, round_number, damage_matrix, avatar_score, time, lightning_visual, mode, avatar, kings, f_override, round_forced, pending_avatar, pending_kings, shrink_timer, ice, combat_events: Vec::new() })
+    Some(World { players, arena_radius, base_regen, shrink_delay_secs, shrink_total_secs, shrink_ref_radius, damage_mult, knockback_mult, lava_damage_mult, pillar_mode, ice_mode, sandbox, round_seed, obstacles, projectiles, eliminated_order, kills_this_round, deathmatch_deaths, round_number, damage_matrix, avatar_score, time, lightning_visual, mode, avatar, kings, f_override, round_forced, pending_avatar, pending_kings, shrink_timer, ice, combat_events: Vec::new() })
 }
 
 /// 序列化用的便捷接口：`World::to_bytes` / `from_bytes`（依赖本模块）。

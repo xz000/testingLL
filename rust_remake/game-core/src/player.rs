@@ -48,6 +48,12 @@ pub const DECEL: f64 = Balance::default().decel;
 /// 每位玩家可同时叠加的 buff 数量上限。
 pub const MAX_BUFFS: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhoenixMark {
+    pub amount: Fix64,
+    pub expires_at: Fix64,
+}
+
 /// 每个玩家拥有的技能槽数量（= 全技能上限，用于等级数组宽度）。
 const SKILL_SLOTS: usize = crate::MAX_SKILL_SLOTS;
 
@@ -163,6 +169,9 @@ pub enum BuffKind {
     /// S021 队友 +60。与 [`BuffKind::Speed`]（**倍率**）与 [`BuffKind::SpeedSteal`]（平面但有符号、
     /// 可叠加语义）区分——此变体直接平加到 [`Player::base_speed`] 的 `flat` 项（不受倍率/物品缩放）。
     FlatSpeed(f64),
+    /// S010 隐身与移速独立于其他技能的同类效果，由同一个风步时限控制。
+    WindwalkStealth,
+    WindwalkSpeed(f64),
 }
 
 impl Buff {
@@ -251,6 +260,7 @@ pub struct Player {
     pub kb_vel: Vec2,
     /// 统一 buff 槽（加速 / 护盾 / 隐身 / 束缚 / 疾跑等）。
     pub buffs: [Buff; MAX_BUFFS],
+    pub(crate) phoenix_marks: Vec<PhoenixMark>,
     /// 098c `AC` **逐技能槽沉默**剩余时长（索引 = `SkillTree::index`）：>0 则该树技能不可施放。
     /// 时长 = `攻方S017等级 − 受害该树等级` 推导（详见 `world.rs` 双生弹线段处理）。
     pub silenced_trees: [Fix64; crate::skill::SkillTree::COUNT],
@@ -389,6 +399,7 @@ impl Player {
             cur_vel: Vec2::ZERO,
             kb_vel: Vec2::ZERO,
             buffs: [Buff::new(BuffKind::Speed(1.0), 0.0); MAX_BUFFS],
+            phoenix_marks: Vec::new(),
             silenced_trees: [Fix64::ZERO; crate::skill::SkillTree::COUNT],
             shadow_anchor: None,
             shadow_window: Fix64::ZERO,
@@ -527,6 +538,7 @@ impl Player {
 
     /// 清空全部 buff。
     pub fn clear_buffs(&mut self) {
+        self.phoenix_marks.clear();
         for slot in self.buffs.iter_mut() {
             *slot = Buff::new(BuffKind::Speed(1.0), 0.0);
         }
@@ -534,10 +546,18 @@ impl Player {
 
     /// 清除全部**减益** buff（098c S006 时光回溯 tooltip「Dispels link and negative buffs」）。
     pub fn clear_debuffs(&mut self) {
+        self.phoenix_marks.clear();
         for slot in self.buffs.iter_mut() {
             if slot.remaining > Fix64::ZERO && slot.kind.is_debuff() {
                 slot.remaining = Fix64::ZERO;
             }
+        }
+    }
+
+    pub(crate) fn apply_phoenix_cast_tension(&mut self) {
+        if !self.phoenix_marks.is_empty() {
+            let extra: Fix64 = self.phoenix_marks.iter().map(|mark| mark.amount).sum();
+            self.mana += extra.to_num::<f64>();
         }
     }
 
@@ -576,7 +596,15 @@ impl Player {
 
     /// 是否隐身。
     pub fn stealth(&self) -> bool {
-        self.has_buff(BuffKind::Stealth)
+        self.has_buff(BuffKind::Stealth) || self.has_buff(BuffKind::WindwalkStealth)
+    }
+
+    /// 用已计算的风步时限替换两个增益，招架封顶时也允许缩短剩余时间。
+    pub(crate) fn set_windwalk_buffs(&mut self, speed: f64) {
+        self.remove_buff(BuffKind::WindwalkStealth);
+        self.remove_buff(BuffKind::WindwalkSpeed(0.0));
+        self.add_buff_fix(BuffKind::WindwalkStealth, self.windwalk_state);
+        self.add_buff_fix(BuffKind::WindwalkSpeed(speed), self.windwalk_state);
     }
 
     /// 结束疾风步/风步状态（S010 A 冲锋 / B 隐身）：清隐身、风步计时、冲锋标志、
@@ -586,9 +614,7 @@ impl Player {
     /// 计时回调 `AA` 到期。`handle_casts`/`step_command_queue` 在施法**成功**时调用
     /// 本方法；若施放的正是疾风步/冲锋本身，其效果结算时会重新挂上，等于刷新。
     ///
-    /// 仅当确实处于风步/冲锋（`windwalk_state>0` 或 `charging`）时才清 `Speed`，
-    /// 避免误删其它技能（如 S007 急行）给的移速 buff；非风步来源的 `Stealth`
-    /// （冲刺斩 / 潜行踢 / 长期隐身）不受影响。
+    /// 风步使用专属增益，提前结束时保留其他技能的移速和隐身。
     pub fn end_windwalk(&mut self) {
         if self.windwalk_state <= Fix64::ZERO && !self.charging {
             return;
@@ -597,8 +623,15 @@ impl Player {
         self.charging = false;
         self.parry_ready = false;
         self.parry_cd = Fix64::ZERO;
-        self.remove_buff(BuffKind::Stealth);
-        self.remove_buff(BuffKind::Speed(0.0));
+        self.remove_buff(BuffKind::WindwalkStealth);
+        self.remove_buff(BuffKind::WindwalkSpeed(0.0));
+    }
+
+    pub(crate) fn end_windwalk_for_cast(&mut self, skill: crate::skill::SkillId) {
+        // 098c uC/WB 保留风步 B（Fr）；风步 A（fr）仍按原有施法规则结束。
+        if skill != crate::skill::SkillId::S012 || !self.form_of(skill) || self.charging {
+            self.end_windwalk();
+        }
     }
 
     /// 是否被束缚（不能施法）。
@@ -717,7 +750,7 @@ impl Player {
             .iter()
             .filter(|b| b.remaining > Fix64::ZERO)
             .map(|b| match b.kind {
-                BuffKind::FlatSpeed(v) => v,
+                BuffKind::FlatSpeed(v) | BuffKind::WindwalkSpeed(v) => v,
                 _ => 0.0,
             })
             .sum();
@@ -964,6 +997,7 @@ impl Player {
     /// 进 `meta.profiles`、不回灌世界；且 `reset_round`/`reset_state` 都保留它们，
     /// 于是第二局起两端 `state_hash` 不一致（desync）。
     pub fn apply_profile_sync(&mut self, profile: &crate::meta::PlayerProfile) {
+        self.team = profile.team;
         for i in 0..self.skill_levels.len().min(profile.skill_levels.len()) {
             self.skill_levels[i] = profile.skill_levels[i];
         }
@@ -1239,11 +1273,10 @@ mod tests {
 
     #[test]
     fn charge_grants_stealth_like_windwalk() {
-        // 疾风步·冲锋（S010 A 形态，W098bUtilKind::Charge）：098c RB 两形态都挂隐身，
-        // 对齐 world.rs Charge 分支加的 BuffKind::Stealth。
+        // 疾风步·冲锋（S010 A 形态）：098c RB 也挂隐身。
         let mut p = Player::new(0, Vec2::ZERO, Fix64::ONE);
-        p.add_buff(BuffKind::Stealth, 3.1);
-        p.add_buff(BuffKind::Speed(200.0), 3.1);
+        p.windwalk_state = Fix64::from_num(3.1);
+        p.set_windwalk_buffs(200.0);
         assert!(p.stealth());
         let dt = Fix64::from_num(0.1);
         for _ in 0..10 {

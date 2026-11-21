@@ -148,6 +148,8 @@ const HOST_DROP_TICKS: u32 = 180;
 /// host 配置同步的稳定等待帧数：`all_cfgs` 满足后再等这么多帧（期间继续收最新配置），
 /// 避免上一局在途旧包让 `all_cfgs` 提前满足、广播旧配置（修复局间绑定被清空的竞态）。
 const HOST_CFG_SETTLE_TICKS: u32 = 15;
+#[cfg(feature = "steam")]
+const STEAM_SHOP_TRANSITION_SECS: f64 = 3.0;
 /// host：每隔多少帧保存一次世界快照（供重连）。约 0.5 秒。
 const SNAPSHOT_EVERY: u64 = 30;
 /// host（Steam）：每隔多少帧 **广播** 一次快照给各 client（供主机迁移/接管）。
@@ -212,16 +214,15 @@ fn should_step_more(accumulator: f64, pending_len: usize, steps_done: usize) -> 
 }
 /// 单机开局配置超时：等这么久没按开始就用默认配置自动开始第一轮（避免窗口没焦点/按键收不到导致卡死）。
 const PRE_GAME_TIMEOUT_SECS: f64 = 60.0;
-/// Fix2：配置同步（Steam `ClientWait`）期间**判活豁免**的时长上限（秒）。
-/// 同步正常几秒内完成 → 计时器保持新鲜（避免“同步完立刻误判 host 静默”）；
-/// 超过它仍未完成 → 停止豁免，让正常 3s 静默 → 迁移探测兜底。
+/// 配置同步开始后的判活宽限，随后按实际收到的房主消息判活。
 #[cfg(feature = "steam")]
 const CFG_SYNC_LIVENESS_GRACE_SECS: f64 = 10.0;
-/// Fix2：配置同步（Steam `ClientWait`）硬超时（秒）。
-/// `recv_cfg_all` 只认 `PlayerCfgAll`、会丢弃 `Leave`/`PauseState` 等包 → 必须自己兜底，
-/// 否则会无限卡在 ClientWait（真机曾卡过 ~40s）；超时即视为 host 可能已不在 → 进迁移探测。
+/// 房主分别限制提交阶段和核对阶段的等待时间。
 #[cfg(feature = "steam")]
-const CLIENT_CFG_WAIT_TIMEOUT_SECS: f64 = 15.0;
+const STEAM_SHOP_HOST_STAGE_TIMEOUT_SECS: f64 = 15.0;
+/// 客户端要给房主两段超时及开战过渡留出完整时间。
+#[cfg(feature = "steam")]
+const STEAM_SHOP_CLIENT_WAIT_SECS: f64 = 2.0 * STEAM_SHOP_HOST_STAGE_TIMEOUT_SECS + STEAM_SHOP_TRANSITION_SECS;
 /// Steamworks 应用 AppID —— 由 `appid.rs` 按 **feature** 决定（正式版 908660 / demo 1042120）。
 /// 曾经在这里写死 908660；demo 版必须换 AppID，否则会以正式版身份初始化（云/工坊/统计全作用到正式版上）。
 #[cfg(feature = "steam")]
@@ -450,8 +451,13 @@ fn uses_steam_ffa_boundary(steam_active: bool, world: &World, meta: &MatchState)
 }
 
 #[cfg(feature = "steam")]
+fn is_steam_ffa_terminal_frame(world: &World, meta: &MatchState) -> bool {
+    uses_steam_ffa_boundary(true, world, meta) && meta.phase == MatchPhase::Fighting && world.round_over()
+}
+
+#[cfg(feature = "steam")]
 fn settle_steam_ffa_frame(world: &mut World, meta: &mut MatchState, seq: u64) -> bool {
-    if !uses_steam_ffa_boundary(true, world, meta) || meta.phase != MatchPhase::Fighting || !world.round_over() {
+    if !is_steam_ffa_terminal_frame(world, meta) {
         return false;
     }
     let round = meta.round;
@@ -532,6 +538,33 @@ enum NetCfgSync {
     HostGather,
     /// client：已上传配置，正在等 host 广播 PlayerCfgAll。
     ClientWait,
+    #[cfg(feature = "steam")]
+    HostVerify(f64),
+    #[cfg(feature = "steam")]
+    ClientVerify(u64),
+}
+
+#[cfg(any(feature = "steam", test))]
+fn shop_configs_match(meta: &MatchState, entries: &[(u8, Vec<u8>)]) -> bool {
+    use game_core::progress::PlayerConfig;
+    let mut seen = [false; 256];
+    entries.len() == meta.profiles.len() && entries.iter().all(|(index, bytes)| {
+        if std::mem::replace(&mut seen[usize::from(*index)], true) { return false; }
+        let Some(profile) = meta.profiles.iter().find(|p| p.player_id == u32::from(*index)) else { return false; };
+        PlayerConfig::decode(bytes).is_some_and(|cfg| cfg == PlayerConfig::from_profile(profile))
+    })
+}
+
+#[cfg(any(feature = "steam", test))]
+fn assign_steam_shop_teams(meta: &MatchState, entries: &mut [(u8, Vec<u8>)]) {
+    for (slot, bytes) in entries {
+        if let Some(profile) = meta.profiles.iter().find(|p| p.player_id == u32::from(*slot)) {
+            if let Some(mut config) = game_core::progress::PlayerConfig::decode(bytes) {
+                config.team = profile.team;
+                *bytes = config.encode();
+            }
+        }
+    }
 }
 
 /// 顶层应用状态（主菜单 / 各对战模式）。命令行可直通某模式，也可进主菜单选择。
@@ -2857,6 +2890,24 @@ impl Game {
         settle_round(&mut self.world, &mut self.meta);
     }
 
+    #[cfg(feature = "steam")]
+    fn finish_steam_battle_frame(&mut self, seq: u64, deathmatch_finished: bool) -> bool {
+        if deathmatch_finished {
+            logging::log(&format!(
+                "[round] steam_deathmatch_finished terminal_seq={seq} scores={:?}",
+                self.meta.profiles.iter().map(|p| (p.player_id, p.score)).collect::<Vec<_>>()
+            ));
+            return true;
+        }
+        if !is_steam_ffa_terminal_frame(&self.world, &self.meta) {
+            return false;
+        }
+        // Capture the terminal battle frame before settlement switches to Learning or Finished.
+        // The next draw advances the presentation clock and sees the already sampled health and deaths.
+        self.update_presentation(0.0);
+        settle_steam_ffa_frame(&mut self.world, &mut self.meta, seq)
+    }
+
     /// 进入下一局前：把玩家的技能等级从档案同步到世界，并重置世界。
     fn teardown_round_end(&mut self) {
         // 诊断：同步前本端 profiles 技能等级（局间技能同步关键）。
@@ -2872,6 +2923,12 @@ impl Game {
         eprintln!("[teardown] world post: {:?}", self.world.players.iter().enumerate().map(|(i, p)| (i as u32, p.skill_levels.to_vec())).collect::<Vec<_>>());
         self.world.round_number = self.meta.round; // 岩浆随回合成长（098c，D9）
         self.world.reset_round();
+        if uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+            && self.world.round_number != self.present_round
+        {
+            // Start the next round's sampling before a fast client can apply frames without a draw.
+            self.reseed_round_presentation();
+        }
         if self.app == AppState::Solo {
             apply_training_settings(&mut self.world, &self.local_settings);
         }
@@ -2936,6 +2993,7 @@ impl Game {
             &(0..p.max(1)).map(|i| i as u32).collect::<Vec<u32>>(),
             8,
         );
+        self.reseed_presentation();
         eprintln!("[steam] staged world for {p} participant player(s)");
     }
 
@@ -4166,8 +4224,8 @@ impl Game {
                     &i18n::tf(
                         "模式：{mode}（{align}）",
                         &[
-                            ("mode", i18n::t(game_core::meta::MatchState::mode_name(self.match_mode)).to_string()),
-                            ("align", i18n::t(if self.match_teams >= 2 { "两队" } else { "FFA" }).to_string()),
+                            ("mode", i18n::t(game_core::meta::MatchState::mode_name(self.meta.config.game_mode)).to_string()),
+                            ("align", i18n::t(if self.meta.config.team_count >= 2 { "两队" } else { "FFA" }).to_string()),
                         ],
                     ),
                     16.0, Color::from_rgb(170, 200, 255), hud_x, 44.0,
@@ -5615,7 +5673,11 @@ impl Game {
     fn draw_meta_overlay(&mut self, canvas: &mut Canvas, ctx: &Context) -> GameResult {
         let (sw, sh) = ui::view_size(ctx);
 
-        match self.meta.phase {
+        #[cfg(feature = "steam")]
+        let shop_transition = self.steam_active() && self.net_cfg != NetCfgSync::Idle;
+        #[cfg(not(feature = "steam"))]
+        let shop_transition = false;
+        match if shop_transition { MatchPhase::Learning } else { self.meta.phase } {
             MatchPhase::Fighting => {
                 // 延迟指示（Steam 联机才有 ping；没测出来显示“--”）。
                 #[cfg(feature = "steam")]
@@ -5809,7 +5871,9 @@ impl Game {
                 self.learn_hitboxes.clear();
 
                 // 标题 + 剩余时间（右上）
-                let title = if self.meta.is_first_config() {
+                let title = if shop_transition {
+                    i18n::t("购物已截止").to_string()
+                } else if self.meta.is_first_config() {
                     i18n::t("开局配置").to_string()
                 } else {
                     i18n::tf(
@@ -5819,7 +5883,21 @@ impl Game {
                 };
                 ui::text_center(canvas, ctx, &title, 32.0, ui::theme::accent(), sw / 2.0, sh * 0.055)?;
                 // 单机试验场不计时 → 不显示倒计时，改提示手动开始方式。
-                let learn_note = if self.world.sandbox {
+                #[cfg(feature = "steam")]
+                let transition_note = || {
+                    let now = ctx.time.time_since_start().as_secs_f64();
+                    let remaining = STEAM_SHOP_TRANSITION_SECS - (now - self.steam_cfg_wait_since);
+                    if self.steam_cfg_wait_since > 0.0 && remaining > 0.0 {
+                        i18n::tf("{secs}s 后开战", &[("secs", format!("{:.0}", remaining.ceil()))])
+                    } else {
+                        i18n::t("等待配置同步…").to_string()
+                    }
+                };
+                #[cfg(not(feature = "steam"))]
+                let transition_note = String::new;
+                let learn_note = if shop_transition {
+                    transition_note()
+                } else if self.world.sandbox {
                     i18n::t("自由配置 · 空格 / 回车 开始").to_string()
                 } else {
                     i18n::tf("剩余 {secs}s", &[("secs", format!("{:.0}", self.meta.learn_remaining.max(0.0)))])
@@ -6516,29 +6594,11 @@ impl Game {
         }
         // 新一局（reset_round）：清表现并重新采样，避免把“复活回血/重生”误报成治疗/击杀。
         if self.world.round_number != self.present_round {
-            self.present_round = self.world.round_number;
-            self.present_prev_hp = self.world.players.iter().map(|p| p.hp.to_num::<f32>()).collect();
-            self.present_dmg_accum = vec![0.0; self.world.players.len()];
-            self.present_prev_alive = self.world.players.iter().map(|p| p.alive).collect();
-            // 新一场（回到第 1 局）：重置胜利标记，使下一场终局能再播；跨局清空多重击杀窗口。
-            if self.world.round_number <= 1 {
-                self.present_victory_played = false;
-                self.present_match_started = false;
-                self.present_total_rounds = 0;
-            }
-            self.present_last_kill_at = vec![-1e9; self.world.players.len()];
-            self.present_multikill = vec![0; self.world.players.len()];
-            self.present_prev_oob = vec![false; self.world.players.len()];
-            self.present_max_hit = 0.0;
-            self.float_texts.clear();
-            self.fx.clear();
-            self.present_ready_pulse = [0.0; 8];
-            self.present_slot_ready = [true; 8];
-            self.present_slot_bound = [None; 8];
-            self.present_cast = None;
+            self.reseed_round_presentation();
             return;
         }
-        let in_fight = self.meta.phase == game_core::meta::MatchPhase::Fighting;
+        let in_fight = self.meta.phase == MatchPhase::Fighting
+            && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle);
         if !in_fight {
             // 非对局阶段只同步采样（进对局第一帧不误报）。
             for i in 0..n {
@@ -6897,6 +6957,29 @@ impl Game {
                 *slot = oob;
             }
         }
+    }
+
+    fn reseed_round_presentation(&mut self) {
+        self.present_round = self.world.round_number;
+        self.present_prev_hp = self.world.players.iter().map(|p| p.hp.to_num::<f32>()).collect();
+        self.present_dmg_accum = vec![0.0; self.world.players.len()];
+        self.present_prev_alive = self.world.players.iter().map(|p| p.alive).collect();
+        // 新一场（回到第 1 局）：重置胜利标记，使下一场终局能再播；跨局清空多重击杀窗口。
+        if self.world.round_number <= 1 {
+            self.present_victory_played = false;
+            self.present_match_started = false;
+            self.present_total_rounds = 0;
+        }
+        self.present_last_kill_at = vec![-1e9; self.world.players.len()];
+        self.present_multikill = vec![0; self.world.players.len()];
+        self.present_prev_oob = vec![false; self.world.players.len()];
+        self.present_max_hit = 0.0;
+        self.float_texts.clear();
+        self.fx.clear();
+        self.present_ready_pulse = [0.0; 8];
+        self.present_slot_ready = [true; 8];
+        self.present_slot_bound = [None; 8];
+        self.present_cast = None;
     }
 
     /// 采样数组按当前世界重建（人数/轮号），并清空本场首杀标记。
@@ -7754,6 +7837,11 @@ impl event::EventHandler for Game {
                         };
                         eprintln!("[meta] round {} learning done -> {} (config sync)", self.meta.round, if client_side { "ClientWait" } else { "HostGather" });
                         self.net_cfg = sync;
+                        #[cfg(feature = "steam")]
+                        if self.steam_active() {
+                            self.steam_cfg_wait_since = ctx.time.time_since_start().as_secs_f64();
+                            logging::log(&format!("[cfg-sync] shop cutoff round={}", self.meta.round));
+                        }
                         // host 进入配置同步：重置“已清空在途旧包”标记，首帧会 drain + reset（避免收到旧包当本轮配置）。
                         if sync == NetCfgSync::HostGather {
                             self.host_cfg_drained = false;
@@ -7771,7 +7859,9 @@ impl event::EventHandler for Game {
                 // 退出对局统一走「对局内 Esc 菜单」（`escape_menu_update`，见 EXIT_MENU_RECONNECT_PLAN.md E1）：
                 // 这里不再直接读 Esc，否则会与菜单同帧冲突、立即退回主菜单。
                 // 每帧轮询输入（技能键 / 鼠标）；菜单打开时 `poll_input` 自行早退。
-                self.poll_input(ctx);
+                if !self.steam_active() || self.net_cfg == NetCfgSync::Idle {
+                    self.poll_input(ctx);
+                }
                 self.accumulator = accumulate_tick(self.accumulator, dt);
                 let ticking = Fix64::from_num(TICK);
                 #[cfg(feature = "steam")]
@@ -7827,6 +7917,7 @@ impl event::EventHandler for Game {
                         // （与局域网 HostGather 同构；用可靠的 RoomState/每帧上行通道 + cfg 包，host 收齐即广播。）
                         if self.net_cfg == NetCfgSync::HostGather {
                             self.jit_stall_reason = "cfg-sync";
+                            let now = ctx.time.time_since_start().as_secs_f64();
                             host.set_config_round(self.meta.round);
                             // 保活：HostGather 阶段也收 client 心跳（RoomState，更新在场/配好）+ 广播就绪快照当心跳，双向保活。
                             let mut k_rcv = vec![0u8; 4096];
@@ -7859,14 +7950,12 @@ impl event::EventHandler for Game {
                                     host.player_cfg_packets_seen(),
                                 );
                             }
-                            if host.all_cfgs() {
-                                // 竞态保护：等配置稳定（连续 HOST_CFG_SETTLE_TICKS 帧）再收集，避免上一局在途旧包让 all_cfgs 提前满足、广播旧配置。
-                                if self.host_cfg_settle < HOST_CFG_SETTLE_TICKS {
-                                    self.host_cfg_settle += 1;
-                                    self.steam_host_ls = Some(host);
-                                    self.accumulator = 0.0;
-                                    return Ok(());
+                            if now - self.steam_cfg_wait_since >= STEAM_SHOP_HOST_STAGE_TIMEOUT_SECS {
+                                for slot in host.drop_shop_waiters(false) {
+                                    eprintln!("[cfg-sync] slot {slot} timed out submitting final shop configuration");
                                 }
+                            }
+                            if host.all_final_cfgs() {
                                 // 提前记住参与玩家数（host 只读）与首局标志，归还 host 后据此重建 world。
                                 let p = host.participants_count();
                                 let stage_first = self.pre_game_config;
@@ -7879,22 +7968,30 @@ impl event::EventHandler for Game {
                                         return Ok(());
                                     }
                                 };
+                                all.retain(|(_, bytes)| game_core::progress::PlayerConfig::decode(bytes).is_some());
                                 // **host 权威补齐**：把未被各端 cfg 覆盖的参与者（如已掉线的旧 host）从 host 的 `meta`
                                 // 补成条目，让**各端应用同一份**（否则各端按各自 local meta 当种子 → 分叉/立即 DESYNC）。
                                 // 注：必须在 `stage_world_for_participants` 之前读（它会重置 `self.meta`）。
-                                for prof in self.meta.profiles.iter() {
-                                    let idx = prof.player_id as u8;
-                                    if !all.iter().any(|(i, _)| *i == idx) {
-                                        all.push((idx, game_core::progress::PlayerConfig::from_profile(prof).encode()));
+                                for (i, orig) in host.config_participant_slots().into_iter().enumerate() {
+                                    if !all.iter().any(|(index, _)| usize::from(*index) == i) {
+                                        if let Some(profile) = self.meta.profiles.iter().find(|p| p.player_id == u32::from(orig)) {
+                                            all.push((i as u8, game_core::progress::PlayerConfig::from_profile(profile).encode()));
+                                        }
                                     }
                                 }
+                                all.sort_by_key(|(index, _)| *index);
                                 // 诊断：host 收集到各端配置的绑定（确认 client 上报的绑定是否到了 host）。
                                 for (h_i, h_bytes) in &all {
                                     if let Some(h_cfg) = game_core::progress::PlayerConfig::decode(h_bytes) {
                                         eprintln!("[cfg-sync] HOST COLLECT idx={} binds={:?}", h_i, h_cfg.key_slots.iter().map(|s| s.map(|x| x.as_u32())).collect::<Vec<_>>());
                                     }
                                 }
-                                host.broadcast_cfgs(&all);
+                                // First-round team assignment uses the finalized participant slots.
+                                if stage_first {
+                                    self.stage_world_for_participants(p, STEAM_SEED);
+                                }
+                                assign_steam_shop_teams(&self.meta, &mut all);
+                                host.broadcast_final_cfgs(&all);
                                 // 广播本局参与玩家 SteamID（按 new index），供各端在 host 掉线时确定性选举新 host。
                                 let pids = host.participant_ids(self.steam_my_id);
                                 host.broadcast_participants(&pids);
@@ -7903,26 +8000,50 @@ impl event::EventHandler for Game {
                                 host.mark_online_dirty();
                                 let stage = if stage_first { "pre-game" } else { "next round" };
                                 eprintln!("[steam-host] synced {} player configs -> {stage} (round {}), participants={p}, ids={pids:?}", all.len(), self.meta.round);
-                                host.reset_cfgs();
-                                host.reset_round_inputs();
                                 self.steam_host_ls = Some(host); // 归还 host，释放 borrow 后重建 world
-                                // 首局开局：把 world/meta 重建为本局参与玩家数（不满员时两端角色一致）；此后多局沿用。
-                                // 未覆盖参与者（已掉线旧 host）的购买/金币由上面“补齐 all”统一保证，无需本地种子。
-                                if stage_first {
-                                    self.stage_world_for_participants(p, STEAM_SEED);
-                                }
                                 self.apply_player_cfgs(&all);
+                                if !shop_configs_match(&self.meta, &all) {
+                                    eprintln!("[cfg-sync] host could not apply round {} shop configuration", self.meta.round);
+                                    self.broadcast_steam_leave();
+                                    self.reset_to_main_menu(true);
+                                    return Ok(());
+                                }
                                 self.teardown_round_end();
-                                self.net_cfg = NetCfgSync::Idle;
+                                self.net_cfg = NetCfgSync::HostVerify(now);
                                 self.pre_game_config = false;
                                 self.accumulator = 0.0;
                                 return Ok(()); // 同步阶段不推进战斗
-                            } else {
-                                self.host_cfg_settle = 0;
                             }
                             self.steam_host_ls = Some(host);
                             self.accumulator = 0.0;
                             return Ok(()); // 同步阶段不推进战斗
+                        }
+                        if let NetCfgSync::HostVerify(since) = self.net_cfg {
+                            self.jit_stall_reason = "cfg-sync";
+                            let now = ctx.time.time_since_start().as_secs_f64();
+                            let mut rcv = vec![0; 256 * 1024];
+                            host.poll(&mut rcv);
+                            host.broadcast_roster_ready(self.steam_local_ready, 0);
+                            if self.frame % 30 == 0 {
+                                host.resend_unverified_cfgs();
+                            }
+                            if now - since >= STEAM_SHOP_HOST_STAGE_TIMEOUT_SECS {
+                                for slot in host.drop_shop_waiters(true) {
+                                    eprintln!("[cfg-sync] slot {slot} timed out verifying the authoritative shop configuration");
+                                }
+                            }
+                            if host.all_cfgs_verified() && !host.is_paused()
+                                && now - self.steam_cfg_wait_since >= STEAM_SHOP_TRANSITION_SECS
+                            {
+                                host.reset_cfgs();
+                                host.reset_round_inputs();
+                                self.net_cfg = NetCfgSync::Idle;
+                                self.steam_cfg_wait_since = 0.0;
+                                logging::log(&format!("[cfg-sync] shop verified -> fighting round {}", self.meta.round));
+                            }
+                            self.steam_host_ls = Some(host);
+                            self.accumulator = 0.0;
+                            return Ok(());
                         }
                         // Steam host：配置同步完成后这里直接产帧（收齐各端输入才产，seq=0 即统一开始）。
                         let mut hrcv = vec![0u8; 256 * 1024];
@@ -7983,6 +8104,7 @@ impl event::EventHandler for Game {
                                     }
                                 }
                                 self.step_sim(inputs, ticking);
+                                let deathmatch_finished = self.meta.settle_deathmatch_frame(&mut self.world);
                                 self.note_self_cast();
                                 // 诊断：host 产帧间隔（>2 TICK 才打印；同时计入 5s 统计窗口）。
                                 {
@@ -8035,7 +8157,7 @@ impl event::EventHandler for Game {
                                     ));
                                     self.host_emit_stats.reset();
                                 }
-                                if settle_steam_ffa_frame(&mut self.world, &mut self.meta, seq) {
+                                if self.finish_steam_battle_frame(seq, deathmatch_finished) {
                                     let world = game_core::world_ser::world_to_bytes(&self.world);
                                     let snapshot = game_core::world_ser::pack_snapshot(&world, &self.meta);
                                     host.set_snapshot(snapshot, host.next_seq());
@@ -8064,29 +8186,33 @@ impl event::EventHandler for Game {
                         // 本帧墙钟（判活/心跳用；与学习期同口径）。
                         let now = ctx.time.time_since_start().as_secs_f64();
                         // Steam client：开局配置·配置同步阶段——上报我的 PlayerCfg，等 host 广播 PlayerCfgAll 后完成。
-                        if self.net_cfg == NetCfgSync::ClientWait {
+                        if !self.steam_migrating && matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_)) {
                             cli.set_config_round(self.meta.round);
                             self.jit_stall_reason = "cfg-sync";
                             // Fix2：配置同步期间判活**有界豁免** + 硬超时兜底。
-                            // - 豁免：同步期间只收 cfg 不收帧；若不刷新计时器，同步一结束就会“立刻静默超时”
-                            //   （真机 2026-10-17：`NO frames for 3.2s (67 ticks)` 紧跟在 ClientWait 之后）；
-                            // - 有界：超过 `CFG_SYNC_LIVENESS_GRACE_SECS` 不再豁免（host 真死了要能发现）；
-                            // - 硬超时：`recv_cfg_all` **只认 PlayerCfgAll、会丢弃 Leave/PauseState 等包** →
-                            //   必须自己兜底，否则会无限卡在 ClientWait（真机曾卡过 ~40s）。
+                            // 配置同步期间会分派并缓存运行期消息，但不会应用权威帧。
+                            // 有界判活豁免避免刚完成配置便误报静默；收不到本轮配置时仍用硬超时进入迁移探测。
                             if self.steam_cfg_wait_since <= 0.0 {
                                 self.steam_cfg_wait_since = now;
                             }
                             let cfg_wait_secs = now - self.steam_cfg_wait_since;
-                            if cfg_wait_secs <= CFG_SYNC_LIVENESS_GRACE_SECS {
+                            let mut c_rcv = vec![0u8; 256 * 1024];
+                            let host_traffic = cli.pump_learning(&mut c_rcv)?;
+                            let host_left = cli.take_host_left().is_some();
+                            if host_traffic {
                                 self.steam_note_host_alive(now);
                             }
-                            if cfg_wait_secs >= CLIENT_CFG_WAIT_TIMEOUT_SECS {
+                            let host_silent = cfg_wait_secs >= CFG_SYNC_LIVENESS_GRACE_SECS
+                                && now - self.steam_last_host_pkt_at >= STEAM_HOST_SILENT_SECS;
+                            let timed_out = !cli.pause_view().paused
+                                && (host_silent || cfg_wait_secs >= STEAM_SHOP_CLIENT_WAIT_SECS);
+                            if host_left || timed_out {
                                 eprintln!(
-                                    "[steam-client] ClientWait 超时 {cfg_wait_secs:.1}s（未收到 PlayerCfgAll）→ 进入迁移探测"
+                                    "[steam-client] shop synchronization interrupted: host_left={host_left} wait={cfg_wait_secs:.1}s -> migration probe"
                                 );
                                 self.steam_cfg_wait_since = 0.0;
                                 self.steam_migrating = true;
-                                self.steam_migrate_ticks = 0;
+                                self.steam_migrate_ticks = if host_left { MIGRATE_PROBE_TICKS } else { 0 };
                                 self.steam_new_host_id = 0;
                                 self.steam_cli_stale_ticks = 0;
                                 self.steam_cli_ls = Some(cli);
@@ -8097,6 +8223,19 @@ impl event::EventHandler for Game {
                             // 也持续向 host 续报 build_done=true（host 端判定“所有端配完”始终成立）。
                             let ref_enc = game_core::netcode::encode_player_input(&PlayerInput::default());
                             let _ = cli.send_room_state(self.steam_local_ready, false, /* build_done 已废弃：本流程用 all_cfgs+倒计时，不再用「配好」确认 */ &ref_enc);
+                            if let NetCfgSync::ClientVerify(digest) = self.net_cfg {
+                                if cfg_wait_secs >= STEAM_SHOP_TRANSITION_SECS {
+                                    let _ = cli.send_cfg_verified(digest);
+                                    if cli.pending_len() > 0 {
+                                        self.net_cfg = NetCfgSync::Idle;
+                                        self.steam_cfg_wait_since = 0.0;
+                                        logging::log(&format!("[cfg-sync] shop verified -> fighting round {}", self.meta.round));
+                                    }
+                                }
+                                self.steam_cli_ls = Some(cli);
+                                self.accumulator = 0.0;
+                                return Ok(());
+                            }
                             // 上报我的 PlayerCfg（client 每帧发一次，确保 host 无论如何进入 HostGather 都能收到；
                             // Steam 可靠通道保证送达，重发仅为覆盖“host 尚未开始收集”的时序）。
                             let cfg_bytes = self.local_player_cfg();
@@ -8104,7 +8243,7 @@ impl event::EventHandler for Game {
                             let send_ok = if cfg_bytes.is_empty() {
                                 false
                             } else {
-                                cli.send_cfg(&cfg_bytes).is_ok()
+                                cli.send_final_cfg(&cfg_bytes).is_ok()
                             };
                             // 诊断（节流）：确认 ClientWait 每帧真的在发 PlayerCfg（大小/发送是否成功/直发还是入队补发队列）。
                             self.steam_lobby_wait_ticks = self.steam_lobby_wait_ticks.wrapping_add(1);
@@ -8118,8 +8257,10 @@ impl event::EventHandler for Game {
                                     st.2,
                                 );
                             }
-                            let mut c_rcv = vec![0u8; 256 * 1024];
                             if let Some((all, participants)) = cli.recv_cfg_all(&mut c_rcv)? {
+                                let encoded = net::Packet::PlayerCfgAll { round: self.meta.round,
+                                    entries: all.clone(), participants: participants.clone() }.encode();
+                                let digest = game_core::world_ser::state_hash_bytes(&encoded);
                                 let stage_first = self.pre_game_config;
                                 let stage = if stage_first { "pre-game" } else { "next round" };
                                 eprintln!("[steam-client] got {} player configs -> {stage} (round {}), participants={}", all.len(), self.meta.round, participants.len());
@@ -8143,8 +8284,16 @@ impl event::EventHandler for Game {
                                     eprintln!("[steam-client] reindexed me orig={me_orig} -> new={me_new}");
                                 }
                                 self.apply_player_cfgs(&all);
+                                if !shop_configs_match(&self.meta, &all) {
+                                    eprintln!("[cfg-sync] client could not verify round {} shop configuration", self.meta.round);
+                                    self.steam_rejoin_handshaking = true;
+                                    self.steam_rejoin_ticks = 0;
+                                    self.net_cfg = NetCfgSync::Idle;
+                                    self.accumulator = 0.0;
+                                    return Ok(());
+                                }
                                 self.teardown_round_end();
-                                self.net_cfg = NetCfgSync::Idle;
+                                self.net_cfg = NetCfgSync::ClientVerify(digest);
                                 self.pre_game_config = false;
                                 self.accumulator = 0.0;
                                 return Ok(()); // 同步阶段不推进战斗
@@ -8262,6 +8411,7 @@ impl event::EventHandler for Game {
                                     }
                                 }
                                 self.step_sim(inputs, ticking);
+                                let deathmatch_finished = self.meta.settle_deathmatch_frame(&mut self.world);
                                 self.note_self_cast();
                                 // 诊断：推进到哪一帧（不再逐帧打印，改由 5s [stat] 汇总）。
                                 let last = cli.expect_seq().saturating_sub(1);
@@ -8292,7 +8442,7 @@ impl event::EventHandler for Game {
                                     self.client_input_stats.reset();
                                     self.client_pending_max = 0;
                                 }
-                                if settle_steam_ffa_frame(&mut self.world, &mut self.meta, last) {
+                                if self.finish_steam_battle_frame(last, deathmatch_finished) {
                                     self.accumulator = 0.0;
                                     break;
                                 }
@@ -8437,14 +8587,24 @@ impl event::EventHandler for Game {
                             // 周期保存快照（供掉线者重连时拉取当前状态接回）。
                             self.host_frame_count += 1;
                             // 周期性世界状态哈希（client 推进到同 seq 时比对，判定帧同步分歧）+ 本地快照（重连用）。
-                            // 同一帧只序列化一次 World，hash 与 snapshot 复用同一份字节。
                             // 局域网无主机迁移，故**不广播**快照（只本地保存，供掉线重连按需单发）。
-                            if self.host_frame_count % SNAPSHOT_EVERY == 0 {
+                            let before_scoring = if self.host_frame_count % SNAPSHOT_EVERY == 0 {
                                 let wb = game_core::world_ser::world_to_bytes(&self.world);
-                                // 哈希只用 world（与 client 侧一致）；快照 = world + meta 打包（R2）。
+                                // LAN's NetLink checks the hash before applying the frame's score.
                                 host.broadcast_state_hash(seq, game_core::world_ser::state_hash_bytes(&wb));
+                                Some(wb)
+                            } else {
+                                None
+                            };
+                            let deathmatch_finished = self.meta.settle_deathmatch_frame(&mut self.world);
+                            if let Some(wb) = before_scoring {
+                                let wb = if self.world.mode == 2 { game_core::world_ser::world_to_bytes(&self.world) } else { wb };
                                 let sb = game_core::world_ser::pack_snapshot(&wb, &self.meta);
                                 host.set_snapshot(sb, host.next_seq());
+                            }
+                            if deathmatch_finished {
+                                self.accumulator = 0.0;
+                                break;
                             }
                             self.accumulator -= TICK;
                         } else {
@@ -8509,6 +8669,10 @@ impl event::EventHandler for Game {
                                 eprintln!("[client] DESYNC detected at seq={seq} -> 帧同步分歧，本局后续可能不一致");
                                 self.desync_detected = true;
                             }
+                            if self.meta.settle_deathmatch_frame(&mut self.world) {
+                                self.accumulator = 0.0;
+                                break;
+                            }
                             self.accumulator -= TICK;
                         } else {
                             link.bump_stale();
@@ -8550,52 +8714,21 @@ impl event::EventHandler for Game {
                             self.step_sim(inputs, ticking);
                             self.note_self_cast();
                         }
+                        if self.meta.settle_deathmatch_frame(&mut self.world) {
+                            self.accumulator = 0.0;
+                            break;
+                        }
                         self.accumulator -= TICK;
                     }
                 }
                 } // end 非 Steam 分支
                 // 注：施法命令 `pending_cast` 已在 `local_player_input()` 里随编码消费（take），
                 // 不需要这里按 `is_windup()` 反推清除（那段逻辑对零前摇技能永不成立，且查的是硬编码 PLAYER_ID）。
-                // 死亡竞赛（模式 2，B3）：无回合——击杀/死亡即时记分，先到胜利分终局。
-                if self.world.mode == 2 {
-                    for (killer, victim) in self.world.take_kills() {
-                        let is_first = self.meta.register_kill(killer);
-                        // 化身模式专属奖励（098c `AI` nn==3）：杀化身 +`lo`、化身杀人 +1。
-                        if self.world.mode == 3 {
-                            if self.world.avatar == Some(victim) {
-                                self.meta.grant_gold(killer, AVATAR_KILL_REWARD);
-                            } else if self.world.avatar == Some(killer) {
-                                self.meta.grant_gold(killer, AVATAR_SLAY_REWARD);
-                            }
-                        }
-                        if is_first {
-                            eprintln!("[blood] 玩家{killer} 发出 First Blood!");
-                        }
-                        let victim_streak = self.meta.register_death(victim);
-                        if victim_streak >= 3 {
-                            eprintln!("[streak] 玩家{killer} 终结了 {victim_streak} 连杀");
-                        }
-                        if let Some(a) = self.world.assist_damager_of(victim, killer) {
-                            self.meta.register_assists(victim, killer, &[a]);
-                        }
-                    }
-                    if self.meta.profiles.iter().any(|pr| pr.score >= self.meta.config.win_score) {
-                        // 累计伤害（098c Rn[12+i]）：DM 无回合重置，整场伤害一次性并入。
-                        for p in 0..self.world.players.len() {
-                            let dmg = self.world.round_damage_of(p as u32);
-                            if let Some(pr) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == p as u32) {
-                                pr.total_damage += dmg;
-                            }
-                        }
-                        let placement = self.meta.final_ranking().into_iter().map(|(id, _)| id).collect();
-                        self.meta.finish_round(placement);
-                    }
-                }
                 // 本局结束 → 结算并进入学习/技能配置阶段。
                 // 训练场（Solo）额外规则：**玩家阵亡也算本轮结束**（否则靶子互不打，会卡着干等）。
                 let is_solo = self.app == AppState::Solo;
                 let self_alive = self.world.players.first().map(|p| p.alive).unwrap_or(false);
-                if !uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+                if self.world.mode != 2 && !uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
                     && training_round_over(self.world.round_over(), is_solo, self_alive)
                 {
                     self.settle_round();
@@ -8828,6 +8961,7 @@ impl Game {
         let (w, m) = solo_world_and_meta_with_settings(self.local_settings.training_bots, &self.local_settings);
         self.world = w;
         self.meta = m;
+        self.reseed_presentation();
         // 开局不带默认技能：玩家从零在配置界面选。
         self.app = AppState::MainMenu;
         // 退出菜单一并收起。
@@ -9791,6 +9925,10 @@ impl Game {
                 self.stage_world_for_participants(n, STEAM_SEED);
             }
             self.steam_in_lobby = false;
+            if self.steam_cli_ls.is_some() {
+                // 大厅用 RosterReady 独立判活，进入商店后才开始按网络消息的单调时间判活。
+                self.steam_note_host_alive(ctx.time.time_since_start().as_secs_f64());
+            }
             self.meta.begin_first_round_config(); // 首局进配置学习（倒计时归零开战）
             self.pre_game_config = true; // 供 Fighting 分支 stage_first 判断（首局重建 world）
             // 注：旧的「配好 build_done」机制已废弃（本流程用 all_cfgs 配置同步 + 倒计时驱动），故无字段需清。
@@ -14274,6 +14412,21 @@ fn main() -> GameResult {
 mod tests {
 
     #[test]
+    fn shop_verification_checks_every_applied_profile() {
+        use game_core::progress::PlayerConfig;
+        use super::{shop_configs_match, MatchConfig, MatchState};
+
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+        let entries: Vec<_> = meta.profiles.iter().map(|p| (p.player_id as u8, PlayerConfig::from_profile(p).encode())).collect();
+        assert!(shop_configs_match(&meta, &entries));
+        meta.profiles[2].gold += 1;
+        assert!(!shop_configs_match(&meta, &entries));
+        PlayerConfig::decode(&entries[2].1).unwrap().apply_to(&mut meta.profiles[2]);
+        assert!(shop_configs_match(&meta, &entries));
+        assert!(!shop_configs_match(&meta, &[entries[0].clone(), entries[1].clone(), entries[1].clone()]));
+    }
+
+    #[test]
     fn ffa_settlement_clears_lava_victim_streak_without_creating_a_kill() {
         use super::{settle_round, Fix64, MatchConfig, MatchState, PlayerInput, Vec2, World};
 
@@ -14302,8 +14455,9 @@ mod tests {
     fn steam_ffa_terminal_frame_is_committed_once_across_three_peers() {
         use super::{settle_steam_ffa_frame, Fix64, MatchConfig, MatchPhase, MatchState, PlayerInput, Vec2, World};
         use game_core::netcode::{decode_player_input, encode_player_input};
+        use game_core::progress::PlayerConfig;
         use game_core::world_ser::world_to_bytes;
-        use net::{ClientLockstep, HostLockstep, Peer, Transport};
+        use net::{ClientLockstep, HostLockstep, Packet, Peer, Transport};
         use std::{cell::RefCell, collections::{HashMap, VecDeque}, io, rc::Rc};
 
         type Mailbox = Rc<RefCell<HashMap<Peer, VecDeque<(Peer, Vec<u8>)>>>>;
@@ -14394,10 +14548,17 @@ mod tests {
         assert_eq!(worlds[0].round_winners(), vec![0]);
 
         // Neither a delayed delivery nor a duplicate can move or settle a frame twice.
-        let terminal = mail.borrow_mut().get_mut(&peer(300)).unwrap().pop_front().unwrap();
+        let terminal = {
+            let mut mail = mail.borrow_mut();
+            let inbox = mail.get_mut(&peer(300)).unwrap();
+            let position = inbox.iter().position(|(_, bytes)| {
+                matches!(Packet::decode(bytes), Some(Packet::Frame { seq: 1, .. }))
+            }).expect("host's terminal frame");
+            inbox.remove(position).unwrap()
+        };
         assert!(clients[1].step_frame(&mut buf).unwrap().is_none());
         assert_eq!(metas[2].phase, MatchPhase::Fighting);
-        mail.borrow_mut().get_mut(&peer(300)).unwrap().extend([terminal.clone(), terminal]);
+        mail.borrow_mut().get_mut(&peer(300)).unwrap().extend([terminal.clone(), terminal.clone()]);
         for (i, budget) in [1, 4].into_iter().enumerate() {
             for _ in 0..budget {
                 let seq = clients[i].expect_seq();
@@ -14423,20 +14584,83 @@ mod tests {
             assert_eq!(world_to_bytes(world), terminal_world);
             assert!(!settle_steam_ffa_frame(world, meta, 1));
             assert_eq!(projection(meta), expected);
+        }
+
+        // Model a request already in flight from before the final frame arrived.
+        // Host handles it through the same receive path used during config sync.
+        transport(200).send_to(&Packet::ReqFrame { seq: 1 }.encode(), &peer(100)).unwrap();
+        host.poll_cfg(&mut buf);
+        assert!(mail.borrow()[&peer(200)].iter().any(|(from, bytes)| {
+            *from == peer(100) && *bytes == terminal.1
+        }), "Host should really retransmit its cached terminal frame");
+        assert!(clients[0].pump_learning(&mut buf).unwrap());
+        assert_eq!(clients[0].expect_seq(), 2);
+        assert_eq!(clients[0].pending_len(), 0);
+
+        for meta in &mut metas {
             assert!(meta.tick_learning(meta.learn_remaining + 1.0));
             assert_eq!((meta.phase, meta.round), (MatchPhase::Fighting, 2));
-            world.round_number = meta.round;
+        }
+
+        let round = metas[0].round;
+        host.set_config_round(round);
+        host.set_local_cfg(PlayerConfig::from_profile(&metas[0].profiles[0]).encode());
+        for (i, cli) in clients.iter_mut().enumerate() {
+            cli.set_config_round(round);
+            let slot = i + 1;
+            cli.send_cfg(&PlayerConfig::from_profile(&metas[slot].profiles[slot]).encode())
+                .unwrap();
+        }
+        host.poll_cfg(&mut buf);
+        let all = host.collect_cfgs().unwrap();
+        assert_eq!(all.len(), 3);
+        host.broadcast_cfgs(&all);
+        host.reset_cfgs();
+        host.reset_round_inputs();
+        for cli in &mut clients {
+            assert_eq!(cli.recv_cfg_all(&mut buf).unwrap(), Some((all.clone(), vec![0, 1, 2])));
+            assert_eq!(cli.expect_seq(), 2);
+        }
+        for (world, meta) in worlds.iter_mut().zip(metas.iter_mut()) {
+            for (slot, bytes) in &all {
+                PlayerConfig::decode(bytes).unwrap().apply_to(&mut meta.profiles[usize::from(*slot)]);
+            }
+            for (profile, player) in meta.profiles.iter().zip(&mut world.players) {
+                player.apply_profile_sync(profile);
+            }
+            world.round_number = round;
             world.reset_round();
         }
 
-        host.set_local_input(Some(input));
+        // A second copy arrives after C consumes the new round's config.
+        mail.borrow_mut().get_mut(&peer(300)).unwrap().push_back(terminal);
+        for cli in &mut clients {
+            assert!(
+                cli.step_frame(&mut buf).unwrap().is_none(),
+                "AUDIT_OLD_TERMINAL_FRAME_NEXT_ROUND: old terminal frame advanced the next round"
+            );
+            assert_eq!(cli.expect_seq(), 2);
+            assert_eq!(cli.frame_requests_sent(), 0);
+            cli.send_room_state(true, false, &input).unwrap();
+        }
+        let new_input = encode_player_input(&PlayerInput {
+            set_target: Some(Vec2::new(Fix64::from_num(-800), Fix64::ZERO)),
+            ..PlayerInput::default()
+        });
+        host.set_local_input(Some(new_input.clone()));
+        host.poll(&mut buf);
         let (seq, frame) = host.try_emit().unwrap();
         assert_eq!(seq, 2);
-        step(&mut worlds[0], frame);
+        assert_eq!(frame[0], (0, new_input));
+        step(&mut worlds[0], frame.clone());
         for (i, cli) in clients.iter_mut().enumerate() {
-            assert_eq!(cli.expect_seq(), 2);
-            step(&mut worlds[i+1], cli.step_frame(&mut buf).unwrap().unwrap());
+            assert_eq!(cli.expect_seq(), seq);
+            let replay = cli.step_frame(&mut buf).unwrap().unwrap();
+            assert_eq!(replay, frame);
+            step(&mut worlds[i+1], replay);
             assert_eq!(world_to_bytes(&worlds[i+1]), world_to_bytes(&worlds[0]));
+            assert_eq!(cli.expect_seq(), seq + 1);
+            assert!(cli.step_frame(&mut buf).unwrap().is_none());
         }
     }
 
@@ -14629,8 +14853,7 @@ mod tests {
 
     #[cfg(feature = "steam")]
     #[test]
-    #[ignore = "audit: lobby mode change can preserve a pre-king participant team"]
-    fn audit_king_lobby_mode_change_keeps_stale_participant_team() {
+    fn king_lobby_mode_change_uses_the_final_participant_teams() {
         use game_core::meta::{MatchConfig, MatchState};
         use game_core::progress::PlayerConfig;
         use net_steam::lobby::{LobbyPlayerTable, SteamID};
@@ -14653,12 +14876,16 @@ mod tests {
         let (roster_len, b_world_len) = (current.total_players(), 3);
         assert!(roster_len <= b_world_len);
         let b_slot = current.slot_of(b).unwrap() as usize;
-        let b_cfg = PlayerConfig::from_profile(&b_meta.profiles[b_slot]).encode();
+        let mut all = b_meta.profiles.iter().map(|profile| {
+            (profile.player_id as u8, PlayerConfig::from_profile(profile).encode())
+        }).collect::<Vec<_>>();
 
-        let mut final_meta = MatchState::new(king_cfg, &[0, 1, 2], 8);
+        let final_meta = MatchState::new(king_cfg, &[0, 1, 2], 8);
         assert_eq!(final_meta.profiles.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 0, 1]);
-        PlayerConfig::decode(&b_cfg).unwrap().apply_to(&mut final_meta.profiles[b_slot]);
-        assert_eq!(final_meta.profiles.iter().map(|p| p.team).collect::<Vec<_>>(), vec![0, 1, 1]);
+        assert!(!super::shop_configs_match(&final_meta, &all));
+        super::assign_steam_shop_teams(&final_meta, &mut all);
+        assert_eq!(PlayerConfig::decode(&all[b_slot].1).unwrap().team, 0);
+        assert!(super::shop_configs_match(&final_meta, &all));
         assert_eq!(final_meta.profiles[b_slot].team, 0,
             "AUDIT_KING_LOBBY_STALE_TEAM: B's pre-king team must not replace the final assignment");
     }
