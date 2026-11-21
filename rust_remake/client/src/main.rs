@@ -14392,6 +14392,7 @@ fn main() -> GameResult {
         game,
         ime_allowed: false,
     };
+    logging::log("[main] entering event loop");
     event_loop.run_app(&mut app).map_err(ggez::GameError::EventLoopError)
 }
 
