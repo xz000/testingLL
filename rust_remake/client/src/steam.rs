@@ -29,6 +29,9 @@ fn accepts_same_host_recovery(
     restored: &MatchState,
     seq: u64,
 ) -> bool {
+    if seq < current_seq {
+        return false;
+    }
     if current.phase != MatchPhase::Fighting || restored.phase != MatchPhase::Learning {
         return true;
     }
@@ -1084,6 +1087,10 @@ mod tests {
         assert_eq!(restored_meta.round, client_meta.round);
         assert!(super::accepts_same_host_recovery(&client_meta, 39, &restored, &restored_meta, 40));
         assert!(!super::accepts_same_host_recovery(&client_meta, 40, &restored, &restored_meta, 40));
+        // Same-host recovery cannot replay a previously consumed frame even
+        // when the snapshot is in the same phase.
+        assert!(!super::accepts_same_host_recovery(&client_meta, 40, &restored, &client_meta, 39));
+        assert!(super::accepts_same_host_recovery(&client_meta, 40, &restored, &client_meta, 40));
         let mut next_round = client_meta.clone();
         next_round.round += 1;
         assert!(!super::accepts_same_host_recovery(&next_round, 39, &restored, &restored_meta, 40));

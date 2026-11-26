@@ -973,14 +973,14 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 收 client 上报的配置（`PlayerCfg`），按来源去重保存最新。
     pub fn poll_cfg(&mut self, rcv: &mut [u8]) {
-        self.receive_inbox(rcv, false);
+        self.receive_inbox(rcv, false, None);
     }
 
     /// 轮次边界只丢弃在途旧配置，其余消息仍经过统一分派（尤其 Leave/Takeover）。
     /// 不驱动 poll 的 tick/冷却计数；正常心跳和控制事件不能因清配置而丢失。
     pub fn drain_cfg(&mut self) {
         let mut buf = vec![0u8; 256 * 1024];
-        self.receive_inbox(&mut buf, true);
+        self.receive_inbox(&mut buf, true, None);
     }
 
     /// 是否已收齐所有【参与本局】的端（host 自身 + 参与 client）的配置（未参与的 vacant 槽位不要求）。
@@ -1155,13 +1155,24 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 统一处理配置、心跳、输入、补帧和控制消息，然后驱动一次 host tick 计数。
     pub fn poll(&mut self, rcv: &mut [u8]) {
-        self.receive_inbox(rcv, false);
-        // 空闲计数：本轮未提供输入且未掉线的 client 各 +1（已发送的已被 Input 臂清零）。
+        self.poll_inbox(rcv, None);
+    }
+
+    /// Supply the game state at `next_seq()` on demand so a reconnecting
+    /// client can start with the live frame stream or at the frozen baseline.
+    pub fn poll_with_recovery_snapshot(&mut self, rcv: &mut [u8], mut snapshot: impl FnMut() -> Vec<u8>) {
+        self.poll_inbox(rcv, Some(&mut snapshot));
+    }
+
+    fn poll_inbox(&mut self, rcv: &mut [u8], snapshot: Option<&mut dyn FnMut() -> Vec<u8>>) {
+        self.receive_inbox(rcv, false, snapshot);
+        // 玩家暂停时不消费帧。缓存中的旧输入不能证明对端仍在线；新输入和 RoomState 仍清零空闲计数。
+        let player_paused = self.paused && !self.pause_system;
         for c in 0..self.expected {
             if self.reconnect_cooldown[c] > 0 {
                 self.reconnect_cooldown[c] -= 1; // S5：重连应答限速冷却递减。
             }
-            if !self.dropped[c] && !self.client_inputs[c].has_pending() {
+            if !self.dropped[c] && (player_paused || !self.client_inputs[c].has_pending()) {
                 self.idle_ticks[c] += 1;
             }
         }
@@ -1185,7 +1196,12 @@ impl<T: Transport> HostLockstep<T> {
     }
 
     /// Host 唯一底层接收入口。配置等待与正常轮询使用相同分派，不重复驱动 tick。
-    fn receive_inbox(&mut self, rcv: &mut [u8], discard_cfg: bool) {
+    fn receive_inbox(
+        &mut self,
+        rcv: &mut [u8],
+        discard_cfg: bool,
+        mut recovery_snapshot: Option<&mut dyn FnMut() -> Vec<u8>>,
+    ) {
         loop {
             match self.transport.recv_from(rcv) {
                 Ok(Some((n, from))) => {
@@ -1282,7 +1298,7 @@ impl<T: Transport> HostLockstep<T> {
                                     self.mark_dropped(idx);
                                 }
                             }
-                            Packet::ReconnectReq { identity, .. } => {
+                            Packet::ReconnectReq { identity, last_known_seq } => {
                                 // Steam 按经过验证的实际身份归队；UDP 要求已有端点绑定。
                                 // 找回后恢复为活跃、重记 peer，只给归队端发送恢复基线。
                                 let c = self.sender_slot(from, identity);
@@ -1306,6 +1322,15 @@ impl<T: Transport> HostLockstep<T> {
                                     false
                                 };
                                 if may_respond {
+                                    // A fresh client may report zero. An older snapshot would force it
+                                    // to request past frames individually while the host keeps advancing.
+                                    if last_known_seq <= self.next_seq
+                                        && self.snapshot.as_ref().is_none_or(|(_, seq)| *seq < self.next_seq)
+                                    {
+                                        if let Some(snapshot) = recovery_snapshot.as_mut() {
+                                            self.set_snapshot(snapshot(), self.next_seq);
+                                        }
+                                    }
                                     if let Some((wb, seq)) = self.snapshot.as_ref() {
                                         // 告知重连端它**当前**的世界 index（迁移/接管后可能变）；客户端据此校正
                                         // `steam_my_index` 与上行输入 index，否则会控制错角色、且 host 等不到其输入而卡死。
@@ -1992,12 +2017,13 @@ impl<T: Transport> ClientLockstep<T> {
         rcv: &mut [u8],
         allow_learning: bool,
     ) -> io::Result<Option<RejoinedWorld>> {
-        self.recv_rejoined_world_if(rcv, |_, meta, _| {
-            allow_learning || meta.phase != game_core::meta::MatchPhase::Learning
+        let previous_seq = self.expect_seq;
+        self.recv_rejoined_world_if(rcv, |_, meta, seq| {
+            seq >= previous_seq && (allow_learning || meta.phase != game_core::meta::MatchPhase::Learning)
         })
     }
 
-    /// Apply the caller's phase policy before committing the frame baseline or slot.
+    /// Apply the caller's baseline and phase policy before committing the frame baseline or slot.
     pub fn recv_rejoined_world_if(
         &mut self,
         rcv: &mut [u8],

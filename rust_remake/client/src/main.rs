@@ -472,6 +472,17 @@ fn settle_steam_ffa_frame(world: &mut World, meta: &mut MatchState, seq: u64) ->
     true
 }
 
+#[cfg(feature = "steam")]
+fn service_finished_steam_recovery<T: net::Transport>(
+    phase: MatchPhase,
+    host: Option<&mut net::lockstep::HostLockstep<T>>,
+) {
+    if let Some(host) = host.filter(|_| phase == MatchPhase::Finished) {
+        // Serve cached frames and the settled snapshot while the results screen is open.
+        host.poll(&mut vec![0; 256 * 1024]);
+    }
+}
+
 /// 由房间设置（`match_cfg`，**唯一真值源**）派生「本局使用的 `MatchConfig`」。
 ///
 /// 唯一额外派生：国王模式（`game_mode==4`）强制两队（098c `kX`）；其余字段原样沿用房间设置，
@@ -7667,6 +7678,7 @@ impl event::EventHandler for Game {
             if self.steam_active() && !self.steam_in_lobby && self.steam_net_ticks % 600 == 1 {
                 self.persist_rejoin_session();
             }
+            service_finished_steam_recovery(self.meta.phase, self.steam_host_ls.as_mut());
         }
 
         match self.meta.phase {
@@ -8038,7 +8050,10 @@ impl event::EventHandler for Game {
                         while self.accumulator >= TICK {
                             let me = self.local_player_input();
                             host.set_local_input(Some(game_core::netcode::encode_player_input(&me)));
-                            host.poll(&mut hrcv);
+                            host.poll_with_recovery_snapshot(&mut hrcv, || {
+                                let world = game_core::world_ser::world_to_bytes(&self.world);
+                                game_core::world_ser::pack_snapshot(&world, &self.meta)
+                            });
                             // S2/S4：本 host 收到新 host 的 Takeover → 已被取缔（如客户端误判旧 host 掉线）。
                             // 停止作为权威、退回主菜单，避免与新 host 双权威脑裂（孤儿 host 续产帧）。
                             if host.is_superseded() {
@@ -14441,10 +14456,24 @@ mod tests {
     #[cfg(feature = "steam")]
     #[test]
     fn steam_ffa_terminal_frame_is_committed_once_across_three_peers() {
-        use super::{settle_steam_ffa_frame, Fix64, MatchConfig, MatchPhase, MatchState, PlayerInput, Vec2, World};
+        check_steam_ffa_terminal_frame(false);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn steam_finished_host_serves_terminal_frame_and_rejoin_snapshot() {
+        check_steam_ffa_terminal_frame(true);
+    }
+
+    #[cfg(feature = "steam")]
+    fn check_steam_ffa_terminal_frame(final_round: bool) {
+        use super::{
+            service_finished_steam_recovery, settle_steam_ffa_frame, Fix64, MatchConfig,
+            MatchPhase, MatchState, PlayerInput, Vec2, World,
+        };
         use game_core::netcode::{decode_player_input, encode_player_input};
         use game_core::progress::PlayerConfig;
-        use game_core::world_ser::world_to_bytes;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
         use net::{ClientLockstep, HostLockstep, Packet, Peer, Transport};
         use std::{cell::RefCell, collections::{HashMap, VecDeque}, io, rc::Rc};
 
@@ -14490,7 +14519,12 @@ mod tests {
             world
         });
         let mut metas = std::array::from_fn::<_, 3, _>(|_| {
-            let mut meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+            let config = if final_round {
+                MatchConfig { total_rounds: 1, ..MatchConfig::default() }
+            } else {
+                MatchConfig::default()
+            };
+            let mut meta = MatchState::new(config, &[0, 1, 2], 8);
             meta.enter_first_round();
             meta
         });
@@ -14546,6 +14580,60 @@ mod tests {
         };
         assert!(clients[1].step_frame(&mut buf).unwrap().is_none());
         assert_eq!(metas[2].phase, MatchPhase::Fighting);
+
+        if final_round {
+            assert_eq!(metas[0].phase, MatchPhase::Finished);
+            let terminal_world = world_to_bytes(&worlds[0]);
+            let snapshot = pack_snapshot(&terminal_world, &metas[0]);
+            host.set_snapshot(snapshot.clone(), host.next_seq());
+            // B misses the terminal frame and asks the host for a resend.
+            mail.borrow_mut().get_mut(&peer(200)).unwrap().clear();
+            transport(200)
+                .send_to(&Packet::ReqFrame { seq: 1 }.encode(), &peer(100))
+                .unwrap();
+            // C is already in the normal rejoin flow and needs the settled result.
+            assert!(clients[1]
+                .rejoin_world_step(&mut buf, 300, 0, 15)
+                .unwrap()
+                .is_none());
+
+            service_finished_steam_recovery(MatchPhase::Fighting, Some(&mut host));
+            assert!(clients[0].step_frame(&mut buf).unwrap().is_none());
+            assert!(clients[1].recv_rejoined_world(&mut buf, true).unwrap().is_none());
+
+            service_finished_steam_recovery(metas[0].phase, Some(&mut host));
+            let frame = clients[0]
+                .step_frame(&mut buf)
+                .unwrap()
+                .expect("finished host must serve its terminal frame");
+            step(&mut worlds[1], frame);
+            assert!(settle_steam_ffa_frame(&mut worlds[1], &mut metas[1], 1));
+            let recovery = clients[1]
+                .recv_rejoined_world(&mut buf, true)
+                .unwrap()
+                .expect("finished host must serve its settled snapshot");
+            assert_eq!((recovery.seq, recovery.index), (2, 2));
+            worlds[2] = recovery.world;
+            metas[2] = recovery.meta;
+
+            service_finished_steam_recovery(metas[0].phase, Some(&mut host));
+            assert_eq!(host.next_seq(), 2);
+            let (cached, seq) = host.current_snapshot().unwrap();
+            assert_eq!((cached, *seq), (&snapshot, 2));
+            for cli in &mut clients {
+                assert_eq!(cli.expect_seq(), 2);
+                assert!(cli.step_frame(&mut buf).unwrap().is_none());
+            }
+            for (world, meta) in worlds.iter_mut().zip(metas.iter_mut()) {
+                assert_eq!(meta.phase, MatchPhase::Finished);
+                assert_eq!(meta.round_placements, [vec![0, 1, 2]]);
+                assert_eq!(meta.profiles[0].score, 1);
+                assert!(!settle_steam_ffa_frame(world, meta, 1));
+                assert_eq!(pack_snapshot(&world_to_bytes(world), meta), snapshot);
+            }
+            return;
+        }
+
         mail.borrow_mut().get_mut(&peer(300)).unwrap().extend([terminal.clone(), terminal.clone()]);
         for (i, budget) in [1, 4].into_iter().enumerate() {
             for _ in 0..budget {

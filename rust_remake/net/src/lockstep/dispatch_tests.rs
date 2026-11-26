@@ -103,6 +103,118 @@ fn retarget_retires_cached_config_from_previous_host() {
 }
 
 #[test]
+fn player_pause_detects_silent_peer_even_with_buffered_input() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 3, true);
+    host.set_local_identity(400);
+    host.set_client_identities(&[Some(100), Some(200)]);
+    let mut buf = [0; 4096];
+    let input = |index| Packet::RoomState {
+        index, ready: false, build_done: false, input_bytes: default_input_bytes(),
+    };
+    wire.put(peer(200), input(2));
+    host.poll(&mut buf);
+    assert!(host.request_pause(400));
+    for _ in 0..4 {
+        wire.put(peer(100), input(1));
+        host.poll(&mut buf);
+        assert!(host.try_emit().is_none());
+    }
+    assert_eq!(host.auto_drop_idle(4), [2]);
+    assert_eq!(host.online_ids(400), [400, 100]);
+    assert_eq!(host.next_seq(), 0);
+    assert!(host.is_paused());
+
+    wire.put(peer(200), Packet::ReconnectReq { identity: 200, last_known_seq: 0 });
+    host.poll(&mut buf);
+    assert_eq!(host.online_ids(400), [400, 100, 200]);
+    assert_eq!(host.pause_view().by, 400);
+}
+
+#[test]
+fn steam_same_host_rejoin_keeps_consumed_baseline_until_fresh_reply() {
+    use game_core::{meta::{MatchConfig, MatchState}, world::World, world_ser::{pack_snapshot, world_to_bytes}};
+    let world = World::new(3, 42);
+    let meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], 8);
+    let bytes = pack_snapshot(&world_to_bytes(&world), &meta);
+    let (wire, mut client) = client();
+    let mut buf = vec![0; 256 * 1024];
+    wire.put(peer(100), frame(0, 0));
+    wire.put(peer(100), frame(1, 1));
+    for value in 0..2 {
+        assert_eq!(client.step_frame(&mut buf).unwrap(), Some(vec![(0, vec![value])]));
+    }
+    wire.put(peer(100), Packet::Snapshot { seq: 1, your_index: 2, world_bytes: bytes.clone() });
+    wire.put(peer(100), Packet::Resync { seq: 1 });
+    assert!(client.rejoin_world_step(&mut buf, 300, 0, 15).unwrap().is_none());
+    assert_eq!((client.expect_seq(), client.my_index), (2, 1));
+    assert_eq!(client.frame_requests_sent(), 0);
+
+    // An exact baseline is sufficient: neither peer needs to emit a new frame.
+    wire.put(peer(100), Packet::Resync { seq: 2 });
+    wire.put(peer(100), Packet::Snapshot { seq: 2, your_index: 1, world_bytes: bytes });
+    wire.put(peer(100), frame(2, 2));
+    let restored = client.rejoin_world_step(&mut buf, 300, 1, 15).unwrap().unwrap();
+    assert_eq!((restored.seq, restored.index), (2, 1));
+    assert_eq!(client.step_frame(&mut buf).unwrap(), Some(vec![(0, vec![2])]));
+    assert_eq!(client.expect_seq(), 3);
+}
+
+#[test]
+fn paused_steam_rejoin_gets_frozen_baseline_even_with_no_last_known_frame() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_local_identity(400);
+    host.set_client_identities(&[Some(100)]);
+    let mut buf = [0; 4096];
+    assert_eq!(host.try_emit().unwrap().0, 0);
+    host.set_snapshot(vec![1], 1);
+    assert_eq!(host.try_emit().unwrap().0, 1);
+    assert!(host.request_pause(400));
+
+    wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+    host.poll_with_recovery_snapshot(&mut buf, || vec![2]);
+    assert_eq!(host.current_snapshot(), Some(&(vec![2], 2)));
+    assert!(host.try_emit().is_none());
+    let sent = wire.sent.borrow();
+    assert!(sent.iter().any(|(to, packet)| *to == peer(100) && matches!(packet,
+        Packet::Snapshot { seq: 2, your_index: 1, world_bytes } if world_bytes == &[2])));
+    assert!(sent.iter().any(|(to, packet)| *to == peer(100) && matches!(packet, Packet::Resync { seq: 2 })));
+    assert!(sent.iter().any(|(to, packet)| *to == peer(100) && matches!(packet,
+        Packet::PauseState { paused: true, by: 400, .. })));
+    drop(sent);
+    for _ in 0..RECONNECT_RESP_INTERVAL {
+        host.poll(&mut buf);
+    }
+    wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+    host.poll_with_recovery_snapshot(&mut buf, || panic!("the frozen snapshot is already current"));
+}
+
+#[test]
+fn steam_recovery_refreshes_periodic_snapshot_without_emitting_a_frame() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    let mut buf = [0; 4096];
+    assert_eq!(host.try_emit().unwrap().0, 0);
+    host.set_snapshot(vec![1], 1);
+    assert_eq!(host.try_emit().unwrap().0, 1);
+    wire.put(peer(200), Packet::ReconnectReq { identity: 100, last_known_seq: 2 });
+    host.poll_with_recovery_snapshot(&mut buf, || panic!("unauthorized request"));
+    assert!(wire.sent.borrow().is_empty());
+
+    // Returning through the menu creates a fresh client with no frame cursor.
+    wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+    host.poll_with_recovery_snapshot(&mut buf, || vec![2]);
+    assert_eq!(host.next_seq(), 2);
+    assert_eq!(host.current_snapshot(), Some(&(vec![2], 2)));
+    let sent = wire.sent.borrow();
+    assert!(sent.iter().any(|(to, packet)| *to == peer(100) && matches!(packet,
+        Packet::Snapshot { seq: 2, your_index: 1, world_bytes } if world_bytes == &[2])));
+    assert!(sent.iter().any(|(to, packet)| *to == peer(100) && matches!(packet, Packet::Resync { seq: 2 })));
+}
+
+#[test]
 fn steam_rejoin_waits_for_valid_targeted_world_and_matching_barrier() {
     use game_core::{meta::{MatchConfig, MatchState}, world::World, world_ser::{pack_snapshot, world_to_bytes}};
     let world = World::new(3, 42);
