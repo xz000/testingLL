@@ -103,9 +103,47 @@ pub(crate) fn elect_new_host(owner: u64, old_host: u64, online: &[u64]) -> u64 {
     }
 }
 
-#[cfg_attr(not(feature = "steam"), allow(dead_code))]
-fn migration_owner_valid(owner: u64, selected: u64, online: &[u64]) -> bool {
-    owner != 0 && owner == selected && online.contains(&owner)
+#[cfg(any(feature = "steam", test))]
+fn takeover_online_players(online: &[u64], old_host: u64, me: u64, lobby_members: &[u64]) -> Vec<u64> {
+    // A roster without the new owner is not usable evidence of departure.
+    let present = lobby_members.contains(&me).then_some(lobby_members);
+    online.iter().copied().filter(|&id| {
+        id != old_host && present.is_none_or(|members| members.contains(&id))
+    }).collect()
+}
+
+#[cfg(feature = "steam")]
+pub(crate) struct SteamMigrationOrigin {
+    host: net::transport::Peer,
+    baseline: Option<net::lockstep::RejoinedWorld>,
+}
+
+#[cfg(feature = "steam")]
+impl SteamMigrationOrigin {
+    fn capture<T: net::Transport>(cli: &mut net::lockstep::ClientLockstep<T>) -> Self {
+        Self { host: cli.host_peer(), baseline: cli.take_takeover_world() }
+    }
+
+    fn select_owner<T: net::Transport>(
+        &self,
+        owner: u64,
+        me: u64,
+        online: &[u64],
+        cli: &mut net::lockstep::ClientLockstep<T>,
+    ) -> Option<u64> {
+        let original = match self.host {
+            net::transport::Peer::Steam { id, .. } => id,
+            _ => return None,
+        };
+        let successor = elect_new_host(owner, original, online);
+        if successor == 0 {
+            return None;
+        }
+        if successor != me {
+            cli.retarget_host(net::transport::Peer::Steam { id: successor, conn: None });
+        }
+        Some(successor)
+    }
 }
 
 /// Feed trusted SDK ownership into the transport-independent Host state machine.
@@ -134,7 +172,7 @@ impl Game {
     /// Steam（client）主机迁移状态机：每帧在「收不到权威帧、疑似 host 掉线」后调用。
     /// 分两阶段：
     ///  A) 探测 host 是否还在：发 `ReconnectReq` 等 Snapshot 应答；收到则（host 还在）恢复对局；超时则判定 host 掉线。
-    ///  B) 判定 host 掉线后：用 `steam_participants`（排除旧 host、SteamID 最小者）确定性选举同一新 host。
+    ///  B) 判定 host 掉线后：持续以 Steam 大厅所有者和本局在线参与集校验接管目标。
     ///     - 本端是新 host → `steam_do_takeover`（ClientLockstep 转 HostLockstep，广播 Takeover+Snapshot 接管）。
     ///     - 本端不是 → 向新 host 请求定向快照及匹配的 Resync。
     #[cfg(feature = "steam")]
@@ -165,7 +203,7 @@ impl Game {
             }
             if self.steam_migrate_ticks >= MIGRATE_PROBE_TICKS {
                 // 判定 host 掉线 → 选举新 host。
-                // R3'：优先用 Steam 仲裁的当前 lobby owner（全员一致）；不可用则回退最小 SteamID。
+                // R3'：等待 Steam 仲裁出本局在线参与者中的新 owner。
                 // 候选集用 `steam_online`（已排除历次掉线的 host），避免把已掉线的旧 host 再选出。
                 let old_host_id = match old_host {
                     net::transport::Peer::Steam { id, .. } => id,
@@ -177,6 +215,7 @@ impl Game {
                     .unwrap_or(0);
                 let new_host_id = elect_new_host(owner, old_host_id, &self.steam_online);
                 if new_host_id != 0 {
+                    self.steam_migration_origin = Some(SteamMigrationOrigin::capture(&mut cli));
                     self.steam_new_host_id = new_host_id;
                     // F3'：**采纳 Steam owner 的那一刻，就把上行通道指向新宿主 X**（早 retarget）。
                     // 为什么：
@@ -229,20 +268,31 @@ impl Game {
             self.accumulator = 0.0;
             return Ok(None); // 不归还 cli（reset_to_main_menu 已清 steam_cli_ls），避免呆cli被重新存回。
         }
-        // Election results can expire while waiting for the handoff. Never
-        // promote ourselves or accept the selected peer after SDK ownership changes.
+        // Re-read ownership before polling the selected peer or promoting ourselves.
         let owner = self.steam_lobby_id
             .map(|lid| net_steam::session::lobby_owner(cli.transport_ref(), lid)).unwrap_or(0);
-        if !migration_owner_valid(owner, self.steam_new_host_id, &self.steam_online) {
-            return Ok(Some(cli)); // existing bounded migration timeout still applies
+        let Some(origin) = self.steam_migration_origin.as_ref() else {
+            return Ok(Some(cli));
+        };
+        let Some(successor) = origin.select_owner(owner, self.steam_my_id, &self.steam_online, &mut cli) else {
+            return Ok(Some(cli));
+        };
+        let changed = successor != self.steam_new_host_id;
+        if changed {
+            eprintln!("[steam-client] migration owner changed while waiting: {} -> {successor}", self.steam_new_host_id);
+            self.steam_new_host_id = successor;
+            self.steam_last_sent_cfg.clear();
         }
-        if self.steam_new_host_id == self.steam_my_id {
-            self.steam_do_takeover(cli)?;
+        if successor == self.steam_my_id {
+            let Some(origin) = self.steam_migration_origin.take() else {
+                return Ok(Some(cli));
+            };
+            self.steam_do_takeover(cli, origin)?;
             Ok(None)
         } else {
             // F3'：主动向 Steam 认可的继任房主请求定向快照。
             let want = cli.host_peer(); // 阶段 A→B 交界已早 retarget 到 X
-            if self.steam_migrate_ticks % RECONNECT_REQ_EVERY == 0 {
+            if changed || self.steam_migrate_ticks % RECONNECT_REQ_EVERY == 0 {
                 let _ = cli.send_reconnect_req(self.steam_my_id);
             }
             // Steam Lobby ownership authorizes X. A Takeover notice alone
@@ -295,6 +345,7 @@ impl Game {
         self.steam_migrating = false;
         self.steam_migrate_ticks = 0;
         self.steam_new_host_id = 0;
+        self.steam_migration_origin = None;
         // 迁移结束 ＝“刚收到 host 的东西”——**两本账一起复位**（计数 + 墙钟计时器）。
         self.steam_note_host_alive(now);
         true
@@ -305,11 +356,16 @@ impl Game {
     /// 用**原始** `steam_participants` 定位 world index（对局开始时确定、迁移不变）与掉线旧 host 的 index；
     /// 用 `steam_online`（排除掉线 host）作为选举/广播的新在线集，保证下一次迁移仍能正确选新 host。
     #[cfg(feature = "steam")]
-    fn steam_do_takeover(&mut self, mut cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>) -> GameResult {
-        // Consume the cache once. HostLockstep cannot reselect it after
-        // the game and frame sequence have been bound to the same baseline.
+    fn steam_do_takeover(
+        &mut self,
+        mut cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>,
+        origin: SteamMigrationOrigin,
+    ) -> GameResult {
+        let old_host_peer = cli.host_peer();
+        // Clear the abandoned candidate's cache before giving the transport to HostLockstep.
+        cli.retarget_host(origin.host);
         let cutoff = matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_));
-        let seq = if let Some(mut baseline) = cli.take_takeover_world() {
+        let seq = if let Some(mut baseline) = origin.baseline {
             let seq = baseline.seq;
             if cutoff && baseline.meta.phase == MatchPhase::Fighting && baseline.seq <= cli.expect_seq() {
                 eprintln!("[cfg-sync] takeover has no recoverable shop snapshot");
@@ -332,8 +388,7 @@ impl Game {
         let wb = game_core::world_ser::world_to_bytes(&self.world);
         let effective_snap = (game_core::world_ser::pack_snapshot(&wb, &self.meta), seq);
         // S2：接管前先记下旧 host 的 peer，接管后单发 `Takeover` 通知它已被取缔（防脑裂/孤儿 host 续产帧）。
-        let old_host_peer = cli.host_peer();
-        let old_host_id = match old_host_peer {
+        let original_host_id = match origin.host {
             net::transport::Peer::Steam { id, .. } => id,
             _ => 0,
         };
@@ -367,8 +422,11 @@ impl Game {
         // 本端 world index = 在原始参与列表中的位置（对局开始时确定，迁移不变）。
         let my_index = self.steam_participants.iter().position(|&id| id == self.steam_my_id).unwrap_or(0) as u8;
         let total = self.steam_participants.len().max(1);
-        // 更新在线参与集：排除掉线的旧 host（供下一次迁移选举）。
-        let new_online: Vec<u64> = self.steam_online.iter().filter(|&&id| id != old_host_id).copied().collect();
+        // 第二次移交时，在线广播仍可能来自最初的房主。用大厅成员表排除已离开的玩家，保留其槽位供归队。
+        let lobby_members = self.steam_lobby_id
+            .map(|lobby| net_steam::session::lobby_member_ids(cli.transport_ref(), lobby))
+            .unwrap_or_default();
+        let new_online = takeover_online_players(&self.steam_online, original_host_id, self.steam_my_id, &lobby_members);
         self.steam_online = new_online.clone();
         // 其余参与端（按原始 world index）；不在新在线集里的玩家（历次掉线的 host）用默认输入占位。
         let mut other_indices = Vec::new();
@@ -421,6 +479,10 @@ impl Game {
         // S2：单发 Takeover 给旧 host，令其标记 superseded 并停止作为权威（防脑裂）。
         // 防御：`old_host_id` 可能为 0（未知）或**就是本端**（早 retarget 的副作用 / 选举结果为本端时的边界）——
         // 这两种情况一律**不发**：给自己发会建一条“自会话”，Steam 会刷断言且会话必失败（真机 2026-10-17）。
+        let old_host_id = match old_host_peer {
+            net::transport::Peer::Steam { id, .. } => id,
+            _ => 0,
+        };
         if old_host_id != 0 && old_host_id != self.steam_my_id {
             host.notify_old_host_takeover(old_host_peer, seq, new_online.clone());
             eprintln!("[steam-host] TAKEOVER notified old host ({old_host_id}) it is superseded");
@@ -938,6 +1000,14 @@ impl Game {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn takeover_online_players_exclude_departed_successor_without_admitting_guests() {
+        let online = [100, 200, 300, 400];
+        assert_eq!(super::takeover_online_players(&online, 100, 300, &[300, 400, 999]), [300, 400]);
+        assert_eq!(super::takeover_online_players(&online, 100, 300, &[100, 300]), [300]);
+        assert_eq!(super::takeover_online_players(&online, 100, 300, &[]), [200, 300, 400]);
+        assert_eq!(super::takeover_online_players(&online, 100, 300, &[400]), [200, 300, 400]);
+    }
+    #[test]
     fn learning_migration_keeps_local_purchase_and_other_players_authoritative_config() {
         use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World};
         use net::lockstep::RejoinedWorld;
@@ -1026,13 +1096,71 @@ mod tests {
         assert_eq!(fighting.meta.profiles[2].gold, 95);
     }
 
+    #[cfg(feature = "steam")]
     #[test]
-    fn migration_authorization_requires_current_owner_not_merely_membership() {
-        assert!(super::migration_owner_valid(200, 200, &[100, 200, 300]));
-        assert!(!super::migration_owner_valid(300, 200, &[100, 200, 300]), "the selected member lost ownership");
-        assert!(!super::migration_owner_valid(200, 300, &[100, 200, 300]), "another member is not authorized");
-        assert!(!super::migration_owner_valid(0, 0, &[100, 200, 300]));
-        assert!(!super::migration_owner_valid(999, 999, &[100, 200, 300]), "a lobby owner outside the game participants cannot take over this game");
+    fn migration_retargets_after_owner_changes_without_installing_old_candidate_snapshot() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+        use net::{Packet, Peer, Transport};
+        use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
+
+        #[derive(Default)]
+        struct Wire {
+            packets: Rc<RefCell<VecDeque<(Peer, Vec<u8>)>>>,
+            last_send: Option<Peer>,
+        }
+        impl Transport for Wire {
+            fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Peer)>> {
+                Ok(self.packets.borrow_mut().pop_front().map(|(peer, bytes)| {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    (bytes.len(), peer)
+                }))
+            }
+            fn send_to(&mut self, bytes: &[u8], to: &Peer) -> io::Result<usize> {
+                self.last_send = Some(*to);
+                Ok(bytes.len())
+            }
+            fn local(&self) -> Peer { peer(400) }
+        }
+        fn peer(id: u64) -> Peer { Peer::Steam { id, conn: None } }
+
+        let world = World::new(4, 42);
+        let meta = MatchState::new(MatchConfig::default(), &[0, 1, 2, 3], 8);
+        let bytes = pack_snapshot(&world_to_bytes(&world), &meta);
+        let snapshot = |seq, your_index| Packet::Snapshot { seq, your_index, world_bytes: bytes.clone() };
+        let wire = Wire::default();
+        let inbox = Rc::clone(&wire.packets);
+        inbox.borrow_mut().push_back((peer(100), snapshot(10, 0xff).encode()));
+        let mut cli = net::ClientLockstep::new(wire, 3, peer(100));
+        let mut rcv = vec![0; 256 * 1024];
+        cli.pump_learning(&mut rcv).unwrap();
+        let origin = super::SteamMigrationOrigin::capture(&mut cli);
+        let online = [100, 200, 300, 400];
+
+        assert_eq!(origin.select_owner(200, 400, &online, &mut cli), Some(200));
+        inbox.borrow_mut().push_back((peer(200), snapshot(20, 3).encode()));
+        cli.pump_learning(&mut rcv).unwrap();
+        assert_eq!(cli.cached_snapshot().unwrap().1, 20);
+
+        for owner in [0, 100, 999] {
+            assert_eq!(origin.select_owner(owner, 400, &online, &mut cli), None);
+        }
+        assert_eq!(origin.select_owner(400, 400, &online, &mut cli), Some(400));
+        assert_eq!(cli.host_peer(), peer(200), "self-promotion must not target our own SteamID");
+        assert_eq!(origin.baseline.as_ref().unwrap().seq, 10);
+
+        assert_eq!(origin.select_owner(300, 400, &online, &mut cli), Some(300));
+        assert!(cli.cached_snapshot().is_none());
+        cli.send_reconnect_req(400).unwrap();
+        assert_eq!(cli.transport_ref().last_send, Some(peer(300)));
+        inbox.borrow_mut().extend([
+            (peer(200), snapshot(20, 3).encode()),
+            (peer(200), Packet::Resync { seq: 20 }.encode()),
+            (peer(300), snapshot(12, 3).encode()),
+            (peer(300), Packet::Resync { seq: 12 }.encode()),
+        ]);
+        assert_eq!(cli.recv_rejoined_world_if(&mut rcv, |_, _, _| true).unwrap().unwrap().seq, 12);
     }
     use super::elect_new_host;
 

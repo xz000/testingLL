@@ -1255,6 +1255,8 @@ struct Game {
     /// Steam（client）：选举出的新 host SteamID（0 = 尚未决定）。
     #[cfg(feature = "steam")]
     steam_new_host_id: u64,
+    #[cfg(feature = "steam")]
+    steam_migration_origin: Option<steam::SteamMigrationOrigin>,
     /// Steam（host）：接管后是否仍在「持续广播 Takeover」（直到首个在线 client 连上、产出首帧才停）。
     /// 避免晚进入迁移的 client 错过单次 Takeover 广播。
     #[cfg(feature = "steam")]
@@ -1969,6 +1971,8 @@ impl Game {
             steam_migrate_ticks,
             #[cfg(feature = "steam")]
             steam_new_host_id,
+            #[cfg(feature = "steam")]
+            steam_migration_origin: None,
             #[cfg(feature = "steam")]
             steam_host_broadcasting_takeover,
             #[cfg(feature = "steam")]
@@ -9045,6 +9049,7 @@ impl Game {
             self.steam_migrating = false;
             self.steam_migrate_ticks = 0;
             self.steam_new_host_id = 0;
+            self.steam_migration_origin = None;
             self.steam_host_broadcasting_takeover = false;
             // 邀请面板/好友列表状态复位（presence 已在本块开头清掉）。
             self.steam_friend_list = false;
@@ -10837,6 +10842,7 @@ impl Game {
         self.steam_migrating = false;
         self.steam_migrate_ticks = 0;
         self.steam_new_host_id = 0;
+        self.steam_migration_origin = None;
         self.steam_host_broadcasting_takeover = false;
         // 邀请面板/好友列表状态复位；进房后立刻上报一次 Rich Presence（好友可一键加入）。
         self.steam_friend_list = false;
@@ -10947,6 +10953,7 @@ impl Game {
         self.steam_rejoin_ticks = 0;
         self.steam_new_host_id = new_host;
         self.steam_migrating = false;
+        self.steam_migration_origin = None;
         eprintln!("[steam-rejoin] host stepping down -> rejoin as client to new host {new_host} (my_index={my_index})");
         true
     }
