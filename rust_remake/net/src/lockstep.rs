@@ -1558,10 +1558,12 @@ impl<T: Transport> ClientLockstep<T> {
         }
     }
 
-    /// 当前帧基线及更新的学习期快照中的 `(round, learn_remaining)`。
+    /// 取走当前帧基线及更新的学习期快照中的 `(round, learn_remaining)`。
+    /// 倒计时样本只应用一次。没有新快照时，本地倒数继续运行。
     /// 首局配置和第一小局结算后的商店都可能标为 round 1，单独比较轮次会套用旧倒计时。
-    pub fn host_learn(&self) -> Option<(u32, f64)> {
+    pub fn take_host_learn(&mut self) -> Option<(u32, f64)> {
         self.host_learn
+            .take()
             .filter(|(seq, _, _)| *seq >= self.expect_seq)
             .map(|(_, round, remaining)| (round, remaining))
     }
@@ -4156,24 +4158,39 @@ mod tests {
 
         host.send_to(&snapshot(0, &meta), &peer).unwrap();
         client.pump_learning(&mut buf).unwrap();
-        assert_eq!(client.host_learn(), Some((1, 1.0)));
+        assert_eq!(client.take_host_learn(), Some((1, 1.0)));
+
+        for _ in 0..2 {
+            assert!(!client.pump_learning(&mut buf).unwrap());
+            assert_eq!(client.take_host_learn(), None, "one dated snapshot must not repeatedly reset the local countdown");
+        }
+        // The host can publish new time samples without advancing any combat frame.
+        meta.learn_remaining = 0.5;
+        host.send_to(&snapshot(0, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
+        assert_eq!(client.take_host_learn(), Some((1, 0.5)));
+        assert_eq!(client.take_host_learn(), None);
+
+        // Leave a sample unread until the first combat frame puts it behind the barrier.
+        host.send_to(&snapshot(0, &meta), &peer).unwrap();
+        client.pump_learning(&mut buf).unwrap();
 
         host.send_to(&Packet::Frame { seq: 0, entries: vec![] }.encode(), &peer).unwrap();
         assert!(client.step_frame(&mut buf).unwrap().is_some());
-        assert_eq!(client.host_learn(), None);
+        assert_eq!(client.take_host_learn(), None);
         host.send_to(&snapshot(0, &meta), &peer).unwrap();
         client.pump_learning(&mut buf).unwrap();
-        assert_eq!(client.host_learn(), None, "late pre-fight snapshot shares the shop's round number");
+        assert_eq!(client.take_host_learn(), None, "late pre-fight snapshot shares the shop's round number");
 
-        meta.tick_learning(1.0);
+        meta.tick_learning(0.5);
         host.send_to(&snapshot(1, &meta), &peer).unwrap();
         client.pump_learning(&mut buf).unwrap();
-        assert_eq!(client.host_learn(), None, "fighting only supplies a world snapshot");
+        assert_eq!(client.take_host_learn(), None, "fighting only supplies a world snapshot");
 
         meta.finish_round(vec![0, 1]);
         host.send_to(&snapshot(1, &meta), &peer).unwrap();
         client.pump_learning(&mut buf).unwrap();
-        assert_eq!(client.host_learn(), Some((1, meta.learn_remaining)));
+        assert_eq!(client.take_host_learn(), Some((1, meta.learn_remaining)));
     }
 
     #[test]
