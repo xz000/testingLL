@@ -1296,6 +1296,7 @@ impl<T: Transport> HostLockstep<T> {
                                 if let Some(c) = c {
                                     let idx = self.client_indices[c];
                                     self.mark_dropped(idx);
+                                    eprintln!("[lockstep] accepted Leave from player {idx} (identity={identity})");
                                 }
                             }
                             Packet::ReconnectReq { identity, last_known_seq } => {

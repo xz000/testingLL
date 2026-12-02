@@ -775,6 +775,8 @@ impl Obstacle {
 /// 对应 098c 的自定义音效/漂字事件（见 `AUDIO_PLAN.md` §1）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CombatEvent {
+    /// Transient replay diagnostics, emitted only by combat-trace builds.
+    Trace { kind: &'static str, source: Option<u32>, subject: u32, hp_after: Option<Fix64> },
     /// 一次 AoE 命中 ≥ 3 个敌人（098c `n>=3`）：`vampire` = 施法者戴死亡面具（`scourge_double`）。
     MultiHit { owner: u32, pos: Vec2, vampire: bool },
     /// 岩浆滚石把敌人拍扁（098c `Pancake`）。
@@ -1219,6 +1221,8 @@ impl World {
                     * dt;
                 let net = p.soak_boost(lava_to);
                 p.hp = (p.hp - net).max(Fix64::ZERO);
+                #[cfg(feature = "combat-trace")]
+                self.combat_events.push(CombatEvent::Trace { kind: "lava_tick", source: None, subject: p.id, hp_after: Some(p.hp) });
                 if Self::rewind_from_lethal_hit(p) {
                     lava_rewinds.push(p.id);
                     continue;
@@ -3329,6 +3333,10 @@ impl World {
                         nearest_hit(&self.players, pr.pos, pr.owner, *radius)
                     };
                     if let Some((victim, dd)) = hit {
+                        #[cfg(feature = "combat-trace")]
+                        if *is_fireball {
+                            self.combat_events.push(CombatEvent::Trace { kind: "fireball_contact", source: Some(pr.owner), subject: victim, hp_after: None });
+                        }
                         // S005 反射盾（098c `fC` 15054）：命中**带盾**目标且弹体类别可反射 →
                         // 反弹（延迟到 2c2b 应用：镜面反射 + 推出重叠 + 按类别改归属），本帧不结算伤害/爆炸。
                         // 排除：`Ev==9`（S009 分裂）/`Ev==na`（S018 等）→ 不反射；回血球 `Inert` 本就不会碰撞。
@@ -4906,6 +4914,10 @@ impl World {
                         continue;
                     }
                     for (index, sweep) in [(i, a), (j, b)] {
+                        #[cfg(feature = "combat-trace")]
+                        if index == i {
+                            self.combat_events.push(CombatEvent::Trace { kind: "missile_collision", source: Some(projectiles[i].owner), subject: projectiles[j].owner, hp_after: None });
+                        }
                         let projectile = &mut projectiles[index];
                         let center = sweep.position_at(projectile.pos, time);
                         queue_fireball_blast(projectile, center, expiry_blasts);
@@ -5297,6 +5309,8 @@ impl World {
                 }
                 let net = p.soak_boost(dmg);
                 p.hp = (p.hp - net).max(Fix64::ZERO);
+                #[cfg(feature = "combat-trace")]
+                self.combat_events.push(CombatEvent::Trace { kind: "area_damage", source: Some(owner), subject: p.id, hp_after: Some(p.hp) });
                 if p.id != owner {
                     hit_enemies += 1;
                     hits.push(p.id);
@@ -5520,6 +5534,12 @@ impl World {
         for p in self.players.iter_mut() {
             p.contact_by_enemy = None;
         }
+    }
+
+    /// For an elimination without respawns, a later victim can still be
+    /// credited to an attacker who was already out of the round.
+    pub fn eliminated_before(&self, attacker: u32, victim: u32) -> bool {
+        self.eliminated_order.iter().take_while(|&&id| id != victim).any(|&id| id == attacker)
     }
 
     /// 本局结束后的名次：`placement[i]` = 名次 i+1 的玩家 id（1=冠军）。
@@ -6359,6 +6379,8 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                                 gx.to_num::<f64>()
                             };
                             p.hp = if hp <= dmg + 0.5 { Fix64::from_num(0.5) } else { p.hp - Fix64::from_num(dmg) };
+                            #[cfg(feature = "combat-trace")]
+                            world.combat_events.push(CombatEvent::Trace { kind: "nova_self_cost", source: Some(idx), subject: p.id, hp_after: Some(p.hp) });
                         }
                         // 098c `qC`：`dX(ri,$A)` → 张力 +10（仅灾变，**无条件**，不随自伤一起跳过）。
                         if kind == crate::skill::W098bNovaKind::Catastrophe {

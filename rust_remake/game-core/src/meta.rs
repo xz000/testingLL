@@ -851,7 +851,7 @@ impl MatchState {
         self.credit_kill(killer_id, true)
     }
 
-    fn credit_kill(&mut self, killer_id: u32, counts_for_streak: bool) -> bool {
+    pub fn credit_kill(&mut self, killer_id: u32, counts_for_streak: bool) -> bool {
         let first = !self.first_blood_taken;
         self.first_blood_taken = true;
         let kill_gold = self.config.kill_gold();

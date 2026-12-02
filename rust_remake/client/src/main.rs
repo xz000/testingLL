@@ -27,6 +27,8 @@ use ggez::mint::Point2;
 use ggez::{Context, GameResult};
 
 mod netlink;
+#[cfg(feature = "bot-lab")]
+mod bot_lab;
 
 /// 可复用 UI 原语（U3）：主题 / 文本排版 / 面板 / 可点行 / 命中登记 / 滚动。
 mod ui;
@@ -38,6 +40,10 @@ mod steam;
 /// R5a：重连会话描述（崩溃重开后「重新加入上一局」用）。仅 Steam。
 #[cfg(feature = "steam")]
 mod rejoin;
+#[cfg(feature = "steam")]
+mod match_identity;
+#[cfg(feature = "steam")]
+mod replay;
 /// 界面按键契约（确认键等）：文案与判定放一起，单测钉住两者一致。
 mod keys;
 
@@ -291,6 +297,8 @@ const SOLO_STARTING_GOLD: i32 = 9999;
 const SOLO_TOTAL_ROUNDS: u32 = 9999;
 /// 靶子重选目标的周期（帧，60Hz → 2.5s）：防卡柱子、防“到了/没到”抖动。
 const BOT_RETARGET_FRAMES: u32 = 150;
+const SPARRING_CAST_INTERVAL: u32 = 45;
+const SPARRING_INITIAL_STAGGER: u32 = 12;
 
 /// 单机训练场（Solo / 主菜单占位）的 World + MatchState。
 ///
@@ -322,8 +330,9 @@ fn apply_training_settings(world: &mut game_core::world::World, s: &local_settin
         world.lava_damage_mult = Fix64::ZERO;
     }
     if !s.training_shrink {
-        // 把缩圈推到极远的未来；仍保持非 sandbox，回合/胜负逻辑不变。
-        world.configure_shrink(1.0e9, 1.0e9);
+        // configure_shrink 会再乘以 √存活人数。留足 Fix64 的范围给所有训练场人数。
+        const TRAINING_NO_SHRINK_DELAY_SECS: f64 = 1.0e8;
+        world.configure_shrink(TRAINING_NO_SHRINK_DELAY_SECS, 1.0e9);
     }
     if !s.training_obstacles {
         world.obstacles.clear();
@@ -352,6 +361,37 @@ fn bot_pick_target(arena: Fix64, out_of_arena: bool, rng: &mut Rng) -> Vec2 {
     }
     let a = rng.next_fix() * Fix64::from_num(std::f64::consts::TAU);
     Vec2::new(r * cos(a), r * sin(a))
+}
+
+fn training_bot_cast(
+    bot: &game_core::player::Player,
+    target: &game_core::player::Player,
+    rng: &mut Rng,
+) -> Option<(SkillId, Option<Vec2>)> {
+    if !bot.alive || !target.alive || target.stealth() || bot.tied()
+        || bot.silenced() || bot.caster.is_busy() || bot.pos == target.pos
+    {
+        return None;
+    }
+    let distance_squared = (target.pos - bot.pos).length_squared();
+    let ready = |skill: SkillId| {
+        bot.caster.cooldown_remaining(skill) <= Fix64::ZERO
+            && !bot.tree_silenced(skill.tree())
+            && game_core::skill::cast_max_distance(
+                skill, bot.form_of(skill), bot.skill_level(skill), u32::from(bot.mastery[2]),
+            ).is_none_or(|range| distance_squared <= range * range)
+    };
+    let skill = if ready(SkillId::S000) {
+        SkillId::S000
+    } else {
+        let mut alternatives = [SkillId::S002, SkillId::S008].into_iter().filter(|&skill| ready(skill));
+        let first = alternatives.next()?;
+        match alternatives.next() {
+            Some(second) if rng.next_fix() >= Fix64::from_num(0.5) => second,
+            _ => first,
+        }
+    };
+    Some((skill, Some(target.pos)))
 }
 
 /// 训练场本轮是否结束：正常回合结束，**或玩家（0 号位）已阵亡**。
@@ -384,7 +424,8 @@ fn settle_round(world: &mut World, meta: &mut MatchState) {
     // 击杀结算（D6）：击杀分/金 + 连杀播报 + 死者连杀清零 + 助攻（伤害矩阵）。
     let kills = world.take_kills();
     for &(killer, victim) in &kills {
-        let is_first = meta.register_kill(killer);
+        let free_for_all = world.mode == 1 && meta.config.team_count == 1;
+        let is_first = meta.credit_kill(killer, !free_for_all || !world.eliminated_before(killer, victim));
         // 化身模式专属奖励（098c `AI` nn==3）：
         //   杀死化身 → 凶手 +`lo` 金（`ed()` 默认 1）；化身杀人 → 化身 +1 金。
         if world.mode == 3 {
@@ -398,14 +439,11 @@ fn settle_round(world: &mut World, meta: &mut MatchState) {
             eprintln!("[blood] 玩家{killer} 发出 First Blood!");
         }
         let victim_streak = meta.register_death(victim);
-        if let Some(label) = game_core::meta::MatchState::streak_label(victim_streak.max(3)) {
-            eprintln!("[streak] {} 结束了 {} 的{}!", killer, victim, if victim_streak >= 3 { label } else { "" });
+        if let Some(label) = game_core::meta::MatchState::streak_label(victim_streak) {
+            eprintln!("[streak] 玩家{killer} 终结了玩家{victim}的 {victim_streak} 连杀（{label}）");
         }
         if let Some(a) = world.assist_damager_of(victim, killer) {
             meta.register_assists(victim, killer, &[a]);
-        }
-        if victim_streak >= 3 {
-            eprintln!("[streak] 玩家{killer} 终结了 {victim_streak} 连杀");
         }
         // 化身模式（098c `AI` nn==3）：击杀**非化身**者，凶手 +1 金（literal +1）。
         if world.mode == 3 && world.avatar != Some(victim) {
@@ -472,6 +510,33 @@ fn settle_steam_ffa_frame(world: &mut World, meta: &mut MatchState, seq: u64) ->
     true
 }
 
+fn prepare_battle_world(world: &mut World, meta: &MatchState) {
+    for (profile, player) in meta.profiles.iter().zip(&mut world.players) {
+        player.apply_profile_sync(profile);
+    }
+    world.round_number = meta.round;
+    world.reset_round();
+}
+
+#[cfg(feature = "steam")]
+fn refresh_provisional_slots(roster: &[(u8, String, u64)], participants: &mut Vec<u64>, online: &mut Vec<u64>) {
+    if !roster.is_empty() && !participants.iter().copied().eq(roster.iter().map(|(_, _, id)| *id)) {
+        *participants = roster.iter().map(|(_, _, id)| *id).collect();
+        online.clone_from(participants);
+    }
+}
+
+#[cfg(feature = "steam")]
+fn authority_inputs(count: usize, entries: net::proto::FrameData) -> Vec<PlayerInput> {
+    let mut inputs = vec![PlayerInput::default(); count];
+    for (slot, bytes) in entries {
+        if let Some(input) = inputs.get_mut(usize::from(slot)) {
+            *input = game_core::netcode::decode_player_input(&bytes).unwrap_or_default();
+        }
+    }
+    inputs
+}
+
 #[cfg(feature = "steam")]
 fn service_finished_steam_recovery<T: net::Transport>(
     phase: MatchPhase,
@@ -480,6 +545,24 @@ fn service_finished_steam_recovery<T: net::Transport>(
     if let Some(host) = host.filter(|_| phase == MatchPhase::Finished) {
         // Serve cached frames and the settled snapshot while the results screen is open.
         host.poll(&mut vec![0; 256 * 1024]);
+    }
+}
+
+#[cfg(feature = "steam")]
+fn publish_steam_terminal_snapshot<T: net::Transport>(
+    host: &mut net::lockstep::HostLockstep<T>,
+    world: &World,
+    meta: &MatchState,
+) {
+    let world_bytes = game_core::world_ser::world_to_bytes(world);
+    let snapshot = game_core::world_ser::pack_snapshot(&world_bytes, meta);
+    let next_seq = host.next_seq();
+    if meta.phase == MatchPhase::Finished && uses_steam_ffa_boundary(true, world, meta) {
+        // A successor can recover the settled result even if its terminal
+        // frame never arrives and the original host immediately leaves.
+        host.broadcast_snapshot(snapshot, next_seq, 0xff);
+    } else {
+        host.set_snapshot(snapshot, next_seq);
     }
 }
 
@@ -1100,6 +1183,8 @@ struct Game {
     bot_rngs: Vec<Rng>,
     /// 靶子重选目标的倒计时（帧）；与 `bot_targets` 同长。
     bot_retarget: Vec<u32>,
+    /// 训练场陪练的最短出招间隔和初次错峰，单位为模拟帧。
+    bot_cast_wait: Vec<u32>,
     /// 「训练场设置」面板是否打开（主菜单「单机试验场」先经过它）。
     training_open: bool,
     /// 训练场设置面板当前选中行。
@@ -1572,7 +1657,9 @@ struct Game {
     steam_lb_requested: bool,
     /// Steam：本场战绩是否已上报（进入 Finished 只上报一次，避免每帧重复写）。
     #[cfg(feature = "steam")]
-    steam_stats_recorded: bool,
+    steam_stats_attempt: match_identity::StatsAttempt,
+    #[cfg(feature = "steam")]
+    steam_replay: Option<replay::Recorder>,
     /// Steam：结算界面展示的统计快照（场次/胜场/击杀）。
     #[cfg(feature = "steam")]
     steam_stats_snapshot: Option<net_steam::session::StatsSnapshot>,
@@ -1886,6 +1973,7 @@ impl Game {
             bot_targets,
             bot_rngs,
             bot_retarget,
+            bot_cast_wait: Vec::new(),
             training_open: false,
             training_row: 0,
             settings_msg: String::new(),
@@ -2137,7 +2225,9 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_lb_requested: false,
             #[cfg(feature = "steam")]
-            steam_stats_recorded: false,
+            steam_stats_attempt: Default::default(),
+            #[cfg(feature = "steam")]
+            steam_replay: None,
             #[cfg(feature = "steam")]
             steam_stats_snapshot: None,
             #[cfg(feature = "steam")]
@@ -2931,13 +3021,8 @@ impl Game {
         // （联网下 profiles 已经由 host 广播的完整配置统一；单机下按本地各玩家档案设置。）
         // 注：精通与形态也必须在此回灌——它们只在本机被直接写进 `world.players`，
         // 若漏同步，第二局起两端 `state_hash` 会不一致（client 报 desync）。
-        for (profile, p) in self.meta.profiles.iter().zip(self.world.players.iter_mut()) {
-            p.apply_profile_sync(profile);
-        }
-        // 诊断：同步后 world 各玩家技能等级。
+        prepare_battle_world(&mut self.world, &self.meta);
         eprintln!("[teardown] world post: {:?}", self.world.players.iter().enumerate().map(|(i, p)| (i as u32, p.skill_levels.to_vec())).collect::<Vec<_>>());
-        self.world.round_number = self.meta.round; // 岩浆随回合成长（098c，D9）
-        self.world.reset_round();
         if uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
             && self.world.round_number != self.present_round
         {
@@ -2946,6 +3031,7 @@ impl Game {
         }
         if self.app == AppState::Solo {
             apply_training_settings(&mut self.world, &self.local_settings);
+            self.bot_cast_wait.clear();
         }
         self.player_target = None;
         self.pending_cast = None;
@@ -3365,10 +3451,17 @@ impl Game {
     ///
     /// 行为由 `local_settings.training_move` 控制：
     /// - `Still`：直接返回（不动靶子）；
-    /// - `Wander`：在场地内随机漫游；**自身出界时目标点指向场内** → 被打出界会自己走回去。
+    /// - `Wander` / `Sparring`：随机漫游，出界时找回场内目标；陪练模式另发施法指令。
     ///
     /// 随机源为 seeded `Rng`（每个靶子一条）→ 同一套输入可复现，可写单测。
     fn bot_inputs(&mut self, inputs: &mut [PlayerInput]) {
+        #[cfg(feature = "bot-lab")]
+        if self.app == AppState::Solo && self.local_settings.training_move == local_settings::TrainingMove::Sparring {
+            for (slot, input) in inputs.iter_mut().enumerate().skip(1) {
+                *input = bot_lab::decide(&self.world, &self.meta, slot);
+            }
+            return;
+        }
         let n = inputs.len();
         if n <= 1 {
             return;
@@ -3378,6 +3471,14 @@ impl Game {
         }
         // 懒初始化：世界重建（进 Solo / 退菜单 / 开新一轮）后自动补齐。
         let bot_slots = n - 1;
+        let sparring = self.app == AppState::Solo
+            && self.local_settings.training_move == local_settings::TrainingMove::Sparring;
+        if sparring {
+            while self.bot_cast_wait.len() < bot_slots {
+                let stagger = (self.bot_cast_wait.len() as u32 + 1) * SPARRING_INITIAL_STAGGER;
+                self.bot_cast_wait.push(stagger);
+            }
+        }
         if self.bot_targets.len() < bot_slots {
             self.bot_targets.resize(bot_slots, None);
         }
@@ -3412,6 +3513,19 @@ impl Game {
                 self.bot_retarget[bot_idx] = BOT_RETARGET_FRAMES;
             }
             input.set_target = self.bot_targets[bot_idx];
+            if sparring {
+                let wait = &mut self.bot_cast_wait[bot_idx];
+                *wait = wait.saturating_sub(1);
+                if *wait == 0 {
+                    input.cast = training_bot_cast(
+                        &self.world.players[i], &self.world.players[PLAYER_ID as usize],
+                        &mut self.bot_rngs[bot_idx],
+                    );
+                    if input.cast.is_some() {
+                        *wait = SPARRING_CAST_INTERVAL;
+                    }
+                }
+            }
         }
     }
 
@@ -5107,8 +5221,6 @@ impl Game {
                                 return true;
                             }
                             EscapeChoice::QuitGame => {
-                                // 主动退出游戏：广播 Leave（best-effort，别人立即迁移）再退出。
-                                self.broadcast_steam_leave();
                                 ctx.request_quit();
                                 return true;
                             }
@@ -6643,6 +6755,7 @@ impl Game {
         for ev in combat_events {
             use game_core::world::CombatEvent;
             match ev {
+                CombatEvent::Trace { .. } => {}
                 CombatEvent::MultiHit { pos, vampire, .. } => {
                     if vampire {
                         self.audio.play(audio::AudioCue::AnnVampire);
@@ -6811,10 +6924,15 @@ impl Game {
                 self.push_kill_feed(killer, victim);
                 if let Some(k) = killer {
                     self.audio.play(audio::AudioCue::CombatKill);
-                    if let Some(slot) = self.present_streak.get_mut(k as usize) {
+                    let free_for_all = self.world.mode == 1 && self.meta.config.team_count == 1;
+                    let count = if free_for_all && self.world.eliminated_before(k, victim) {
+                        0
+                    } else if let Some(slot) = self.present_streak.get_mut(k as usize) {
                         *slot += 1;
-                    }
-                    let count = self.present_streak.get(k as usize).copied().unwrap_or(1);
+                        *slot
+                    } else {
+                        1
+                    };
                     let who = self.player_label(k);
                     let vl = self.player_label(victim);
                     if !self.present_first_blood {
@@ -7682,6 +7800,7 @@ impl event::EventHandler for Game {
             if self.steam_active() && !self.steam_in_lobby && self.steam_net_ticks % 600 == 1 {
                 self.persist_rejoin_session();
             }
+            self.steam_takeover_finished_if_owner()?;
             service_finished_steam_recovery(self.meta.phase, self.steam_host_ls.as_mut());
         }
 
@@ -7992,6 +8111,7 @@ impl event::EventHandler for Game {
                                 // First-round team assignment uses the finalized participant slots.
                                 if stage_first {
                                     self.stage_world_for_participants(p, STEAM_SEED);
+                                    self.begin_steam_replay(host.next_seq());
                                 }
                                 assign_steam_shop_teams(&self.meta, &mut all);
                                 host.broadcast_final_cfgs(&all);
@@ -8003,6 +8123,7 @@ impl event::EventHandler for Game {
                                 host.mark_online_dirty();
                                 let stage = if stage_first { "pre-game" } else { "next round" };
                                 eprintln!("[steam-host] synced {} player configs -> {stage} (round {}), participants={p}, ids={pids:?}", all.len(), self.meta.round);
+                                let next_seq = host.next_seq();
                                 self.steam_host_ls = Some(host); // 归还 host，释放 borrow 后重建 world
                                 self.apply_player_cfgs(&all);
                                 if !shop_configs_match(&self.meta, &all) {
@@ -8012,6 +8133,7 @@ impl event::EventHandler for Game {
                                     return Ok(());
                                 }
                                 self.teardown_round_end();
+                                self.record_steam_replay_shop(next_seq, &all);
                                 self.net_cfg = NetCfgSync::HostVerify(now);
                                 self.pre_game_config = false;
                                 self.accumulator = 0.0;
@@ -8101,14 +8223,8 @@ impl event::EventHandler for Game {
                                 if seq < 30 {
                                     logging::log(&format!("[steam-host] emit seq={seq}, n_entries={}", frame.len()));
                                 }
-                                let n = self.world.players.len();
-                                let mut inputs = vec![PlayerInput::default(); n];
-                                for (idx, bytes) in frame {
-                                    if (idx as usize) < n {
-                                        inputs[idx as usize] =
-                                            game_core::netcode::decode_player_input(&bytes).unwrap_or_default();
-                                    }
-                                }
+                                let recorded = self.steam_replay.as_ref().map(|_| frame.clone());
+                                let inputs = authority_inputs(self.world.players.len(), frame);
                                 self.step_sim(inputs, ticking);
                                 let deathmatch_finished = self.meta.settle_deathmatch_frame(&mut self.world);
                                 self.note_self_cast();
@@ -8163,10 +8279,12 @@ impl event::EventHandler for Game {
                                     ));
                                     self.host_emit_stats.reset();
                                 }
-                                if self.finish_steam_battle_frame(seq, deathmatch_finished) {
-                                    let world = game_core::world_ser::world_to_bytes(&self.world);
-                                    let snapshot = game_core::world_ser::pack_snapshot(&world, &self.meta);
-                                    host.set_snapshot(snapshot, host.next_seq());
+                                let terminal = self.finish_steam_battle_frame(seq, deathmatch_finished);
+                                if let Some(entries) = recorded {
+                                    self.record_steam_replay_frame(seq, entries, terminal);
+                                }
+                                if terminal {
+                                    publish_steam_terminal_snapshot(&mut host, &self.world, &self.meta);
                                     self.accumulator = 0.0;
                                     break;
                                 }
@@ -8278,6 +8396,7 @@ impl event::EventHandler for Game {
                                     // 否则 client 会停在“全量在线” → 与 host 的“已离开”标记不一致。
                                     eprintln!("[steam-client] got participants ids={ids:?}");
                                 }
+                                let cli_next_seq_for_trace = cli.expect_seq();
                                 self.steam_cli_ls = Some(cli); // 归还 cli，释放 borrow 后重建 world
                                 // 首局开局：用 host 广播的参与玩家数重建 world/meta（不满员时两端角色一致），
                                 // 并把本机索引更新为“在参与列表中的位置”（原 index 可能因缺席而收缩）。
@@ -8299,6 +8418,7 @@ impl event::EventHandler for Game {
                                     return Ok(());
                                 }
                                 self.teardown_round_end();
+                                self.trace_steam_replay_checkpoint("shop", cli_next_seq_for_trace, true);
                                 self.net_cfg = NetCfgSync::ClientVerify(digest);
                                 self.pre_game_config = false;
                                 self.accumulator = 0.0;
@@ -8408,14 +8528,7 @@ impl event::EventHandler for Game {
                                     }
                                     self.last_step_wall = now;
                                 }
-                                let n = self.world.players.len();
-                                let mut inputs = vec![PlayerInput::default(); n];
-                                for (idx, bytes) in ents {
-                                    if (idx as usize) < n {
-                                        inputs[idx as usize] =
-                                            game_core::netcode::decode_player_input(&bytes).unwrap_or_default();
-                                    }
-                                }
+                                let inputs = authority_inputs(self.world.players.len(), ents);
                                 self.step_sim(inputs, ticking);
                                 let deathmatch_finished = self.meta.settle_deathmatch_frame(&mut self.world);
                                 self.note_self_cast();
@@ -8448,7 +8561,9 @@ impl event::EventHandler for Game {
                                     self.client_input_stats.reset();
                                     self.client_pending_max = 0;
                                 }
-                                if self.finish_steam_battle_frame(last, deathmatch_finished) {
+                                let terminal = self.finish_steam_battle_frame(last, deathmatch_finished);
+                                self.trace_steam_replay_checkpoint("frame", last, terminal);
+                                if terminal {
                                     self.accumulator = 0.0;
                                     break;
                                 }
@@ -8712,7 +8827,7 @@ impl event::EventHandler for Game {
                             if (me as usize) < n {
                                 inputs[me as usize] = self.local_player_input();
                             }
-                            self.bot_inputs(&mut inputs); // 靶子漫游
+                            self.bot_inputs(&mut inputs);
                             self.step_sim(inputs, ticking);
                             self.note_self_cast();
                         } else {
@@ -8963,6 +9078,8 @@ impl Game {
     /// - `false`（对局结束/干净退出房间）→ 清会话与提示。
     #[cfg_attr(not(feature = "steam"), allow(unused_variables))]
     fn reset_to_main_menu(&mut self, keep_rejoin: bool) {
+        #[cfg(feature = "steam")]
+        self.end_partial_steam_replay("returned to main menu");
         // 主菜单与 Solo 共用同一份训练场世界/配置（金币 9999 / 轮数不终局）。
         let (w, m) = solo_world_and_meta_with_settings(self.local_settings.training_bots, &self.local_settings);
         self.world = w;
@@ -8986,10 +9103,12 @@ impl Game {
             // 先清 Rich Presence：会话还活着（lockstep 仍持有 transport）时才写得到，
             // 一旦下面把 lockstep 丢掉，Steam Client 就没了，好友会一直看到「加入游戏」。
             self.steam_clear_presence();
+            // Keep the departing lobby ID for both LeaveLobby and rejoin history.
+            let departing_lobby = self.steam_lobby_id.take();
             // 退出对局时也离开 Steam 大厅，避免后端仍占席位（幽灵成员，要等平台超时才消失）。
             // 房间阶段的 Q 走 steam_leave_room 已 leave；此处覆盖「Esc/Q 直接退对局」的路径。
             // 重复 leave 为 no-op（Steam 对未在房内的 leave 调用安全）。
-            if let Some(lid) = self.steam_lobby_id {
+            if let Some(lid) = departing_lobby {
                 let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
                 if let Some(host) = self.steam_host_ls.as_ref() {
                     host.transport_ref().matchmaking().leave_lobby(lobby);
@@ -9029,7 +9148,6 @@ impl Game {
             self.steam_roster_all_ready = false;
             self.steam_all_ready = false;
             self.steam_roster = Vec::new();
-            self.steam_lobby_id = None;
             self.steam_room_locked = false;
             self.steam_lobby_menu = false;
             self.steam_lobby_create = false;
@@ -9064,7 +9182,7 @@ impl Game {
             self.steam_cfg_wait_since = 0.0;
             self.steam_played_with = Vec::new();
             // 本场战绩上报标记/提示条复位（下一场重新上报）。
-            self.steam_stats_recorded = false;
+            self.steam_stats_attempt = Default::default();
             self.steam_stats_snapshot = None;
             self.steam_toast = (String::new(), 0.0);
             // R7：清除暂停 UI 状态。
@@ -9077,7 +9195,7 @@ impl Game {
             self.steam_rejoin_ticks = 0;
             // H1/H2：历史记录——离场/回菜单**保留**（不删）；只有“对局正常结束”（`keep_rejoin=false`）才把当前局标 ended。
             if !keep_rejoin {
-                if let Some(lid) = self.steam_lobby_id {
+                if let Some(lid) = departing_lobby {
                     rejoin::mark_ended(&rejoin::default_path(), lid);
                 }
             }
@@ -9097,6 +9215,7 @@ impl Game {
         self.bot_targets = Vec::new();
         self.bot_rngs = Vec::new();
         self.bot_retarget = Vec::new();
+        self.bot_cast_wait.clear();
         self.player_target = None;
         self.pending_cast = None;
         self.pending_skill = None;
@@ -9359,14 +9478,8 @@ impl Game {
                 }
             }
         }
-        // 首局学习期尚未配置同步 → `steam_participants` 可能仍空；用 **roster 兜底**填上（**无论 roster 是否刚变化**：
-        // 进房时 `steam_roster` 已由 `finish_enter_steam_mode` 填好 → `changed=false` 会跳过填充）。
-        // 否则“学习期 host 掉线→迁移接管”会因参与列表为空而建成 1 人局（实测 TAKEOVER player 0/1）。
-        if self.steam_participants.is_empty() && !self.steam_roster.is_empty() {
-            let mut pairs: Vec<(u8, u64)> = self.steam_roster.iter().map(|(s, _, id)| (*s, *id)).collect();
-            pairs.sort_by_key(|(s, _)| *s);
-            self.steam_participants = pairs.into_iter().map(|(_, id)| id).collect();
-            self.steam_online = self.steam_participants.clone();
+        if self.steam_in_lobby {
+            refresh_provisional_slots(&self.steam_roster, &mut self.steam_participants, &mut self.steam_online);
         }
         // host：同步刷新 lockstep 的 client 身份表（late-join 端此前会缺 id → participant_ids 产出 0）。
         if self.steam_host_ls.is_some() {
@@ -9923,6 +10036,11 @@ impl Game {
             self.accumulator = 0.0;
             return Ok(());
         }
+        // host 与 client 都节流刷新成员名单（读到 lobby 实际成员，后者加入/离开都能看到）。
+        self.steam_roster_refresh_ticks = self.steam_roster_refresh_ticks.wrapping_add(1);
+        if self.steam_roster_refresh_ticks % 30 == 1 {
+            self.steam_refresh_roster();
+        }
         if entered_config {
             // 早加入者的 world/profiles 是**进房时**按当时大厅人数建的（可能少于现在）；而槽位/索引按**当前**
             // 大厅算 ⇒ `self_index()` 可能超出 profiles 范围 → 学习界面查不到本机档案而“空白”。
@@ -9940,11 +10058,6 @@ impl Game {
             self.pre_game_config = true; // 供 Fighting 分支 stage_first 判断（首局重建 world）
             // 注：旧的「配好 build_done」机制已废弃（本流程用 all_cfgs 配置同步 + 倒计时驱动），故无字段需清。
             self.net_cfg = NetCfgSync::Idle;
-        }
-        // host 与 client 都节流刷新成员名单（读到 lobby 实际成员，后者加入/离开都能看到）。
-        self.steam_roster_refresh_ticks = self.steam_roster_refresh_ticks.wrapping_add(1);
-        if self.steam_roster_refresh_ticks % 30 == 1 {
-            self.steam_refresh_roster();
         }
         // 节流刷新 ping 与头像（房间界面显示延迟/头像）。
         self.steam_refresh_network_info(ctx);
@@ -10855,7 +10968,7 @@ impl Game {
         // 会话已被消费（成功），下次回主菜单允许再初始化一次。
         self.steam_session_tried = false;
         // 新一场：允许重新上报战绩（进新房间的入口）。
-        self.steam_stats_recorded = false;
+        self.steam_stats_attempt = Default::default();
         self.steam_stats_snapshot = None;
         self.steam_toast = (String::new(), 0.0);
         if let Some(rj) = rejoin.as_ref() {
@@ -10932,6 +11045,7 @@ impl Game {
         if new_host == 0 || new_host == self.steam_my_id {
             return false;
         }
+        self.end_partial_steam_replay("host handed authority to another node");
         let my_index = self
             .steam_participants
             .iter()
@@ -12891,6 +13005,7 @@ impl Game {
         self.bot_targets.clear();
         self.bot_rngs.clear();
         self.bot_retarget.clear();
+        self.bot_cast_wait.clear();
         self.audio.play(audio::AudioCue::UiConfirm);
     }
 
@@ -12912,6 +13027,7 @@ impl Game {
         self.bot_targets.clear();
         self.bot_rngs.clear();
         self.bot_retarget.clear();
+        self.bot_cast_wait.clear();
         self.audio.play(audio::AudioCue::UiConfirm);
         self.push_banner(
             i18n::t("训练场已重置").to_string(),
@@ -12931,6 +13047,7 @@ impl Game {
             1 => match self.local_settings.training_move {
                 local_settings::TrainingMove::Still => i18n::t("静止（纯靶子）").to_string(),
                 local_settings::TrainingMove::Wander => i18n::t("漫游").to_string(),
+                local_settings::TrainingMove::Sparring => i18n::t("移动施法").to_string(),
             },
             2 => if self.local_settings.training_lava { i18n::t("开").to_string() } else { i18n::t("关").to_string() },
             3 => if self.local_settings.training_shrink { i18n::t("开").to_string() } else { i18n::t("关").to_string() },
@@ -12938,7 +13055,7 @@ impl Game {
         }
     }
 
-    /// 调整训练场设置（`delta` 仅用于数量行；移动行左右任一方向都切换）。
+    /// 调整训练场设置，数量与陪练行为按方向切换。
     fn training_adjust(&mut self, delta: i32) {
         match self.training_row {
             0 => {
@@ -12950,7 +13067,7 @@ impl Game {
                 self.local_settings.training_bots = n;
             }
             1 => {
-                self.local_settings.training_move = self.local_settings.training_move.next();
+                self.local_settings.training_move = self.local_settings.training_move.cycle(delta);
             }
             2 => self.local_settings.training_lava = !self.local_settings.training_lava,
             3 => self.local_settings.training_shrink = !self.local_settings.training_shrink,
@@ -14161,7 +14278,10 @@ impl winit::application::ApplicationHandler for GameApp {
             let res = self.game.quit_event(&mut self.ctx);
             self.ctx.fields.quit_requested = false;
             match res {
-                Ok(false) => self.ctx.fields.continuing = false,
+                Ok(false) => {
+                    self.game.broadcast_steam_leave();
+                    self.ctx.fields.continuing = false;
+                }
                 Ok(true) => {}
                 Err(e) => {
                     eprintln!("Error on quit_event: {e:?}");
@@ -14218,9 +14338,7 @@ impl winit::application::ApplicationHandler for GameApp {
                     .resize_event(&mut self.ctx, size.width as f32, size.height as f32);
             }
             WindowEvent::CloseRequested => {
-                if let Ok(false) = self.game.quit_event(&mut self.ctx) {
-                    self.ctx.fields.continuing = false;
-                }
+                self.ctx.request_quit();
             }
             WindowEvent::Focused(gained) => {
                 let _ = self.game.focus_event(&mut self.ctx, gained);
@@ -14307,6 +14425,9 @@ impl winit::application::ApplicationHandler for GameApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        if self.ctx.fields.quit_requested || !self.ctx.fields.continuing {
+            return;
+        }
         self.ctx.time.tick();
         if let Err(e) = self.game.update(&mut self.ctx) {
             eprintln!("Error on update: {e:?}");
@@ -14338,6 +14459,31 @@ fn main() -> GameResult {
     // 解析命令行（可选直通入口）：--join <host:port> / --host <port> [--players N] / --solo。
     // 若无任一参数 → 进主菜单选择。
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "bot-lab")]
+    if args.get(1).is_some_and(|arg| arg == "--bot-duel") {
+        return bot_lab::run(&args[2..]).map_err(ggez::GameError::CustomError);
+    }
+    #[cfg(feature = "bot-lab")]
+    if args.get(1).is_some_and(|arg| arg == "--analyze-bot-replay") {
+        return bot_lab::analyze(&args[2..]).map_err(|e| ggez::GameError::CustomError(e.to_string()));
+    }
+    #[cfg(feature = "steam")]
+    {
+        if let Some(index) = args.iter().position(|arg| arg == "--verify-replay") {
+            let result = args.get(index + 1)
+                .ok_or_else(|| "--verify-replay requires a file path".to_string())
+                .and_then(|path| replay::verify_file(std::path::Path::new(path)).map_err(|e| e.to_string()));
+            match result {
+                Ok(summary) => println!("{summary}"),
+                Err(error) => {
+                    eprintln!("FAIL {error}");
+                    return Err(ggez::GameError::CustomError(error));
+                }
+            }
+            return Ok(());
+        }
+        replay::set_capture_enabled(args.iter().any(|arg| arg == "--record-replay"));
+    }
     // 无窗口 CLI：导出图标键→名对照表（供 tools/gen_demo_icon_pack.py 使用），打印后退出。
     if args.iter().any(|a| a == "--dump-icon-keys") {
         for (stem, name) in icon_pack::key_entries() {
@@ -14437,6 +14583,30 @@ mod tests {
     }
 
     #[test]
+    fn ffa_posthumous_kill_earns_points_without_restarting_streak() {
+        use super::{settle_round, Fix64, MatchConfig, MatchState, PlayerInput, Vec2, World};
+
+        let mut world = World::new(3, 21);
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], game_core::MAX_SKILL_SLOTS);
+        meta.enter_first_round();
+        // C previously hit B. A eliminates C, then B dies from the lava
+        // with C still credited for the knockback.
+        for (victim, attacker) in [(1, 0), (2, 1)] {
+            let player = &mut world.players[victim];
+            player.pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+            player.hp = Fix64::from_num(0.1);
+            player.last_hit_by = Some(attacker);
+            world.step(vec![PlayerInput::default(); 3], Fix64::from_num(1.0 / 60.0));
+            assert!(!world.players[victim].alive);
+        }
+        settle_round(&mut world, &mut meta);
+        let posthumous = &meta.profiles[1];
+        assert_eq!((posthumous.total_kills, posthumous.score), (1, 1));
+        assert_eq!(posthumous.current_streak, 0);
+        assert_eq!(meta.profiles[0].current_streak, 1);
+    }
+
+    #[test]
     fn ffa_settlement_clears_lava_victim_streak_without_creating_a_kill() {
         use super::{settle_round, Fix64, MatchConfig, MatchState, PlayerInput, Vec2, World};
 
@@ -14463,19 +14633,25 @@ mod tests {
     #[cfg(feature = "steam")]
     #[test]
     fn steam_ffa_terminal_frame_is_committed_once_across_three_peers() {
-        check_steam_ffa_terminal_frame(false);
+        check_steam_ffa_terminal_frame(false, false);
     }
 
     #[cfg(feature = "steam")]
     #[test]
     fn steam_finished_host_serves_terminal_frame_and_rejoin_snapshot() {
-        check_steam_ffa_terminal_frame(true);
+        check_steam_ffa_terminal_frame(true, false);
     }
 
     #[cfg(feature = "steam")]
-    fn check_steam_ffa_terminal_frame(final_round: bool) {
+    #[test]
+    fn steam_ffa_successor_can_recover_when_neither_client_received_terminal_frame() {
+        check_steam_ffa_terminal_frame(true, true);
+    }
+
+    #[cfg(feature = "steam")]
+    fn check_steam_ffa_terminal_frame(final_round: bool, migrate_after_lost_frame: bool) {
         use super::{
-            service_finished_steam_recovery, settle_steam_ffa_frame, Fix64, MatchConfig,
+            publish_steam_terminal_snapshot, service_finished_steam_recovery, settle_steam_ffa_frame, Fix64, MatchConfig,
             MatchPhase, MatchState, PlayerInput, Vec2, World,
         };
         use game_core::netcode::{decode_player_input, encode_player_input};
@@ -14592,7 +14768,42 @@ mod tests {
             assert_eq!(metas[0].phase, MatchPhase::Finished);
             let terminal_world = world_to_bytes(&worlds[0]);
             let snapshot = pack_snapshot(&terminal_world, &metas[0]);
-            host.set_snapshot(snapshot.clone(), host.next_seq());
+            publish_steam_terminal_snapshot(&mut host, &worlds[0], &metas[0]);
+            if migrate_after_lost_frame {
+                {
+                    let mut mail = mail.borrow_mut();
+                    // Neither peer gets frame 1. Only the eventual successor
+                    // receives the finished snapshot before the old host leaves.
+                    mail.get_mut(&peer(200)).unwrap().retain(|(_, bytes)| {
+                        !matches!(Packet::decode(bytes), Some(Packet::Frame { seq: 1, .. }))
+                    });
+                    mail.get_mut(&peer(300)).unwrap().clear();
+                }
+                drop(host);
+                let [mut successor, mut returning] = clients;
+                assert!(successor.step_frame(&mut buf).unwrap().is_none());
+                assert!(returning.step_frame(&mut buf).unwrap().is_none());
+                assert_eq!(successor.expect_seq(), 1);
+                assert_eq!(returning.expect_seq(), 1);
+                let recovered = successor.take_takeover_world()
+                    .expect("a successor needs a finished snapshot when no client received the terminal frame");
+                assert_eq!((recovered.seq, recovered.index, recovered.meta.phase), (2, 1, MatchPhase::Finished));
+                assert_eq!(recovered.meta.round_placements, [vec![0, 1, 2]]);
+                let recovered_bytes = pack_snapshot(&world_to_bytes(&recovered.world), &recovered.meta);
+                let mut successor = HostLockstep::takeover(
+                    successor, 1, 3, vec![0, 2], vec![None, Some(peer(300))],
+                    vec![true, false], vec![Some(100), Some(300)], Some((recovered_bytes, recovered.seq)),
+                );
+                successor.set_local_identity(200);
+                returning.retarget_host(peer(200));
+                returning.send_reconnect_req(300).unwrap();
+                service_finished_steam_recovery(MatchPhase::Finished, Some(&mut successor));
+                let result = returning.recv_rejoined_world(&mut buf, true).unwrap().unwrap();
+                assert_eq!((result.seq, result.index), (2, 2));
+                assert_eq!(pack_snapshot(&world_to_bytes(&result.world), &result.meta), snapshot);
+                assert_eq!(successor.next_seq(), 2);
+                return;
+            }
             // B misses the terminal frame and asks the host for a resend.
             mail.borrow_mut().get_mut(&peer(200)).unwrap().clear();
             transport(200)
@@ -15194,6 +15405,88 @@ mod tests {
     }
 
     #[test]
+    fn training_without_shrink_supports_every_dummy_count() {
+        let settings = local_settings::LocalSettings {
+            training_shrink: false,
+            ..Default::default()
+        };
+        for bots in local_settings::TRAINING_BOTS_MIN..=local_settings::TRAINING_BOTS_MAX {
+            let (mut world, _) = solo_world_and_meta_with_settings(bots, &settings);
+            let radius = world.arena_radius;
+            assert!(world.shrink_remaining_secs() > 3600.0);
+            world.reset_round();
+            assert!(world.shrink_remaining_secs() > 3600.0);
+            let inputs = vec![PlayerInput::default(); world.players.len()];
+            world.step(inputs, Fix64::from_num(TICK));
+            assert_eq!(world.arena_radius, radius);
+        }
+    }
+
+    #[test]
+    fn sparring_uses_both_fallback_skills_and_checks_range_and_stealth() {
+        use game_core::player::BuffKind;
+        let mut world = World::new(2, 21);
+        let (human, bots) = world.players.split_at_mut(1);
+        let target = &mut human[0];
+        let bot = &mut bots[0];
+        bot.pos = Vec2::ZERO;
+        target.pos = Vec2::new(Fix64::from_num(400), Fix64::ZERO);
+        let mut rng = Rng::new(21);
+
+        assert_eq!(super::training_bot_cast(bot, target, &mut rng), Some((SkillId::S000, Some(target.pos))));
+        bot.caster.begin_cooldown(SkillId::S000, 1, false);
+        let choices: Vec<_> = (0..16).map(|_| super::training_bot_cast(bot, target, &mut rng).unwrap().0).collect();
+        assert!(choices.iter().all(|s| matches!(s, SkillId::S002 | SkillId::S008)));
+        assert!(choices.contains(&SkillId::S002) && choices.contains(&SkillId::S008));
+        target.pos.x = Fix64::from_num(900);
+        assert_eq!(super::training_bot_cast(bot, target, &mut rng).unwrap().0, SkillId::S008);
+        target.pos.x = Fix64::from_num(1300);
+        assert!(super::training_bot_cast(bot, target, &mut rng).is_none());
+        target.pos.x = Fix64::from_num(400);
+        target.add_buff(BuffKind::Stealth, 1.0);
+        assert!(super::training_bot_cast(bot, target, &mut rng).is_none());
+    }
+
+    #[test]
+    fn sparring_casts_go_through_world_effects_and_normal_cooldowns() {
+        let mut world = World::new(2, 21);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = Vec2::new(Fix64::from_num(400), Fix64::ZERO);
+        world.players[1].pos = Vec2::ZERO;
+        let dt = Fix64::from_num(super::TICK);
+        let mut rng = Rng::new(21);
+        let mut inputs = vec![PlayerInput::default(); 2];
+        inputs[1].cast = super::training_bot_cast(&world.players[1], &world.players[0], &mut rng);
+        assert_eq!(inputs[1].cast.unwrap().0, SkillId::S000);
+        world.step(inputs, dt);
+        let mut saw_fireball = false;
+        for _ in 0..90 {
+            saw_fireball |= world.projectiles.iter().any(|p| p.owner == 1);
+            world.step(vec![PlayerInput::default(); 2], dt);
+            if !world.players[1].caster.is_busy()
+                && world.players[1].caster.cooldown_remaining(SkillId::S000) > Fix64::ZERO
+            {
+                break;
+            }
+        }
+        assert!(saw_fireball || world.projectiles.iter().any(|p| p.owner == 1));
+        assert!(world.players[1].caster.cooldown_remaining(SkillId::S000) > Fix64::ZERO);
+        world.players[1].caster.begin_cooldown(SkillId::S008, 1, false);
+        let mut inputs = vec![PlayerInput::default(); 2];
+        inputs[1].cast = super::training_bot_cast(&world.players[1], &world.players[0], &mut rng);
+        assert_eq!(inputs[1].cast.unwrap().0, SkillId::S002);
+        world.step(inputs, dt);
+        for _ in 0..90 {
+            world.step(vec![PlayerInput::default(); 2], dt);
+            if world.players[1].caster.cooldown_remaining(SkillId::S002) > Fix64::ZERO {
+                break;
+            }
+        }
+        assert!(world.players[1].caster.cooldown_remaining(SkillId::S002) > Fix64::ZERO);
+    }
+
+    #[test]
     fn bot_targets_stay_inside_arena_and_return_when_out() {
         use super::bot_pick_target;
         use game_core::fix::Fix64;
@@ -15438,6 +15731,28 @@ mod tests {
             parse_app_from_args(&s(&["exe", "--join", "127.0.0.1:5199"])),
             AppState::LanJoin { addr: "127.0.0.1:5199".parse().unwrap() }
         );
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn late_join_then_first_shop_takeover_keeps_assigned_profiles() {
+        use net_steam::lobby::{LobbyPlayerTable, SteamID};
+        let (mut ids, mut online) = (Vec::new(), Vec::new());
+        for clients in [vec![SteamID(30)], vec![SteamID(30), SteamID(20)]] {
+            let table = LobbyPlayerTable::new(SteamID(10), clients);
+            let roster = table.identities_in_order().into_iter()
+                .map(|(slot, id)| (slot, String::new(), id.0)).collect::<Vec<_>>();
+            refresh_provisional_slots(&roster, &mut ids, &mut online);
+        }
+        let mut meta = MatchState::new(Default::default(), &[0, 1, 2], 8);
+        meta.begin_first_round_config();
+        meta.profiles[2].gold = 17;
+        assert_eq!(super::steam::elect_new_host(30, 10, &online), 30);
+        assert!(super::steam::takeover_slot(&[10, 30], 3, 30, 2).is_none());
+        assert!(super::steam::takeover_slot(&[10, 30, 20], 3, 30, 2).is_none());
+        let slot = usize::from(super::steam::takeover_slot(&ids, 3, 30, 2).unwrap());
+        assert_eq!(meta.profiles[slot].gold, 17);
+        assert_eq!(ids, [10, 20, 30]);
     }
 
     /// 好友接受邀请、而本游戏没在运行时，Steam 会用我们的 connect 串冷启动游戏

@@ -1,7 +1,7 @@
 //! Steam AppID 与「版本能力」开关（**编译期**决定，不靠文件夹里的 `steam_appid.txt`）。
 //!
 //! 同一份源码编出两个产物：
-//! - **正式版**（默认，AppID `908660`）：工坊 / 成就 / 天梯 / 云全部可用；
+//! - **正式版**（默认，AppID `908660`）：支持工坊和云；暂缓 Steam 累计战绩、成就和榜单。
 //! - **demo**（`--features client/demo`，AppID `1042120`）：玩法与正式版一致（训练场 + PvP + Steam 大厅），
 //!   但**创意工坊 / 成就 / 天梯不提供**（demo app 在 Steamworks 后台也没配这些），云退化为纯本地。
 //!
@@ -41,10 +41,10 @@ pub fn workshop_enabled() -> bool {
     !IS_DEMO
 }
 
-/// 成就 / 统计 / 天梯是否可用（demo 不提供）。
+/// Steam 累计战绩、成就和榜单暂缓开放，等统计口径确定后再启用。
 #[cfg_attr(not(feature = "steam"), allow(dead_code))]
 pub fn stats_enabled() -> bool {
-    !IS_DEMO
+    false
 }
 
 #[cfg(test)]
@@ -57,12 +57,13 @@ mod tests {
         if IS_DEMO {
             assert_eq!(APP_ID, APP_ID_DEMO);
             assert_eq!(APP_ID, 1_042_120);
-            assert!(!workshop_enabled() && !stats_enabled(), "demo 不提供工坊/统计");
+            assert!(!workshop_enabled(), "demo 不提供工坊");
         } else {
             assert_eq!(APP_ID, APP_ID_FULL);
             assert_eq!(APP_ID, 908_660);
-            assert!(workshop_enabled() && stats_enabled());
+            assert!(workshop_enabled());
         }
+        assert!(!stats_enabled(), "正式版及 demo 均暂停 Steam 累计战绩");
         assert_eq!(app_id_str(), APP_ID.to_string());
         assert!(workshop_url().contains(&app_id_str()), "工坊链接必须指向本 app");
     }

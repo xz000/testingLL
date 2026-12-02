@@ -532,13 +532,15 @@ impl LocalSettings {
     }
 }
 
-/// 训练场靶子的移动方式。
+/// 训练场靶子的行为。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TrainingMove {
     /// 不动（纯靶子）。
     Still,
     /// 场地内随机漫游（出界时目标点指向场内 → 会自己走回来）。
     Wander,
+    /// 漫游并使用技能攻击玩家。
+    Sparring,
 }
 
 impl TrainingMove {
@@ -547,6 +549,7 @@ impl TrainingMove {
         match self {
             TrainingMove::Still => "still",
             TrainingMove::Wander => "wander",
+            TrainingMove::Sparring => "sparring",
         }
     }
 
@@ -554,16 +557,20 @@ impl TrainingMove {
     pub fn from_code(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "still" | "static" | "0" => TrainingMove::Still,
+            "sparring" => TrainingMove::Sparring,
             _ => TrainingMove::Wander,
         }
     }
 
-    /// 下一个选项（UI 左右切换用）。
-    pub fn next(self) -> Self {
-        match self {
-            TrainingMove::Still => TrainingMove::Wander,
-            TrainingMove::Wander => TrainingMove::Still,
-        }
+    /// 向左或向右循环切换选项。
+    pub fn cycle(self, delta: i32) -> Self {
+        let modes = [Self::Still, Self::Wander, Self::Sparring];
+        let index = match self {
+            Self::Still => 0,
+            Self::Wander => 1,
+            Self::Sparring => 2,
+        };
+        modes[(index + delta.signum()).rem_euclid(modes.len() as i32) as usize]
     }
 }
 
@@ -1287,7 +1294,12 @@ mod tests {
         assert!(!parse("training_shrink=off\n").training_shrink);
         assert!(!parse("training_obstacles=false\n").training_obstacles);
         assert!(parse("training_lava=on\ntraining_shrink=1\ntraining_obstacles=yes\n").training_obstacles);
-        assert_eq!(TrainingMove::Still.next(), TrainingMove::Wander);
+        assert_eq!(TrainingMove::Still.cycle(1), TrainingMove::Wander);
+        assert_eq!(TrainingMove::Wander.cycle(1), TrainingMove::Sparring);
+        assert_eq!(TrainingMove::Sparring.cycle(-1), TrainingMove::Wander);
+        assert_eq!(TrainingMove::Still.cycle(-1), TrainingMove::Sparring);
+        let sparring = parse("training_move=sparring\n");
+        assert_eq!(parse(&serialize(&sparring)).training_move, TrainingMove::Sparring);
         // roundtrip
         let s = parse("training_bots=5\ntraining_move=still\ntraining_lava=0\ntraining_shrink=0\ntraining_obstacles=0\n");
         let back = parse(&serialize(&s));

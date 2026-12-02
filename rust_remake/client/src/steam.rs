@@ -119,9 +119,36 @@ pub(crate) struct SteamMigrationOrigin {
 }
 
 #[cfg(feature = "steam")]
+pub(crate) fn takeover_slot(ids: &[u64], players: usize, me: u64, slot: u8) -> Option<u8> {
+    if ids.len() != players || ids.get(usize::from(slot)) != Some(&me)
+        || ids.iter().enumerate().any(|(i, id)| *id == 0 || ids[..i].contains(id))
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+#[cfg(feature = "steam")]
 impl SteamMigrationOrigin {
     fn capture<T: net::Transport>(cli: &mut net::lockstep::ClientLockstep<T>) -> Self {
         Self { host: cli.host_peer(), baseline: cli.take_takeover_world() }
+    }
+
+    fn capture_finished<T: net::Transport>(
+        cli: &mut net::lockstep::ClientLockstep<T>,
+        owner: u64,
+        me: u64,
+        assigned_id: Option<u64>,
+    ) -> Option<Self> {
+        let host = cli.host_peer();
+        let net::transport::Peer::Steam { id: previous, .. } = host else { return None };
+        if me == 0 || owner != me || previous == me || assigned_id != Some(me) {
+            return None;
+        }
+        // The local World already includes settlement. A periodic snapshot
+        // from the departed host must not replace it, even at the same seq.
+        let _ = cli.take_takeover_world();
+        Some(Self { host, baseline: None })
     }
 
     fn select_owner<T: net::Transport>(
@@ -351,6 +378,26 @@ impl Game {
         true
     }
 
+    /// A finished FFA client can serve its committed result after Steam transfers ownership.
+    #[cfg(feature = "steam")]
+    pub(crate) fn steam_takeover_finished_if_owner(&mut self) -> GameResult {
+        if self.meta.phase != MatchPhase::Finished
+            || !crate::uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+        {
+            return Ok(());
+        }
+        let Some(lobby) = self.steam_lobby_id else { return Ok(()) };
+        let Some(cli) = self.steam_cli_ls.as_mut() else { return Ok(()) };
+        let owner = net_steam::session::lobby_owner(cli.transport_ref(), lobby);
+        let assigned_id = self.steam_participants.get(usize::from(self.steam_my_index)).copied();
+        if let Some(origin) = SteamMigrationOrigin::capture_finished(cli, owner, self.steam_my_id, assigned_id) {
+            if let Some(cli) = self.steam_cli_ls.take() {
+                self.steam_do_takeover(cli, origin)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 迁移接管：本端被选为新 host。把原 client lockstep 转为 host lockstep，从缓存快照续打，
     /// 广播 `Takeover`+`Snapshot` 让其余端重定向并对齐。
     /// 用**原始** `steam_participants` 定位 world index（对局开始时确定、迁移不变）与掉线旧 host 的 index；
@@ -392,36 +439,14 @@ impl Game {
             net::transport::Peer::Steam { id, .. } => id,
             _ => 0,
         };
-        // 修复：`steam_participants` 可能**短于真实对局人数**（学习期早于配置同步时靠大厅 roster 兜底，
-        // 后加入者可能不在里面）→ 接管时构建的 `client_peers` 会漏掉在线端，对端收不到 `Takeover`/帧 →
-        // Phase-B STALL。以「快照重建后的世界人数」为准，缺的槽位用 `steam_online` 里尚未出现的 id（升序）补齐。
-        let world_n = self.world.players.len().max(1);
-        if self.steam_participants.len() < world_n {
-            let before = self.steam_participants.clone();
-            let mut missing: Vec<u64> = self
-                .steam_online
-                .iter()
-                .copied()
-                .filter(|id| !self.steam_participants.contains(id))
-                .collect();
-            missing.sort_unstable();
-            for id in missing {
-                if self.steam_participants.len() >= world_n {
-                    break;
-                }
-                self.steam_participants.push(id);
-            }
-            while self.steam_participants.len() < world_n {
-                self.steam_participants.push(0);
-            }
-            eprintln!(
-                "[steam-host] TAKEOVER 补齐参与列表（世界 {world_n} 人）：{:?} -> {:?}",
-                before, self.steam_participants
-            );
-        }
-        // 本端 world index = 在原始参与列表中的位置（对局开始时确定，迁移不变）。
-        let my_index = self.steam_participants.iter().position(|&id| id == self.steam_my_id).unwrap_or(0) as u8;
-        let total = self.steam_participants.len().max(1);
+        let total = self.world.players.len();
+        let Some(my_index) = takeover_slot(&self.steam_participants, total, self.steam_my_id, self.steam_my_index) else {
+            eprintln!("[steam-host] takeover cancelled: incomplete or inconsistent slot mapping");
+            self.steam_cli_ls = Some(cli);
+            self.reset_to_main_menu(true);
+            self.menu_hint = i18n::t("连接未能恢复，已返回主菜单").to_string();
+            return Ok(());
+        };
         // 第二次移交时，在线广播仍可能来自最初的房主。用大厅成员表排除已离开的玩家，保留其槽位供归队。
         let lobby_members = self.steam_lobby_id
             .map(|lobby| net_steam::session::lobby_member_ids(cli.transport_ref(), lobby))
@@ -496,6 +521,11 @@ impl Game {
         self.steam_migrating = false;
         self.steam_migrate_ticks = 0;
         self.steam_new_host_id = 0;
+        if self.meta.phase == MatchPhase::Finished {
+            // Results remain fixed. The new host only services recovery requests.
+            self.steam_host_broadcasting_takeover = false;
+            return Ok(());
+        }
         // C2'：**换主机系统暂停**——接管即冻结，等各端重新联系上、由人确认后再恢复。
         // 必须在**发出第一帧之前**、且在 `Takeover`/`Snapshot` 之后（客户端只采纳“当前 host”的 PauseState；
         // 此时它们已处理过 Takeover → 已 retarget 到本端），暂停才能被两端同时认定。
@@ -805,21 +835,120 @@ impl Game {
         self.steam_lb_requested = true;
     }
 
-    /// 整场结束（进入 Finished）时把战绩上报 Steam：统计 + 成就 + 排行榜，只上报一次。
+    #[cfg(feature = "steam")]
+    fn steam_match_id(&self) -> Option<crate::match_identity::MatchId> {
+        self.steam_lobby_id.map(|lobby| crate::match_identity::MatchId { app: crate::appid::APP_ID, lobby })
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn begin_steam_replay(&mut self, seq: u64) {
+        if !crate::replay::capture_enabled() || !crate::uses_steam_ffa_boundary(true, &self.world, &self.meta) {
+            return;
+        }
+        let Some(id) = self.steam_match_id() else { return; };
+        let path = std::path::Path::new("logs/replays");
+        match crate::replay::Recorder::start(path, id, crate::STEAM_SEED, seq, &self.world, &self.meta) {
+            Ok((recorder, path)) => {
+                crate::logging::log(&format!("[replay] match_id={id} path={}", path.display()));
+                self.steam_replay = Some(recorder);
+            }
+            Err(error) => crate::logging::log(&format!("[replay] match_id={id} could not record: {error}")),
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn end_partial_steam_replay(&mut self, reason: &str) {
+        if let Some(mut recorder) = self.steam_replay.take() {
+            let result = recorder.flush();
+            crate::logging::log(&format!("[replay] partial: {reason}; flush={result:?}"));
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn record_steam_replay_shop(&mut self, seq: u64, entries: &net::proto::FrameData) {
+        if let Some(recorder) = self.steam_replay.as_mut() {
+            if let Err(error) = recorder.shop(seq, entries.clone(), &self.world, &self.meta) {
+                self.end_partial_steam_replay(&error.to_string());
+                return;
+            }
+            self.trace_steam_replay_checkpoint("shop", seq, true);
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn record_steam_replay_frame(&mut self, seq: u64, entries: net::proto::FrameData, terminal: bool) {
+        if let Some(recorder) = self.steam_replay.as_mut() {
+            match recorder.frame(seq, entries, &self.world, &self.meta, terminal) {
+                Ok(finished) => {
+                    self.trace_steam_replay_checkpoint("frame", seq, terminal);
+                    if finished {
+                        self.steam_replay = None;
+                        crate::logging::log(&format!("[replay] complete at seq={seq}"));
+                    }
+                }
+                Err(error) => self.end_partial_steam_replay(&error.to_string()),
+            }
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn trace_steam_replay_checkpoint(&self, kind: &str, seq: u64, force: bool) {
+        if !crate::replay::capture_enabled()
+            || !crate::replay::checkpoint_due(seq, force)
+            || !crate::uses_steam_ffa_boundary(true, &self.world, &self.meta)
+        {
+            return;
+        }
+        if let Some(id) = self.steam_match_id() {
+            let meta = force.then(|| format!(" meta={:016x}", crate::replay::meta_hash(&self.meta))).unwrap_or_default();
+            crate::logging::log(&format!("[replay-check] match_id={id} slot={} kind={kind} seq={seq} round={} world={:016x}{meta}",
+                self.steam_my_index, self.meta.round, game_core::world_ser::state_hash(&self.world)));
+        }
+    }
+
+    /// 整场结束（进入 Finished）时把战绩上报 Steam。每个账号、每场比赛在本机只发起一次尝试。
     /// 统计/成就/排行榜都要在 Steamworks 后台先定义 key，没配置时只会打日志、不影响游戏。
     #[cfg(feature = "steam")]
     pub(crate) fn steam_record_match_result(&mut self, now: f64) {
         if !crate::appid::stats_enabled() {
-            // demo：不上报统计/成就/天梯。**在“生产端”早退**（而不是改绘制）：
-            // `steam_stats_snapshot` 保持 `None` → 结算画面的“统计 + 天梯 TOP5”整块自然不画，
-            // 也不会弹成就提示、不会出现“暂无数据（需在 Steamworks 后台创建）”这类脏文案。
+            // 暂停累计战绩时，也保持结算画面的 Steam 统计区域为空。
             return;
         }
-        if self.steam_stats_recorded {
+        if !self.steam_stats_attempt.due(now) {
             return;
         }
-        self.steam_stats_recorded = true;
+        if self.steam_transport().is_none() {
+            return;
+        }
+        let Some(id) = self.steam_match_id() else {
+            self.steam_stats_attempt = crate::match_identity::StatsAttempt::Done;
+            crate::logging::log("[steam-stats] skipping upload: missing match identity");
+            return;
+        };
+        let root = crate::local_settings::default_path().with_file_name("steam-match-attempts");
+        let attempt = crate::match_identity::reserve_stats_attempt(&root, id, self.steam_my_id);
+        self.steam_stats_attempt.reserved(now, &attempt);
+        if let (crate::match_identity::StatsAttempt::RetryAt(_), Err(error)) = (&self.steam_stats_attempt, &attempt) {
+            crate::logging::log(&format!("[steam-stats] match_id={id} reservation failed: {error}; retry in 5s"));
+            return;
+        }
         let Some(t) = self.steam_transport() else { return };
+        let lb = self.steam_lb_slot.lock().unwrap().clone();
+        match attempt {
+            Ok(true) => crate::logging::log(&format!("[steam-stats] match_id={id} reserved upload attempt")),
+            previous => {
+                match previous {
+                    Ok(_) => crate::logging::log(&format!("[steam-stats] match_id={id} already attempted on this device")),
+                    Err(error) => crate::logging::log(&format!("[steam-stats] match_id={id} could not reserve upload: {error}")),
+                }
+                let snapshot = net_steam::session::stats_snapshot(t);
+                if let Some(lb) = lb.as_ref() {
+                    net_steam::session::request_leaderboard_top(t, lb, 5, &self.steam_lb_rows);
+                }
+                self.steam_stats_snapshot = Some(snapshot);
+                return;
+            }
+        }
         // 本场战绩摘要：从我方档案取（击杀/最佳名次/存活局数），人数与局数从 world/meta 取。
         let me = self.self_index();
         let (kills, best_placement, rounds_survived) = self
@@ -838,7 +967,6 @@ impl Game {
         };
         let report = net_steam::session::record_match_result(t, summary);
         // 排行榜：句柄查到了就上传分数；没查到（后台没建榜/还没回调）就跳过。
-        let lb = self.steam_lb_slot.lock().unwrap().clone();
         if let Some(lb) = lb.as_ref() {
             net_steam::session::upload_leaderboard_score(t, lb, report.score);
         }
@@ -1006,6 +1134,78 @@ mod tests {
         assert_eq!(super::takeover_online_players(&online, 100, 300, &[100, 300]), [300]);
         assert_eq!(super::takeover_online_players(&online, 100, 300, &[]), [200, 300, 400]);
         assert_eq!(super::takeover_online_players(&online, 100, 300, &[400]), [200, 300, 400]);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn finished_takeover_serves_committed_result_to_returning_slot() {
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
+        use net::{ClientLockstep, HostLockstep, Packet, Peer, Transport};
+        use std::{cell::RefCell, io};
+
+        struct Wire {
+            incoming: RefCell<Option<(Peer, Vec<u8>)>>,
+            sent: Vec<(Peer, Packet)>,
+        }
+        fn peer(id: u64) -> Peer { Peer::Steam { id, conn: None } }
+        impl Transport for Wire {
+            fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Peer)>> {
+                Ok(self.incoming.get_mut().take().map(|(from, bytes)| {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    (bytes.len(), from)
+                }))
+            }
+            fn send_to(&mut self, bytes: &[u8], to: &Peer) -> io::Result<usize> {
+                self.sent.push((*to, Packet::decode(bytes).unwrap()));
+                Ok(bytes.len())
+            }
+            fn local(&self) -> Peer { peer(200) }
+        }
+
+        let world = World::new(3, 42);
+        let world_bytes = world_to_bytes(&world);
+        let config = MatchConfig { total_rounds: 1, ..MatchConfig::default() };
+        let mut meta = MatchState::new(config, &[0, 1, 2], 8);
+        let late = Packet::Snapshot {
+            seq: 41,
+            your_index: 0xff,
+            world_bytes: pack_snapshot(&world_bytes, &meta),
+        };
+        let wire = Wire { incoming: RefCell::new(Some((peer(100), late.encode()))), sent: Vec::new() };
+        let mut client = ClientLockstep::new(wire, 1, peer(100));
+        client.set_start_seq(40);
+        let mut rcv = vec![0; 256 * 1024];
+        client.pump_learning(&mut rcv).unwrap();
+        assert!(super::SteamMigrationOrigin::capture_finished(&mut client, 100, 200, Some(200)).is_none());
+        assert!(super::SteamMigrationOrigin::capture_finished(&mut client, 200, 200, Some(300)).is_none());
+        assert_eq!(client.cached_snapshot().unwrap().1, 41);
+
+        meta.register_round_win(1);
+        meta.finish_round(vec![1, 0, 2]);
+        assert_eq!(meta.phase, MatchPhase::Finished);
+        let origin = super::SteamMigrationOrigin::capture_finished(&mut client, 200, 200, Some(200)).unwrap();
+        assert_eq!(origin.host, peer(100));
+        assert!(origin.baseline.is_none());
+        assert!(client.cached_snapshot().is_none());
+        let seq = client.expect_seq();
+        let mut host = HostLockstep::takeover(
+            client, 1, 3, vec![0, 2], vec![None, None], vec![true, true],
+            vec![Some(100), Some(300)], Some((pack_snapshot(&world_bytes, &meta), seq)),
+        );
+        host.set_local_identity(200);
+        let request = Packet::ReconnectReq { identity: 300, last_known_seq: 0 };
+        host.transport_ref().incoming.replace(Some((peer(300), request.encode())));
+        crate::service_finished_steam_recovery(MatchPhase::Finished, Some(&mut host));
+        assert_eq!(host.next_seq(), 40);
+        let served = host.transport_ref().sent.iter().find_map(|(to, packet)| match packet {
+            Packet::Snapshot { world_bytes, seq: 40, your_index: 2 } if *to == peer(300) => {
+                Some(snapshot_from_bytes(world_bytes).unwrap().1)
+            }
+            _ => None,
+        }).expect("returning player must receive the committed result and original slot");
+        assert_eq!(served.to_bytes(), meta.to_bytes());
     }
     #[test]
     fn learning_migration_keeps_local_purchase_and_other_players_authoritative_config() {

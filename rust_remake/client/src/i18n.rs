@@ -273,6 +273,7 @@ const EN: &[(&str, &str)] = &[
     ("靶子移动", "Dummy movement"),
     ("静止（纯靶子）", "Still (pure target)"),
     ("漫游", "Wander"),
+    ("移动施法", "Moving sparring partner"),
     ("岩浆（出界）", "Lava (out-of-bounds)"),
     ("缩圈", "Arena shrink"),
     ("障碍物", "Obstacles"),

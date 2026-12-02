@@ -336,6 +336,16 @@ pub fn stats_snapshot(transport: &SteamTransport) -> StatsSnapshot {
     }
 }
 
+fn add_stat(
+    current: Result<i32, ()>,
+    delta: i32,
+    write: impl FnOnce(i32) -> Result<(), ()>,
+) -> Result<(), &'static str> {
+    let current = current.map_err(|_| "read")?;
+    let total = current.checked_add(delta).ok_or("overflow")?;
+    write(total).map_err(|_| "write")
+}
+
 /// 把一场战绩写进 Steam 统计 + 成就（统计是绝对值，所以先读旧值再加增量）。
 pub fn record_match_result(transport: &SteamTransport, summary: MatchSummary) -> MatchRecordReport {
     use crate::stats::{achievements_for, leaderboard_score};
@@ -351,10 +361,9 @@ pub fn record_match_result(transport: &SteamTransport, summary: MatchSummary) ->
         if delta == 0 {
             continue;
         }
-        let cur = us.get_stat_i32(key).unwrap_or(0);
-        if us.set_stat_i32(key, cur + delta).is_err() {
+        if let Err(stage) = add_stat(us.get_stat_i32(key), delta, |total| us.set_stat_i32(key, total)) {
             had_failure = true;
-            eprintln!("[steam-stats] set {key} failed（后台未定义该统计，或 stats 未就绪）");
+            eprintln!("[steam-stats] {key} update failed at {stage}");
         }
     }
     let achievements = achievements_for(summary);
@@ -1219,6 +1228,18 @@ impl SteamSession {
 #[cfg(test)]
 mod tests {
     use super::circular_crop_rgba;
+
+    #[test]
+    fn cumulative_stat_requires_known_total_before_writing() {
+        for (previous, failure) in [(Err(()), "read"), (Ok(i32::MAX), "overflow")] {
+            assert_eq!(super::add_stat(previous, 1, |_| panic!("unexpected write")), Err(failure));
+        }
+        for previous in [0, 100] {
+            let mut written = None;
+            assert_eq!(super::add_stat(Ok(previous), 2, |total| { written = Some(total); Ok(()) }), Ok(()));
+            assert_eq!(written, Some(previous + 2));
+        }
+    }
 
     /// 造一张全不透明的正方形 RGBA 图。
     fn opaque(side: u32) -> Vec<u8> {
