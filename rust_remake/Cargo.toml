@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["game-core", "client", "net", "net-steam"]
+exclude = ["vendor/ggez-0.10.0"]
+
+[patch.crates-io]
+ggez = { path = "vendor/ggez-0.10.0" }
 
 [profile.dev]
 opt-level = 1
