@@ -117,12 +117,21 @@ Write-Host "== log -> $logFile =="
 $prevEnc = [Console]::OutputEncoding
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    Write-Error "Client executable missing: $exe"
+    Pop-Location
+    exit 1
+}
+$LASTEXITCODE = $null
 & $exe @argsList 2>&1 | ForEach-Object {
     # 注意：`Out-Host $_` 在本机 PowerShell 会报 PositionalParameterNotFound（`-InputObject` 非位置参数）
     # → 控制台每行都刷错（但日志文件仍照常写）。改用显式 `-InputObject`。
     Out-Host -InputObject $_
     try { [System.IO.File]::AppendAllText($logFile, "$_`r`n", $utf8NoBom) } catch {}
 }
+$clientExitCode = $LASTEXITCODE
+if ($null -eq $clientExitCode) { $clientExitCode = 1 }
+Write-Host "[client] exit code = $clientExitCode"
 try { [Console]::OutputEncoding = $prevEnc } catch {}
 
 # 本次运行是否抓到卡死转储？
@@ -137,6 +146,7 @@ if ($dumps.Count -gt 0) {
     }
     Write-Host '   拷 logs/ 时请把 hang-*.dmp 与同名 .txt 一起拿走。' -ForegroundColor Yellow
 } else {
-    Write-Host '[hang-watch] 本次无可用的卡死转储（正常）。' -ForegroundColor DarkGray
+    Write-Host '[hang-watch] 本次无可用的卡死转储。' -ForegroundColor DarkGray
 }
 Pop-Location
+exit $clientExitCode

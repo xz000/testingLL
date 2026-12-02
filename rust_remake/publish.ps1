@@ -43,6 +43,8 @@ param(
     [switch]$NoSetLive,
     # 只编译+收集产物，不调用 steamcmd 上传（用于本地检查 staging 内容）。
     [switch]$BuildOnly,
+    # 新候选包使用独立目录，保留已有 staging。
+    [ValidatePattern('^steam-rc-[A-Za-z0-9-]+$')] [string]$CandidateName,
     # Steam 登录账号（非交互用；留空则读 $env:STEAM_USER，再留空则交互询问）。
     [string]$SteamUser = '',
     # 可选：覆盖默认的 steamcmd.exe 路径。
@@ -95,7 +97,11 @@ if (-not (Test-Path $SteamCmdConfigDir)) {
 }
 # ----------------------------------------------------------------------------
 
+if ($CandidateName) { $StagingName = $CandidateName }
 $Staging = Join-Path $PSScriptRoot "target\$StagingName"
+if ($CandidateName -and (Test-Path -LiteralPath $Staging)) {
+    throw "Candidate staging already exists: $Staging"
+}
 $Content = Join-Path $Staging 'content'
 $OutDir  = Join-Path $Staging 'output'
 $Vdf     = Join-Path $Staging "app_build_$AppId.vdf"
@@ -104,7 +110,7 @@ Write-Host "== 1/4 cargo build --release (client + $Features) [target=$Target] =
 # 注意：native 命令的 stderr（如 cargo 编译进度）在 PS5.1+$ErrorActionPreference='Stop' 下若被
 # 2>&1 重定向会误报为 NativeCommandError。这里不重定向，让输出直接透传，失败靠 $LASTEXITCODE 判断。
 # `client/gui` = 发布版 GUI 子系统（不弹命令行窗口）；详见 client/Cargo.toml 的 gui feature 注释。
-& cargo build --release -p client --features $Features
+& cargo build --locked --release -p client --features $Features
 if ($LASTEXITCODE -ne 0) { Write-Host '[FAIL] build 失败' -ForegroundColor Red; Pop-Location; exit 1 }
 
 # ----------------------------------------------------------------------------
