@@ -174,11 +174,26 @@ const ONLINE_BCAST_EVERY: u64 = 120;
 const LEARN_RESYNC_THRESHOLD_SECS: f64 = 3.0;
 /// client：连续多少帧未收到权威帧判定为“掉线/等待重连”（进入重连 UI）。约 3 秒。
 const CLIENT_STALE_TICKS: u64 = 180;
-/// client：连续多少**秒**未收到 host 包（学习期）/权威帧（对局期）判定为“host 掉线”。
+/// client：连续多少秒未收到 host 包（学习或暂停）/权威帧（正常战斗）后进入恢复探测。
 /// 与 `CLIENT_STALE_TICKS`（≈3s）同义，但用**墙钟时间**——不受窗口失焦/卡帧导致的 update 频率漂移影响；
 /// 两个条件取 **或**（时间为主，旧计数作兼容兼底）。
 #[cfg(feature = "steam")]
 const STEAM_HOST_SILENT_SECS: f64 = 3.0;
+
+#[cfg(feature = "steam")]
+fn send_learning_cfg_if_needed(
+    cfg: Vec<u8>,
+    last_sent: &mut Vec<u8>,
+    cfg_evicted: bool,
+    send: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) {
+    if cfg_evicted {
+        last_sent.clear();
+    }
+    if !cfg.is_empty() && *last_sent != cfg && send(&cfg).is_ok() {
+        *last_sent = cfg;
+    }
+}
 /// host（学习期）：在线集兜底重播间隔（秒）——兼作**下行心跳**（学习期没有帧可当心跳）。
 /// 判活阈值 3s > 2s，故即使丢一个包也不会误判；原先“每帧广播”（~60 个可靠包/s）已无必要。
 #[cfg(feature = "steam")]
@@ -488,20 +503,25 @@ fn uses_steam_ffa_boundary(steam_active: bool, world: &World, meta: &MatchState)
     steam_active && world.mode == 1 && meta.config.team_count == 1
 }
 
-#[cfg(feature = "steam")]
-fn is_steam_ffa_terminal_frame(world: &World, meta: &MatchState) -> bool {
-    uses_steam_ffa_boundary(true, world, meta) && meta.phase == MatchPhase::Fighting && world.round_over()
+fn uses_steam_round_boundary(steam_active: bool, world: &World, meta: &MatchState) -> bool {
+    steam_active && (world.mode == 5 || uses_steam_ffa_boundary(true, world, meta))
 }
 
 #[cfg(feature = "steam")]
-fn settle_steam_ffa_frame(world: &mut World, meta: &mut MatchState, seq: u64) -> bool {
-    if !is_steam_ffa_terminal_frame(world, meta) {
+fn is_steam_round_terminal_frame(world: &World, meta: &MatchState) -> bool {
+    uses_steam_round_boundary(true, world, meta) && meta.phase == MatchPhase::Fighting && world.round_over()
+}
+
+#[cfg(feature = "steam")]
+fn settle_steam_round_frame(world: &mut World, meta: &mut MatchState, seq: u64) -> bool {
+    if !is_steam_round_terminal_frame(world, meta) {
         return false;
     }
     let round = meta.round;
+    let event = if world.mode == 5 { "steam_last_survivor_settled" } else { "steam_ffa_settled" };
     settle_round(world, meta);
     logging::log(&format!(
-        "[round] steam_ffa_settled round={round} terminal_seq={seq} phase={:?} world_hash={:016x} scores={:?} placement={:?}",
+        "[round] {event} round={round} terminal_seq={seq} phase={:?} world_hash={:016x} scores={:?} placement={:?}",
         meta.phase,
         game_core::world_ser::state_hash(world),
         meta.profiles.iter().map(|p| (p.player_id, p.score)).collect::<Vec<_>>(),
@@ -557,7 +577,7 @@ fn publish_steam_terminal_snapshot<T: net::Transport>(
     let world_bytes = game_core::world_ser::world_to_bytes(world);
     let snapshot = game_core::world_ser::pack_snapshot(&world_bytes, meta);
     let next_seq = host.next_seq();
-    if meta.phase == MatchPhase::Finished && uses_steam_ffa_boundary(true, world, meta) {
+    if meta.phase == MatchPhase::Finished && uses_steam_round_boundary(true, world, meta) {
         // A successor can recover the settled result even if its terminal
         // frame never arrives and the original host immediately leaves.
         host.broadcast_snapshot(snapshot, next_seq, 0xff);
@@ -624,7 +644,7 @@ fn learn_tree_for_letter(c: char, skill_keys: &[char; 8]) -> Option<game_core::s
 }
 
 /// 联网多局：学习阶段结束后、进入下一局前的“配置同步”阶段。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum NetCfgSync {
     /// 不处于同步（单机 / Fighting / Finished）。
     Idle,
@@ -636,6 +656,26 @@ enum NetCfgSync {
     HostVerify(f64),
     #[cfg(feature = "steam")]
     ClientVerify(u64),
+}
+
+#[cfg(feature = "steam")]
+#[derive(Default)]
+struct ShopPauseTime {
+    started: Option<f64>,
+    elapsed: f64,
+}
+
+#[cfg(feature = "steam")]
+impl ShopPauseTime {
+    fn active_wait(&mut self, now: f64, since: f64, paused: bool) -> f64 {
+        if paused {
+            self.started.get_or_insert(now);
+        } else if let Some(started) = self.started.take() {
+            self.elapsed += now - started;
+        }
+        let ongoing = self.started.map_or(0.0, |started| now - started);
+        (now - since - self.elapsed - ongoing).max(0.0)
+    }
 }
 
 #[cfg(any(feature = "steam", test))]
@@ -1624,6 +1664,8 @@ struct Game {
     /// Fix2：进入配置同步（Steam `ClientWait`）的起点时刻（秒）；`<= 0.0` = 不在同步中。
     #[cfg(feature = "steam")]
     steam_cfg_wait_since: f64,
+    #[cfg(feature = "steam")]
+    steam_cfg_pause_time: ShopPauseTime,
     /// Steam：各成员的 ping（毫秒），键 = SteamID；每 ~0.5s 刷新一次（帧同步对延迟敏感，值得显性展示）。
     #[cfg(feature = "steam")]
     steam_pings: Vec<(u64, i32)>,
@@ -1843,7 +1885,7 @@ impl Game {
         let local_settings = local_settings::load(&local_settings_path);
         // 归队会话有效期（供启动时过滤"上一局"提示；仅 Steam 用到）。
         #[cfg(feature = "steam")]
-        let rejoin_max_age = local_settings.rejoin_window.secs();
+        let (rejoin_prompt, rejoin_note) = Self::load_rejoin_prompt(local_settings.rejoin_window);
         // Solo 训练场（含主菜单占位）：世界 = 「你 + N 个靶子」（靶子数来自训练场设置）→
         // 不再用 sandbox：出界/缩圈/回合结算全走真实机制；meta 只记录你（靶子无 profile）。
         let is_solo_app = matches!(app, AppState::Solo | AppState::MainMenu);
@@ -2157,31 +2199,9 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_played_with: Vec::new(),
             #[cfg(feature = "steam")]
-            steam_rejoin_prompt: {
-                // H1：启动时读历史里“最新未结束”的会话；仅保留“归队候选（未结束+新鲜+协议一致+matchkey 对）”。
-                let now = unix_now();
-                rejoin::latest_active(&rejoin::default_path())
-                    .filter(|s| s.is_candidate(now, rejoin_max_age, net_steam::session::MATCH_VALUE))
-            },
+            steam_rejoin_prompt: rejoin_prompt,
             #[cfg(feature = "steam")]
-            steam_rejoin_note: {
-                // H2：若“最新未结束”的会话因**协议不匹配**而无法归队 → 给主菜单一条说明。
-                let now = unix_now();
-                rejoin::latest_active(&rejoin::default_path()).and_then(|s| {
-                    (s.match_key == net_steam::session::MATCH_VALUE
-                        && s.is_fresh(now, rejoin_max_age)
-                        && s.protocol_version != game_core::PROTOCOL_VERSION)
-                        .then(|| {
-                            i18n::tf(
-                                "上一局版本不同（v{old}≠v{now}），无法连回",
-                                &[
-                                    ("old", s.protocol_version.to_string()),
-                                    ("now", game_core::PROTOCOL_VERSION.to_string()),
-                                ],
-                            )
-                        })
-                })
-            },
+            steam_rejoin_note: rejoin_note,
             #[cfg(feature = "steam")]
             steam_rejoin_probe: None,
             #[cfg(feature = "steam")]
@@ -2204,6 +2224,8 @@ impl Game {
             steam_session_tried: false,
             #[cfg(feature = "steam")]
             steam_cfg_wait_since: 0.0,
+            #[cfg(feature = "steam")]
+            steam_cfg_pause_time: ShopPauseTime::default(),
             #[cfg(feature = "steam")]
             steam_pings: Vec::new(),
             #[cfg(feature = "steam")]
@@ -3004,13 +3026,13 @@ impl Game {
             ));
             return true;
         }
-        if !is_steam_ffa_terminal_frame(&self.world, &self.meta) {
+        if !is_steam_round_terminal_frame(&self.world, &self.meta) {
             return false;
         }
         // Capture the terminal battle frame before settlement switches to Learning or Finished.
         // The next draw advances the presentation clock and sees the already sampled health and deaths.
         self.update_presentation(0.0);
-        settle_steam_ffa_frame(&mut self.world, &mut self.meta, seq)
+        settle_steam_round_frame(&mut self.world, &mut self.meta, seq)
     }
 
     /// 进入下一局前：把玩家的技能等级从档案同步到世界，并重置世界。
@@ -3023,7 +3045,7 @@ impl Game {
         // 若漏同步，第二局起两端 `state_hash` 会不一致（client 报 desync）。
         prepare_battle_world(&mut self.world, &self.meta);
         eprintln!("[teardown] world post: {:?}", self.world.players.iter().enumerate().map(|(i, p)| (i as u32, p.skill_levels.to_vec())).collect::<Vec<_>>());
-        if uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+        if uses_steam_round_boundary(self.steam_active(), &self.world, &self.meta)
             && self.world.round_number != self.present_round
         {
             // Start the next round's sampling before a fast client can apply frames without a draw.
@@ -5318,6 +5340,8 @@ impl Game {
     fn leave_match(&mut self) {
         eprintln!("[exit] escape menu -> leave match");
         self.broadcast_steam_leave();
+        #[cfg(feature = "steam")]
+        self.steam_handoff_before_leaving_match();
         // 我离开本局：保留会话（可回主菜单重新加入）。
         self.reset_to_main_menu(true);
     }
@@ -5377,6 +5401,17 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
+    fn log_steam_shop_verified(&self) {
+        logging::log(&format!("[cfg-sync] shop verified -> fighting round {}", self.meta.round));
+        if self.net_diag {
+            let profiles: Vec<_> = self.meta.profiles.iter()
+                .map(|profile| (profile.player_id, profile.gold, &profile.items))
+                .collect();
+            logging::log(&format!("[cfg-sync] verified shop round={} profiles={profiles:?}", self.meta.round));
+        }
+    }
+
+    #[cfg(feature = "steam")]
     fn steam_learning_net_tick(&mut self, now: f64) -> GameResult<()> {
         let round = self.steam_config_round();
         if let Some(mut host) = std::mem::take(&mut self.steam_host_ls) {
@@ -5411,7 +5446,11 @@ impl Game {
             }
             // M2：把**新收到的购买**增量应用到 `meta`（学习期也 host 权威）⇒ 静态快照即“聚合真值”，
             // 迁移/归队都能保住所有人的购买 + 金币（否则只缓冲在 `cfgs`、等到配置同步才应用）。
-            let new_cfgs = host.drain_new_cfgs();
+            let new_cfgs = if self.pre_game_config {
+                host.drain_new_room_cfgs()
+            } else {
+                host.drain_new_cfgs()
+            };
             let applied_cfgs = !new_cfgs.is_empty();
             if applied_cfgs {
                 self.apply_player_cfgs(&new_cfgs);
@@ -5478,6 +5517,7 @@ impl Game {
                 let leftover = self.poll_steam_migration(cli, &mut c_rcv, now)?;
                 if let Some(cli) = leftover {
                     self.steam_cli_ls = Some(cli);
+                    self.persist_rejoin_session();
                 }
                 return Ok(());
             }
@@ -5497,6 +5537,7 @@ impl Game {
                     self.steam_rebuild_roster(cli.transport_ref()); // S6：归队后按参与顺序重建名单（恢复角色头像）
                     eprintln!("[steam-rejoin] resumed in learning (phase={:?}, first={})", self.meta.phase, self.pre_game_config);
                     self.steam_cli_ls = Some(cli);
+                    self.persist_rejoin_session();
                     return Ok(());
                 } else if self.steam_rejoin_ticks >= REJOIN_TIMEOUT_TICKS {
                     eprintln!("[steam-rejoin] learning handshake timeout -> return to menu");
@@ -5513,16 +5554,14 @@ impl Game {
             // 心跳上行（在场）。
             let enc = game_core::netcode::encode_player_input(&PlayerInput::default());
             let _ = cli.send_room_state(self.steam_local_ready, false, &enc);
-            // R7e（学习期暂停）：发送本端暂停/恢复请求（由 host 仲裁后广播生效）。
-            if let Some(want) = self.pause_pending.take() {
-                let _ = cli.send_pause_req(self.steam_my_id, !want);
-            }
-            // 购买是**本地**行为：配置一变就上报 host（崩溃/掉线来不及告别也能保住购买）。
+            self.steam_send_pending_pause(&mut cli);
+            // The outbox accepted the prior send, but may have evicted it before
+            // submitting it to Steam. Only the current shop needs refreshing.
+            let peer = cli.host_peer();
+            let cfg_evicted = cli.transport_mut().take_dropped_learning_cfg(peer, round);
+            // 购买是本地行为。配置变化或待发队列淘汰了同轮配置时，上报当前档案。
             let cfg = self.local_player_cfg();
-            if !cfg.is_empty() && self.steam_last_sent_cfg != cfg {
-                let _ = cli.send_cfg(&cfg);
-                self.steam_last_sent_cfg = cfg;
-            }
+            send_learning_cfg_if_needed(cfg, &mut self.steam_last_sent_cfg, cfg_evicted, |bytes| cli.send_cfg(bytes));
             // 收 host 包（缓存快照/在线集；不推进帧）。
             let got = cli.pump_learning(&mut c_rcv).unwrap_or(false);
             // 学习期也要消费 `host_left`（与 Fighting 同口径）：房主主动离开 → 立即迁移（跳过 3s stale）。
@@ -5566,32 +5605,17 @@ impl Game {
                     self.meta.learn_remaining = host_rem;
                 }
             }
-            if got || self.steam_learning_paused() {
-                // R7e/S3：手动暂停、迁移/归队中、或本端自己离线 → 不累计“host 掉线”
-                // （与对局期 `cli.pause_view().paused` 的豁免一一对应；见 `steam_learning_paused`）。
-                self.steam_note_host_alive(now);
-            } else {
-                self.steam_cli_stale_ticks = self.steam_cli_stale_ticks.saturating_add(1);
-                // 判活：墙钟（3s 无 host 包）+ 旧帧数计数双保险（学习期 host 广播 ~2s 一次，3s 阈值安全）。
-                let silent_secs = if self.steam_last_host_pkt_at > 0.0 {
-                    now - self.steam_last_host_pkt_at
-                } else {
-                    0.0
-                };
-                if silent_secs >= STEAM_HOST_SILENT_SECS || self.steam_cli_stale_ticks >= CLIENT_STALE_TICKS {
-                    // 注：判活计时器在迁移期间被置 0.0（暂停判活），此时“静默秒数”无意义 → 打 n/a（否则会输出误导性的 0.0s）。
-                    let silent_disp = if self.steam_last_host_pkt_at > 0.0 { format!("{silent_secs:.1}s") } else { "n/a".to_string() };
-                    eprintln!(
-                        "[steam-client] host silent in learning for {silent_disp} ({} ticks) -> migration (host={:?})",
-                        self.steam_cli_stale_ticks,
-                        cli.host_peer()
-                    );
-                    self.steam_migrating = true;
-                    self.steam_migrate_ticks = 0;
-                    self.steam_new_host_id = 0;
-                    self.steam_cli_stale_ticks = 0;
-                    self.steam_last_host_pkt_at = 0.0; // 迁移期间暂停判活（由归队快照重新启用）
-                }
+            if let Some(silent_secs) = self.steam_host_timeout(now, got, cli.transport_ref().servers_online(), !cli.pause_view().paused) {
+                eprintln!(
+                    "[steam-client] host silent in learning for {silent_secs:.1}s ({} ticks) -> migration (host={:?})",
+                    self.steam_cli_stale_ticks,
+                    cli.host_peer()
+                );
+                self.steam_migrating = true;
+                self.steam_migrate_ticks = 0;
+                self.steam_new_host_id = 0;
+                self.steam_cli_stale_ticks = 0;
+                self.steam_last_host_pkt_at = 0.0; // 迁移期间暂停判活（由归队快照重新启用）
             }
             self.steam_cli_ls = Some(cli);
         }
@@ -7476,6 +7500,14 @@ impl event::EventHandler for Game {
             return Ok(());
         }
 
+        #[cfg(feature = "steam")]
+        let waiting_during_match = self.steam_in_lobby && self.steam_check_nonparticipant_handoff();
+        #[cfg(feature = "steam")]
+        if waiting_during_match {
+            // An active match has its own HostLockstep. A waiting member must
+            // never promote itself into the pre-game host for that lobby.
+            self.steam_host_left_overlay = false;
+        }
         // 房主提前离开后的提示覆盖层：暂停房间输入，等用户按 Q/回车/Esc 返回主菜单（不再静默 reset）。
         #[cfg(feature = "steam")]
         if self.steam_host_left_overlay {
@@ -7516,7 +7548,7 @@ impl event::EventHandler for Game {
         // Steam 房间/就绪阶段：进房间就绪界面（每帧仍要跑大厅心跳/上行/就绪）。
         #[cfg(feature = "steam")]
         if self.steam_in_lobby {
-            return self.steam_lobby_update(ctx, dt);
+            return self.steam_lobby_update(ctx, dt, waiting_during_match);
         }
 
         // 主菜单：方向键 ↑/↓ 选中 + 回车确认 + 数字快捷；局域网（S3 完成前）保留命令行提示。
@@ -7831,11 +7863,11 @@ impl event::EventHandler for Game {
                 Ok(())
             }
             MatchPhase::Learning => {
-                // 学习阶段：轮询购买升级输入 + 计时（退出菜单打开 / 暂停中时暂停学习期输入）。
+                // 恢复期间快照可能替换本地配置。冻结倒计时时也停止接受学习操作，网络仍继续推进。
                 let paused = {
                     #[cfg(feature = "steam")]
                     {
-                        self.steam_paused_now()
+                        self.steam_active() && self.steam_learning_paused()
                     }
                     #[cfg(not(feature = "steam"))]
                     {
@@ -7962,6 +7994,7 @@ impl event::EventHandler for Game {
                         #[cfg(feature = "steam")]
                         if self.steam_active() {
                             self.steam_cfg_wait_since = ctx.time.time_since_start().as_secs_f64();
+                            self.steam_cfg_pause_time = ShopPauseTime::default();
                             logging::log(&format!("[cfg-sync] shop cutoff round={}", self.meta.round));
                         }
                         // host 进入配置同步：重置“已清空在途旧包”标记，首帧会 drain + reset（避免收到旧包当本轮配置）。
@@ -8096,7 +8129,8 @@ impl event::EventHandler for Game {
                                 // 注：必须在 `stage_world_for_participants` 之前读（它会重置 `self.meta`）。
                                 for (i, orig) in host.config_participant_slots().into_iter().enumerate() {
                                     if !all.iter().any(|(index, _)| usize::from(*index) == i) {
-                                        if let Some(profile) = self.meta.profiles.iter().find(|p| p.player_id == u32::from(orig)) {
+                                        let profile_id = if stage_first { u32::from(orig) } else { i as u32 };
+                                        if let Some(profile) = self.meta.profiles.iter().find(|p| p.player_id == profile_id) {
                                             all.push((i as u8, game_core::progress::PlayerConfig::from_profile(profile).encode()));
                                         }
                                     }
@@ -8162,9 +8196,13 @@ impl event::EventHandler for Game {
                             {
                                 host.reset_cfgs();
                                 host.reset_round_inputs();
+                                host.commit_world_slot_layout(|| {
+                                    let world = game_core::world_ser::world_to_bytes(&self.world);
+                                    game_core::world_ser::pack_snapshot(&world, &self.meta)
+                                });
                                 self.net_cfg = NetCfgSync::Idle;
                                 self.steam_cfg_wait_since = 0.0;
-                                logging::log(&format!("[cfg-sync] shop verified -> fighting round {}", self.meta.round));
+                                self.log_steam_shop_verified();
                             }
                             self.steam_host_ls = Some(host);
                             self.accumulator = 0.0;
@@ -8323,16 +8361,19 @@ impl event::EventHandler for Game {
                             let mut c_rcv = vec![0u8; 256 * 1024];
                             let host_traffic = cli.pump_learning(&mut c_rcv)?;
                             let host_left = cli.take_host_left().is_some();
-                            if host_traffic {
+                            let local_online = cli.transport_ref().servers_online();
+                            if host_traffic || !local_online {
                                 self.steam_note_host_alive(now);
                             }
-                            let host_silent = cfg_wait_secs >= CFG_SYNC_LIVENESS_GRACE_SECS
+                            let host_silent = local_online && cfg_wait_secs >= CFG_SYNC_LIVENESS_GRACE_SECS
                                 && now - self.steam_last_host_pkt_at >= STEAM_HOST_SILENT_SECS;
-                            let timed_out = !cli.pause_view().paused
-                                && (host_silent || cfg_wait_secs >= STEAM_SHOP_CLIENT_WAIT_SECS);
+                            let paused = cli.pause_view().paused;
+                            let active_wait = self.steam_cfg_pause_time.active_wait(now, self.steam_cfg_wait_since, paused);
+                            let timed_out = host_silent
+                                || (!paused && active_wait >= STEAM_SHOP_CLIENT_WAIT_SECS);
                             if host_left || timed_out {
                                 eprintln!(
-                                    "[steam-client] shop synchronization interrupted: host_left={host_left} wait={cfg_wait_secs:.1}s -> migration probe"
+                                    "[steam-client] shop synchronization interrupted: host_left={host_left} wait={cfg_wait_secs:.1}s active_wait={active_wait:.1}s -> migration probe"
                                 );
                                 self.steam_cfg_wait_since = 0.0;
                                 self.steam_migrating = true;
@@ -8347,13 +8388,14 @@ impl event::EventHandler for Game {
                             // 也持续向 host 续报 build_done=true（host 端判定“所有端配完”始终成立）。
                             let ref_enc = game_core::netcode::encode_player_input(&PlayerInput::default());
                             let _ = cli.send_room_state(self.steam_local_ready, false, /* build_done 已废弃：本流程用 all_cfgs+倒计时，不再用「配好」确认 */ &ref_enc);
+                            self.steam_send_pending_pause(&mut cli);
                             if let NetCfgSync::ClientVerify(digest) = self.net_cfg {
                                 if cfg_wait_secs >= STEAM_SHOP_TRANSITION_SECS {
                                     let _ = cli.send_cfg_verified(digest);
-                                    if cli.pending_len() > 0 {
+                                    if !cli.pause_view().paused && cli.pending_len() > 0 {
                                         self.net_cfg = NetCfgSync::Idle;
                                         self.steam_cfg_wait_since = 0.0;
-                                        logging::log(&format!("[cfg-sync] shop verified -> fighting round {}", self.meta.round));
+                                        self.log_steam_shop_verified();
                                     }
                                 }
                                 self.steam_cli_ls = Some(cli);
@@ -8450,6 +8492,10 @@ impl event::EventHandler for Game {
                                 self.steam_note_host_alive(now);
                                 self.steam_rebuild_roster(cli.transport_ref()); // S6：归队后按参与顺序重建名单（恢复角色头像）
                                 eprintln!("[steam-rejoin] resumed from snapshot seq={seq}");
+                                self.steam_cli_ls = Some(cli);
+                                self.persist_rejoin_session();
+                                self.accumulator = 0.0;
+                                return Ok(());
                             } else if self.steam_rejoin_ticks >= REJOIN_TIMEOUT_TICKS {
                                 eprintln!("[steam-rejoin] handshake timeout -> return to menu");
                                 self.steam_cli_ls = Some(cli);
@@ -8476,6 +8522,7 @@ impl event::EventHandler for Game {
                             // 若是新 host 已消费 cli（转为 host_ls），则不归还；否则归还 cli。
                             if let Some(cli) = leftover {
                                 self.steam_cli_ls = Some(cli);
+                                self.persist_rejoin_session();
                             }
                             self.accumulator = 0.0;
                             return Ok(());
@@ -8483,10 +8530,7 @@ impl event::EventHandler for Game {
                         // 输入**每模拟 tick 上行一条**（与 host 每帧消耗 1 条一一对应）。
                         // 注：不能改成“每次 update 只发一条”——若 client 渲染<60fps，发送率会低于 host
                         // 产帧率，host `try_emit` 就会因缺输入而停摆（实测：sim 掉到 ~20–30Hz 且抖）。
-                        // R7：发送本端暂停/恢复请求（由 host 仲裁后广播生效）。
-                        if let Some(want) = self.pause_pending.take() {
-                            let _ = cli.send_pause_req(self.steam_my_id, !want);
-                        }
+                        self.steam_send_pending_pause(&mut cli);
                         // R8：有界 backlog 追赶——正常按 accumulator 步进；若 backlog 超过阈值，
                         // 则在本 update 内额外消费 pending（最多 CATCHUP_MAX_PER_UPDATE 步），尽快回到 live。
                         // 追赶步不由 accumulator 供资（不扣 accumulator），避免追赶后 accumulator 欠账变慢。
@@ -8504,7 +8548,8 @@ impl event::EventHandler for Game {
                             }
                             let enc = game_core::netcode::encode_player_input(&self.local_player_input());
                             let _ = cli.send_room_state(self.steam_local_ready, false, /* build_done 已废弃：本流程用 all_cfgs+倒计时，不再用「配好」确认 */ &enc);
-                            let stepped = cli.step_frame(&mut c_rcv).ok().flatten();
+                            let was_paused = cli.pause_view().paused;
+                            let (stepped, host_traffic) = cli.step_frame_with_host_activity(&mut c_rcv).unwrap_or_default();
                             // L4：host 广播的统一在线集（离开/掉线/重连）→ 更新"已离开"标记依据（不动 steam_participants）。
                             if let Some(ids) = cli.take_online_participants() {
                                 if self.steam_online != ids {
@@ -8586,28 +8631,13 @@ impl event::EventHandler for Game {
                                     self.accumulator = 0.0;
                                     break;
                                 }
-                                // R7：暂停中不累计掉线计数（否则暂停超时会被误判为 host 掉线而触发迁移）。
-                                if cli.pause_view().paused {
+                                let paused = cli.pause_view().paused;
+                                if paused {
                                     self.jit_stall_reason = "paused";
-                                    self.steam_note_host_alive(now);
-                                    break;
                                 }
-                                // 本帧无权威帧：累计掉线计数，超阈值进入「主机迁移/重连探测」（host 可能掉线）。
-                                // S3：若本端自己与 Steam 断开（本地断网），不计入“host 掉线”（可能只是我这边）。
-                                if !self.steam_servers_online() {
-                                    self.steam_note_host_alive(now);
-                                    break;
-                                }
-                                self.steam_cli_stale_ticks = self.steam_cli_stale_ticks.saturating_add(1);
-                                // 判活：墙钟（3s 无权威帧）+ 旧帧数计数双保险。
-                                let silent_secs = if self.steam_last_host_pkt_at > 0.0 {
-                                    now - self.steam_last_host_pkt_at
-                                } else {
-                                    0.0
-                                };
-                                if silent_secs >= STEAM_HOST_SILENT_SECS || self.steam_cli_stale_ticks >= CLIENT_STALE_TICKS {
-                                    let silent_disp = if self.steam_last_host_pkt_at > 0.0 { format!("{silent_secs:.1}s") } else { "n/a".to_string() };
-                                    eprintln!("[steam-client] NO frames for {silent_disp} ({} ticks) -> entering reconnect-probe / host-migration (host={:?})", self.steam_cli_stale_ticks, cli.host_peer());
+                                // 暂停时房主仍重播 PauseState。只有收到新包才刷新判活。
+                                if let Some(silent_secs) = self.steam_host_timeout(now, (was_paused || paused) && host_traffic, cli.transport_ref().servers_online(), !paused) {
+                                    eprintln!("[steam-client] NO frames for {silent_secs:.1}s ({} ticks) -> entering reconnect-probe / host-migration (host={:?}, paused={paused})", self.steam_cli_stale_ticks, cli.host_peer());
                                     self.steam_migrating = true;
                                     self.steam_migrate_ticks = 0;
                                     self.steam_new_host_id = 0;
@@ -8849,7 +8879,7 @@ impl event::EventHandler for Game {
                 // 训练场（Solo）额外规则：**玩家阵亡也算本轮结束**（否则靶子互不打，会卡着干等）。
                 let is_solo = self.app == AppState::Solo;
                 let self_alive = self.world.players.first().map(|p| p.alive).unwrap_or(false);
-                if self.world.mode != 2 && !uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+                if self.world.mode != 2 && !uses_steam_round_boundary(self.steam_active(), &self.world, &self.meta)
                     && training_round_over(self.world.round_over(), is_solo, self_alive)
                 {
                     self.settle_round();
@@ -9289,36 +9319,27 @@ impl Game {
         }
     }
 
-    /// host 在房间阶段刷新成员名单（roster）：client 加入后 host 才能看到并显示新成员。
-    /// H2：刷新归队提示——取历史里“最新未结束”的会话：候选→提示；协议不匹配→note；否则清空。
+    #[cfg(feature = "steam")]
+    fn load_rejoin_prompt(
+        window: local_settings::RejoinWindow,
+    ) -> (Option<rejoin::RejoinSession>, Option<String>) {
+        let (session, incompatible) = rejoin::select_for_menu(
+            rejoin::load_all(&rejoin::default_path()),
+            unix_now(),
+            window.secs(),
+            net_steam::session::MATCH_VALUE,
+        );
+        let note = incompatible.map(|version| i18n::tf(
+            "上一局版本不同（v{old}≠v{now}），无法连回",
+            &[("old", version.to_string()), ("now", game_core::PROTOCOL_VERSION.to_string())],
+        ));
+        (session, note)
+    }
+
     #[cfg(feature = "steam")]
     fn refresh_rejoin_prompt(&mut self) {
-        let now = unix_now();
-        let max_age = self.local_settings.rejoin_window.secs();
-        match rejoin::latest_active(&rejoin::default_path()) {
-            Some(s) if s.is_candidate(now, max_age, net_steam::session::MATCH_VALUE) => {
-                self.steam_rejoin_prompt = Some(s);
-                self.steam_rejoin_note = None;
-            }
-            Some(s)
-                if s.match_key == net_steam::session::MATCH_VALUE
-                    && s.is_fresh(now, max_age)
-                    && s.protocol_version != game_core::PROTOCOL_VERSION =>
-            {
-                self.steam_rejoin_prompt = None;
-                self.steam_rejoin_note = Some(i18n::tf(
-                    "上一局版本不同（v{old}≠v{now}），无法连回",
-                    &[
-                        ("old", s.protocol_version.to_string()),
-                        ("now", game_core::PROTOCOL_VERSION.to_string()),
-                    ],
-                ));
-            }
-            _ => {
-                self.steam_rejoin_prompt = None;
-                self.steam_rejoin_note = None;
-            }
-        }
+        (self.steam_rejoin_prompt, self.steam_rejoin_note) =
+            Self::load_rejoin_prompt(self.local_settings.rejoin_window);
     }
 
     /// H4：归队探活——**直接向 Steam 重取该大厅数据**（`RequestLobbyData` → `LobbyDataUpdate`），
@@ -9569,7 +9590,7 @@ impl Game {
         }
     }
 
-    /// S4：学习期是否应**冻结倒计时**（= R7e 手动暂停的自动部分；抽成统一入口供将来复用）。
+    /// S4：学习期是否应冻结操作和倒计时（包括 R7e 手动暂停）。
     /// true = 迁移中 / 归队握手中 / 本端与 Steam 断开（这些情况下不能把学习倒计时跑完，
     /// 否则会在还没等到 Steam 移交 owner 时就数到 0、滑进 `ClientWait` 卡死）。
     #[cfg(feature = "steam")]
@@ -9648,7 +9669,7 @@ impl Game {
 
     /// Steam 房间/就绪阶段（每帧）：client 每帧上行「就绪+在场」合包；host poll 收各端、全员就绪倒数计时进配置。
     #[cfg(feature = "steam")]
-    fn steam_lobby_update(&mut self, ctx: &Context, dt: f64) -> GameResult {
+    fn steam_lobby_update(&mut self, ctx: &Context, dt: f64, waiting_during_match: bool) -> GameResult {
         use ggez::input::keyboard::Key;
         use ggez::input::mouse::MouseButton;
         // 孤岛检测：自认在大厅里，但 Steam 成员表已无自己（被移出，如断网超时被踢）→ 回主菜单（保留会话）。
@@ -9877,7 +9898,7 @@ impl Game {
         let mut entered_config = false;
         // 本机当前输入（房间阶段就用它做「在场信号」，对齐局域网 upload；与对局开始后一致）。
         let presence_enc = game_core::netcode::encode_player_input(&PlayerInput::default());
-        if let Some(cli) = self.steam_cli_ls.as_mut() {
+        if let Some(cli) = self.steam_cli_ls.as_mut().filter(|_| !waiting_during_match) {
             // client：房间阶段用「就绪+在场+配好」合包持续上行（`RoomState`），走已证实可靠的输入在场通道。
             // 房间阶段 build_done 恒为 false（进配置后才置 true）。
             let room_res = cli.send_room_state(self.steam_local_ready, false, /* build_done 已废弃：本流程用 all_cfgs+倒计时，不再用「配好」确认 */ &presence_enc);
@@ -9996,6 +10017,9 @@ impl Game {
                     // 缓冲归零 → 统一广播 StartConfig 进配置（参与集=当前在场者，不满员时只带已到场的人）。
                     let mask = host.present_mask();
                     host.set_participants(&mask);
+                    if let Some(lobby) = self.steam_lobby_id {
+                        steam::publish_lobby_match_roster(host.transport_ref(), lobby, &host.participant_ids(self.steam_my_id));
+                    }
                     let n = mask.iter().filter(|&&b| b).count();
                     let how = if self.steam_manual_countdown { "manual(underfull)" } else { "full ready" };
                     eprintln!("[steam-host] {how} countdown zero -> start with {n} participant client(s), mask={mask:?}");
@@ -10022,7 +10046,7 @@ impl Game {
         }
         // client：host 提前离开（超过 N 帧收不到 host 广播）→ 显示「房主已离开」覆盖层，等用户确认再回主菜单
         // （不再静默 reset_to_main_menu，避免用户一脸懵地回到主菜单）。
-        let host_missing = self.steam_cli_ls.is_some()
+        let host_missing = !waiting_during_match && self.steam_cli_ls.is_some()
             && ((self.steam_lobby_heard_host
                 && self.steam_lobby_silent_ticks >= STEAM_LOBBY_SILENT_TIMEOUT_TICKS)
                 || (!self.steam_lobby_heard_host
@@ -10556,11 +10580,16 @@ impl Game {
                 net_steam::session::LobbyListProgress::Done(Ok(mut list)) => {
                     // 搜索结束：置回非搜索态，区分「搜索中」与「真无房间」。
                     self.steam_list_searching = false;
+                    list.retain(|lobby| lobby.version == Some(game_core::PROTOCOL_VERSION));
                     // 人数已满的大厅仍显示但不可选（steamworks 加入会失败）；这里仅排序展示。
                     list.sort_by_key(|l| (l.members >= l.limit, l.members));
                     self.steam_list_all = list;
                     self.steam_apply_list_filter();
                     eprintln!("[steam-list] {} lobbies found", self.steam_list_lobbies.len());
+                    if self.net_diag {
+                        let ids: Vec<_> = self.steam_list_lobbies.iter().map(|lobby| lobby.id).collect();
+                        eprintln!("[steam-list] visible_ids={ids:?}");
+                    }
                 }
                 net_steam::session::LobbyListProgress::Done(Err(e)) => {
                     self.steam_list_searching = false;
@@ -10690,7 +10719,7 @@ impl Game {
                     }
                     sess.start_join_by_id(*id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS)
                 }
-                // 按 matchkey 搜索+加入：两阶段共用 beats，给足 8s（原同步实现每阶段各 240 拍）。
+                // 按 matchkey 和版本搜索+加入，两阶段共用 8 秒预算。
                 None => sess.start_find_and_join(480),
             },
         };
@@ -10850,6 +10879,18 @@ impl Game {
                         sess.transport.matchmaking().leave_lobby(lobby);
                         return Err(std::io::Error::other(msg));
                     }
+                    let lobby_owner = sess.host_steam_id().unwrap_or(0);
+                    let host_id = if let Some(history) = rejoin.as_ref() {
+                        let members = net_steam::session::lobby_member_ids(&sess.transport, lobby.raw());
+                        let Some(target) = history.recovery_host(lobby_owner, &members) else {
+                            sess.transport.matchmaking().leave_lobby(lobby);
+                            return Err(std::io::Error::other(i18n::t("无法确定新主机，已返回主菜单").to_string()));
+                        };
+                        eprintln!("[steam-rejoin] lobby_owner={lobby_owner} recovery_host={target}");
+                        target
+                    } else {
+                        lobby_owner
+                    };
                     sess.prepare_transport()?;
                     self.steam_my_id = sess.transport.steam_id();
                     let total = sess.table.as_ref().map(|t| t.total_players()).unwrap_or(2);
@@ -10872,7 +10913,6 @@ impl Game {
                     } else {
                         eprintln!("[cfg] host 未提供房间设置串，使用默认值");
                     }
-                    let host_id = sess.host_steam_id().unwrap_or(0);
                     let my_slot = sess.my_slot();
                     self.steam_my_index = my_slot;
                     let fr = sess.transport.friends();
@@ -10985,7 +11025,6 @@ impl Game {
                 .unwrap_or(0) as u8;
             eprintln!("[steam-rejoin] joined lobby, start handshake (lobby={})", rj.lobby_id);
         }
-        self.persist_rejoin_session();
         // 新会话：判活计时从“现在”开始（若 3s 内没收到 host 包/权威帧则判掉线）；
         // 注意这里的“现在”——不能置 0.0（= 不启用），否则首包丢失时会永远不判掉线。
         self.steam_last_host_pkt_at = ctx.time.time_since_start().as_secs_f64();
@@ -10994,26 +11033,23 @@ impl Game {
         self.accumulator = 0.0;
     }
 
-    /// R5c：把当前房间/对局写成可归队的会话描述（进房成功时调用；写盘失败只记日志）。
+    /// R5c：把已确认的对局房主写入归队历史。
     #[cfg(feature = "steam")]
-    fn persist_rejoin_session(&self) {
-        let Some(lobby_id) = self.steam_lobby_id else { return };
-        let mut parts: Vec<(u8, u64)> = self.steam_roster.iter().map(|(s, _, id)| (*s, *id)).collect();
-        parts.sort_unstable();
-        let participants: Vec<u64> = parts.into_iter().map(|(_, id)| id).collect();
-        // 关键判据：**只有“已进入对局”（非仅在大厅/准备界面）才记为可归队**。
-        // 大厅里退房不该给连回；而且只有自己的房退房后会被 Steam 销毁，join 必失败。
-        let in_match = !self.steam_in_lobby;
-        if !in_match {
+    pub(crate) fn persist_rejoin_session(&self) {
+        // A retargeted peer has no confirmed World until the handshake completes.
+        if self.steam_in_lobby || self.steam_migrating || self.steam_rejoin_handshaking {
             return;
         }
-        // 房主 SteamID（能读则读，读不到填 0）+ 房间名（供主菜单提示）。
-        let host_id = self
-            .steam_host_ls
-            .as_ref()
-            .map(|h| net_steam::session::lobby_owner(h.transport_ref(), lobby_id))
-            .or_else(|| self.steam_cli_ls.as_ref().map(|c| net_steam::session::lobby_owner(c.transport_ref(), lobby_id)))
-            .unwrap_or(0);
+        let Some(lobby_id) = self.steam_lobby_id else { return };
+        let (host_id, participants) = if let Some(host) = self.steam_host_ls.as_ref() {
+            let me = host.transport_ref().steam_id();
+            (me, host.participant_ids(me))
+        } else if let Some(client) = self.steam_cli_ls.as_ref() {
+            let net::transport::Peer::Steam { id, .. } = client.host_peer() else { return };
+            (id, self.steam_participants.clone())
+        } else {
+            return;
+        };
         let room_name = self.steam_current_room_info().0;
         let s = rejoin::RejoinSession {
             lobby_id,
@@ -11023,7 +11059,7 @@ impl Game {
             protocol_version: game_core::PROTOCOL_VERSION,
             saved_at_unix: unix_now(),
             ended: false,
-            in_match,
+            in_match: true,
             round: self.meta.round,
             host_id,
             room_name,
@@ -11084,12 +11120,37 @@ impl Game {
         }
     }
 
+    #[cfg(feature = "steam")]
+    fn steam_send_pending_pause(&mut self, cli: &mut net::lockstep::ClientLockstep<net_steam::SteamTransport>) {
+        if let Some(want) = self.pause_pending.take() {
+            let result = cli.send_pause_req(self.steam_my_id, !want);
+            if self.net_diag {
+                eprintln!("[steam-pause] sent request want_pause={want} config={:?} result={result:?}", self.net_cfg);
+            }
+        }
+    }
+
     /// client：记下“刚收到 host 包/权威帧”的墙钟时间（时间判活，见 `STEAM_HOST_SILENT_SECS`）；
     /// 同时清零旧帧数计数（UI/诊断仍用它：`steam_cli_stale_ticks / 60` ≈ 秒）。
     #[cfg(feature = "steam")]
     fn steam_note_host_alive(&mut self, now: f64) {
         self.steam_cli_stale_ticks = 0;
         self.steam_last_host_pkt_at = now;
+    }
+
+    #[cfg(feature = "steam")]
+    fn steam_host_timeout(&mut self, now: f64, received: bool, local_online: bool, use_tick_fallback: bool) -> Option<f64> {
+        if received || !local_online || self.steam_last_host_pkt_at <= 0.0 {
+            self.steam_note_host_alive(now);
+            return None;
+        }
+        if use_tick_fallback {
+            self.steam_cli_stale_ticks = self.steam_cli_stale_ticks.saturating_add(1);
+        } else {
+            self.steam_cli_stale_ticks = 0;
+        }
+        let elapsed = now - self.steam_last_host_pkt_at;
+        (elapsed >= STEAM_HOST_SILENT_SECS || self.steam_cli_stale_ticks >= CLIENT_STALE_TICKS).then_some(elapsed)
     }
 
     /// #4 诊断：暂停状态发生变化时打一行日志（host 与 client 共用）。
@@ -14280,6 +14341,8 @@ impl winit::application::ApplicationHandler for GameApp {
             match res {
                 Ok(false) => {
                     self.game.broadcast_steam_leave();
+                    #[cfg(feature = "steam")]
+                    self.game.steam_handoff_before_leaving_match();
                     self.ctx.fields.continuing = false;
                 }
                 Ok(true) => {}
@@ -14566,6 +14629,40 @@ fn main() -> GameResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "steam")]
+    #[test]
+    fn an_evicted_learning_config_is_resent_until_the_transport_accepts_it() {
+        use super::send_learning_cfg_if_needed;
+        let cfg = vec![1, 2, 3];
+        let mut last_sent = cfg.clone();
+        send_learning_cfg_if_needed(cfg.clone(), &mut last_sent, false, |_| {
+            panic!("unchanged configuration with no eviction should stay quiet")
+        });
+        send_learning_cfg_if_needed(cfg.clone(), &mut last_sent, true, |bytes| {
+            assert_eq!(bytes, cfg);
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        });
+        assert!(last_sent.is_empty());
+        send_learning_cfg_if_needed(cfg.clone(), &mut last_sent, false, |bytes| {
+            assert_eq!(bytes, cfg);
+            Ok(())
+        });
+        assert_eq!(last_sent, cfg);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn shop_wait_budget_excludes_multiple_pauses() {
+        use super::{ShopPauseTime, STEAM_SHOP_CLIENT_WAIT_SECS};
+        let mut clock = ShopPauseTime::default();
+        assert_eq!(clock.active_wait(12.0, 10.0, true), 2.0);
+        assert_eq!(clock.active_wait(52.0, 10.0, true), 2.0);
+        assert_eq!(clock.active_wait(53.0, 10.0, false), 2.0);
+        assert_eq!(clock.active_wait(55.0, 10.0, true), 4.0);
+        assert_eq!(clock.active_wait(71.0, 10.0, false), 4.0);
+        assert_eq!(clock.active_wait(100.0, 10.0, false), STEAM_SHOP_CLIENT_WAIT_SECS);
+    }
+
 
     #[test]
     fn shop_verification_checks_every_applied_profile() {
@@ -14633,25 +14730,32 @@ mod tests {
     #[cfg(feature = "steam")]
     #[test]
     fn steam_ffa_terminal_frame_is_committed_once_across_three_peers() {
-        check_steam_ffa_terminal_frame(false, false);
+        check_steam_round_terminal_frame(1, false, false);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn steam_last_survivor_terminal_frame_is_committed_once_across_three_peers() {
+        check_steam_round_terminal_frame(5, false, false);
+        check_steam_round_terminal_frame(5, true, false);
     }
 
     #[cfg(feature = "steam")]
     #[test]
     fn steam_finished_host_serves_terminal_frame_and_rejoin_snapshot() {
-        check_steam_ffa_terminal_frame(true, false);
+        check_steam_round_terminal_frame(1, true, false);
     }
 
     #[cfg(feature = "steam")]
     #[test]
     fn steam_ffa_successor_can_recover_when_neither_client_received_terminal_frame() {
-        check_steam_ffa_terminal_frame(true, true);
+        check_steam_round_terminal_frame(1, true, true);
     }
 
     #[cfg(feature = "steam")]
-    fn check_steam_ffa_terminal_frame(final_round: bool, migrate_after_lost_frame: bool) {
+    fn check_steam_round_terminal_frame(mode: u8, final_round: bool, migrate_after_lost_frame: bool) {
         use super::{
-            publish_steam_terminal_snapshot, service_finished_steam_recovery, settle_steam_ffa_frame, Fix64, MatchConfig,
+            publish_steam_terminal_snapshot, service_finished_steam_recovery, settle_steam_round_frame, Fix64, MatchConfig,
             MatchPhase, MatchState, PlayerInput, Vec2, World,
         };
         use game_core::netcode::{decode_player_input, encode_player_input};
@@ -14693,6 +14797,7 @@ mod tests {
         ];
         let mut worlds = std::array::from_fn::<_, 3, _>(|_| {
             let mut world = World::new(3, 21);
+            world.configure_mode(mode);
             world.obstacles.clear();
             world.ice.clear();
             world.players[0].pos = Vec2::ZERO;
@@ -14703,9 +14808,9 @@ mod tests {
         });
         let mut metas = std::array::from_fn::<_, 3, _>(|_| {
             let config = if final_round {
-                MatchConfig { total_rounds: 1, ..MatchConfig::default() }
+                MatchConfig { total_rounds: 1, game_mode: mode, ..MatchConfig::default() }
             } else {
-                MatchConfig::default()
+                MatchConfig { game_mode: mode, ..MatchConfig::default() }
             };
             let mut meta = MatchState::new(config, &[0, 1, 2], 8);
             meta.enter_first_round();
@@ -14732,7 +14837,7 @@ mod tests {
         step(&mut worlds[1], clients[0].step_frame(&mut buf).unwrap().unwrap());
         step(&mut worlds[2], clients[1].step_frame(&mut buf).unwrap().unwrap());
         for (world, meta) in worlds.iter_mut().zip(metas.iter_mut()) {
-            assert!(!settle_steam_ffa_frame(world, meta, 0));
+            assert!(!settle_steam_round_frame(world, meta, 0));
             assert_eq!(world.alive_count(), 2);
             world.players[0].pos = Vec2::new(Fix64::from_num(-1800), Fix64::ZERO);
             world.players[0].hp = Fix64::from_num(0.25);
@@ -14745,7 +14850,7 @@ mod tests {
             host.set_local_input(Some(input.clone()));
             let (seq, frame) = host.try_emit().unwrap();
             step(&mut worlds[0], frame);
-            if settle_steam_ffa_frame(&mut worlds[0], &mut metas[0], seq) {
+            if settle_steam_round_frame(&mut worlds[0], &mut metas[0], seq) {
                 break;
             }
         }
@@ -14825,7 +14930,7 @@ mod tests {
                 .unwrap()
                 .expect("finished host must serve its terminal frame");
             step(&mut worlds[1], frame);
-            assert!(settle_steam_ffa_frame(&mut worlds[1], &mut metas[1], 1));
+            assert!(settle_steam_round_frame(&mut worlds[1], &mut metas[1], 1));
             let recovery = clients[1]
                 .recv_rejoined_world(&mut buf, true)
                 .unwrap()
@@ -14846,7 +14951,7 @@ mod tests {
                 assert_eq!(meta.phase, MatchPhase::Finished);
                 assert_eq!(meta.round_placements, [vec![0, 1, 2]]);
                 assert_eq!(meta.profiles[0].score, 1);
-                assert!(!settle_steam_ffa_frame(world, meta, 1));
+                assert!(!settle_steam_round_frame(world, meta, 1));
                 assert_eq!(pack_snapshot(&world_to_bytes(world), meta), snapshot);
             }
             return;
@@ -14858,7 +14963,7 @@ mod tests {
                 let seq = clients[i].expect_seq();
                 let Some(frame) = clients[i].step_frame(&mut buf).unwrap() else { break };
                 step(&mut worlds[i+1], frame);
-                if settle_steam_ffa_frame(&mut worlds[i+1], &mut metas[i+1], seq) {
+                if settle_steam_round_frame(&mut worlds[i+1], &mut metas[i+1], seq) {
                     assert_eq!(seq, 1);
                     break;
                 }
@@ -14876,7 +14981,7 @@ mod tests {
             assert_eq!(meta.phase, MatchPhase::Learning);
             assert_eq!(meta.round_placements, [vec![0, 1, 2]]);
             assert_eq!(world_to_bytes(world), terminal_world);
-            assert!(!settle_steam_ffa_frame(world, meta, 1));
+            assert!(!settle_steam_round_frame(world, meta, 1));
             assert_eq!(projection(meta), expected);
         }
 

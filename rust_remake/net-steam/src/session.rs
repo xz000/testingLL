@@ -972,7 +972,7 @@ impl SteamSession {
         Ok(())
     }
 
-    /// client：按 `matchkey` 大厅元数据过滤公开大厅并加入（异步，S12）。两阶段：先搜列表再 join，
+    /// client：按 `matchkey` 和协议版本过滤公开大厅并加入。两阶段：先搜列表再 join，
     /// 阶段切换由 `tick_lobby` 内部完成。`beats` 为两阶段**合计**的超时拍数上限
     /// （搜列表 + 加入共享同一预算，并非每阶段各 `beats` 拍；如 `start_find_and_join(480)` = 两阶段共 8s@60fps）。
     /// 注意：steamworks 的 `add_request_lobby_list_string_filter` 需要 `LobbyKey`（pub(crate) 字段）无法从本 crate 构造，
@@ -1123,7 +1123,11 @@ impl SteamSession {
                 let mm = self.transport.matchmaking();
                 let cand = list
                     .iter()
-                    .find(|l| mm.lobby_data(**l, MATCH_KEY).as_deref() == Some(MATCH_VALUE))
+                    .find(|l| {
+                        mm.lobby_data(**l, MATCH_KEY).as_deref() == Some(MATCH_VALUE)
+                            && mm.lobby_data(**l, ROOM_VERSION_KEY).and_then(|version| version.parse::<u32>().ok())
+                                == Some(game_core::PROTOCOL_VERSION)
+                    })
                     .copied();
                 match cand {
                     Some(lobby) => {
@@ -1137,7 +1141,7 @@ impl SteamSession {
                     }
                     None => {
                         return LobbyProgress::Done(Err(io::Error::other(
-                            "未找到 matchkey 匹配的大厅（host 是否已 --steam-host 并建厅？）",
+                            "未找到协议版本兼容的大厅",
                         )));
                     }
                 }

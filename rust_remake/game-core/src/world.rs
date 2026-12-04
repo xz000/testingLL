@@ -1926,10 +1926,8 @@ impl World {
         let angle = Fix64::from_num(std::f64::consts::TAU) * rng.next_fix();
         let ring = self.arena_radius * Fix64::from_num(0.5);
         let pos = Vec2::new(ring * crate::fix::cos(angle), ring * crate::fix::sin(angle));
-        if self.mode == 2 {
-            let id = self.players[idx].id;
-            self.eliminated_order.retain(|&victim| victim != id);
-        }
+        let id = self.players[idx].id;
+        self.eliminated_order.retain(|&victim| victim != id);
         let p = &mut self.players[idx];
         p.alive = true;
         p.hp = p.max_hp;
@@ -5744,18 +5742,12 @@ impl World {
         if self.round_forced {
             return true;
         }
-        let alive: Vec<&Player> = self.players.iter().filter(|p| p.alive).collect();
-        if alive.is_empty() {
-            return true;
+        // In Last Survivor, a scheduled revival can bring an opponent back.
+        if self.mode == 5 && self.players.iter().any(|p| !p.alive && p.respawn_at.is_some()) {
+            return false;
         }
-        // LMS（模式 5，098c Zo）：存活者全被同一凶手杀害 → 该凶手「最后生还」即结束。
-        if self.mode == 5 {
-            let killers = alive.iter().map(|p| p.last_hit_by).collect::<Vec<_>>();
-            if killers.iter().all(|k| k.is_some()) && killers.iter().all(|k| *k == killers[0]) {
-                return true;
-            }
-        }
-        alive.iter().all(|p| p.team == alive[0].team)
+        let mut alive = self.players.iter().filter(|p| p.alive);
+        alive.next().is_none_or(|first| alive.all(|p| p.team == first.team))
     }
 
     /// 本轮获胜方成员（存活者全体；全员死光=平局返回空）。仅在 `round_over()` 后有意义。
@@ -14477,7 +14469,7 @@ mod tests {
         assert_eq!(world.players[1].hp, world.players[1].max_hp, "复活应满血");
     }
 
-    /// LMS（模式 5）：凶手死亡 → 其受害者复活；存活者同凶即 round_over。
+    /// LMS（模式 5）：凶手死亡后，其受害者有机会复活。
     #[test]
     fn lms_killer_death_revives_victims_and_round_detects() {
         let mut world = World::new(3, 991);
@@ -14491,8 +14483,7 @@ mod tests {
         world.players[1].alive = false;
         world.players[1].last_hit_by = Some(2);
         world.players[2].alive = true;
-        // 存活者（玩家 2）唯一 → 需要另一存活者且同凶手才判 LMS 结束：
-        // 让玩家 0 复活调度先不触发，构造「存活者均被 2 杀」：复活 0（受害者）
+        // 凶手存活时，其受害者继续等待。
         world.step(vec![PlayerInput::default(), PlayerInput::default(), PlayerInput::default()], dt);
         assert!(!world.players[0].alive && !world.players[1].alive, "无凶手死亡时不应复活");
         // 凶手 2 死亡（岩浆/直接标记走 record_death——用 explode 路径简化：直接调用内部不可行，改用出界）

@@ -162,4 +162,6 @@ pub fn version() -> &'static str {
 // v105 reflects CarrySelf at shield surfaces while retaining its original caster.
 // v106 uses the defender's body radius for reflected projectiles and lightning.
 // v107 propagates the match-assigned teams into World before round setup.
-pub const PROTOCOL_VERSION: u32 = 107;
+// v108 waits for Last Survivor revivals and settles on the terminal Steam frame.
+// v109 distinguishes the uplink and World slots in directed recovery snapshots.
+pub const PROTOCOL_VERSION: u32 = 109;

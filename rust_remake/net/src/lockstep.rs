@@ -168,6 +168,7 @@ pub struct HostLockstep<T: Transport> {
     /// 本局参与玩家的【原 player index】有序列表（host=0 恒在首，其余按参与 client 槽升序）。
     /// new(=本局世界内) index 即“在该列表中的位置”，产帧/配置/self_index 都用 new index，保证不满员时两端角色数量与编号一致。
     participants_orig: Vec<u8>,
+    recovery_uses_world_slots: bool,
     /// 各 client peer（下标=client 序号 - local_base）。
     client_peers: Vec<Option<Peer>>,
     client_inputs: Vec<InputBuffer>,
@@ -266,6 +267,7 @@ impl<T: Transport> HostLockstep<T> {
             expected,
             active: None,
             participants_orig: Vec::new(),
+            recovery_uses_world_slots: false,
             client_peers: vec![None; expected],
             client_inputs: vec![InputBuffer::default(); expected],
             local_input: InputBuffer::default(),
@@ -316,6 +318,17 @@ impl<T: Transport> HostLockstep<T> {
     /// 因此调用方应在「World 已应用完第 seq 帧」后传下一帧号 `host.next_seq()`。
     pub fn set_snapshot(&mut self, world_bytes: Vec<u8>, seq: u64) {
         self.snapshot = Some((world_bytes, seq));
+    }
+
+    /// Switch the recovery layout together with its snapshot, after the first
+    /// shop has been verified. The old snapshot may still use room slots.
+    pub fn commit_world_slot_layout(&mut self, snapshot: impl FnOnce() -> Vec<u8>) {
+        if !self.recovery_uses_world_slots
+            && self.participants_orig.iter().enumerate().any(|(i, &slot)| i != usize::from(slot))
+        {
+            self.set_snapshot(snapshot(), self.next_seq);
+            self.recovery_uses_world_slots = true;
+        }
     }
 
     /// 读当前快照（若有）。用于测试/断言。
@@ -902,16 +915,26 @@ impl<T: Transport> HostLockstep<T> {
         pairs.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// 取走自上次调用以来**新收到**的 cfg（每个槽位取最新一份，附其 player index）；
-    /// 供 host 在学习期把购买**增量应用**到 `meta`（而不是只缓冲到配置同步）。
+    /// 取走每个参与者最新的配置更新，以对局索引标记。
     pub fn drain_new_cfgs(&mut self) -> Vec<(u8, Vec<u8>)> {
+        self.drain_cfg_updates(false)
+    }
+
+    /// 首轮商店仍使用房间槽位，直到收到最终配置后才重建对局档案。
+    pub fn drain_new_room_cfgs(&mut self) -> Vec<(u8, Vec<u8>)> {
+        self.drain_cfg_updates(true)
+    }
+
+    fn drain_cfg_updates(&mut self, use_room_slots: bool) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
         for c in 0..self.expected {
-            if self.cfgs_dirty[c] {
-                self.cfgs_dirty[c] = false;
-                if let Some(b) = &self.cfgs[c] {
-                    out.push((self.client_indices[c], b.clone()));
-                }
+            if !std::mem::take(&mut self.cfgs_dirty[c]) || !self.is_active(c) {
+                continue;
+            }
+            if let Some(b) = &self.cfgs[c] {
+                let slot = self.client_indices[c];
+                let index = if use_room_slots { slot } else { self.orig_to_new(slot) };
+                out.push((index, b.clone()));
             }
         }
         out
@@ -1302,7 +1325,7 @@ impl<T: Transport> HostLockstep<T> {
                             Packet::ReconnectReq { identity, last_known_seq } => {
                                 // Steam 按经过验证的实际身份归队；UDP 要求已有端点绑定。
                                 // 找回后恢复为活跃、重记 peer，只给归队端发送恢复基线。
-                                let c = self.sender_slot(from, identity);
+                                let c = self.sender_slot(from, identity).filter(|&c| self.is_active(c));
                                 if let Some(c) = c {
                                     let idx = self.client_indices[c];
                                     // 恢复为活跃（清掉默认占位，重记 peer），等它重新上行输入。
@@ -1333,10 +1356,13 @@ impl<T: Transport> HostLockstep<T> {
                                         }
                                     }
                                     if let Some((wb, seq)) = self.snapshot.as_ref() {
-                                        // 告知重连端它**当前**的世界 index（迁移/接管后可能变）；客户端据此校正
-                                        // `steam_my_index` 与上行输入 index，否则会控制错角色、且 host 等不到其输入而卡死。
                                         let yi = c.map(|c| self.client_indices[c]).unwrap_or(0xFF);
-                                        let snap_pkt = Packet::Snapshot { world_bytes: wb.clone(), seq: *seq, your_index: yi };
+                                        let world_slot = if self.recovery_uses_world_slots { self.orig_to_new(yi) } else { yi };
+                                        let snap_pkt = if world_slot == yi {
+                                            Packet::Snapshot { world_bytes: wb.clone(), seq: *seq, your_index: yi }
+                                        } else {
+                                            Packet::SplitSlotSnapshot { world_bytes: wb.clone(), seq: *seq, uplink_slot: yi, world_slot }
+                                        };
                                         let _ = self.transport.send_to(&snap_pkt.encode(), &from);
                                     }
                                     let rseq = self.snapshot.as_ref().map(|(_, s)| *s);
@@ -1550,6 +1576,7 @@ struct ReceivedSnapshot {
     bytes: Vec<u8>,
     seq: u64,
     index: u8,
+    uplink_slot: u8,
 }
 
 pub struct RejoinedWorld {
@@ -1599,7 +1626,7 @@ impl<T: Transport> ClientLockstep<T> {
         &self.pause
     }
 
-    /// 校正本端 player index（归队/迁移后由 host 下发的 `Snapshot.your_index` 设定）。
+    /// 校正上行消息使用的槽位。它可能与本机控制的 World 槽位不同。
     pub fn set_my_index(&mut self, idx: u8) {
         self.my_index = idx;
     }
@@ -1743,17 +1770,10 @@ impl<T: Transport> ClientLockstep<T> {
                 self.pending.insert(pos, (seq, entries, self.arrival));
             }
             Packet::Snapshot { world_bytes, seq, your_index } => {
-                if self.latest_snapshot.as_ref().is_none_or(|(_, old)| seq >= *old) {
-                    self.host_learn = game_core::world_ser::snapshot_meta_from_bytes(&world_bytes)
-                        .filter(|meta| meta.phase == game_core::meta::MatchPhase::Learning)
-                        .map(|meta| (seq, meta.round, meta.learn_remaining));
-                    self.latest_snapshot = Some((world_bytes.clone(), seq));
-                }
-                let slot = if your_index == 0xFF { &mut self.inbox.broadcast_snapshot }
-                    else { &mut self.inbox.targeted_snapshot };
-                if slot.as_ref().is_none_or(|old| seq >= old.seq) {
-                    *slot = Some(ReceivedSnapshot { from, bytes: world_bytes, seq, index: your_index });
-                }
+                self.dispatch_snapshot(from, world_bytes, seq, your_index, your_index);
+            }
+            Packet::SplitSlotSnapshot { world_bytes, seq, uplink_slot, world_slot } => {
+                self.dispatch_snapshot(from, world_bytes, seq, world_slot, uplink_slot);
             }
             Packet::Resync { seq } => {
                 // Repeated markers for the same baseline do not erase frames
@@ -1801,6 +1821,20 @@ impl<T: Transport> ClientLockstep<T> {
         Ok(true)
     }
 
+    fn dispatch_snapshot(&mut self, from: Peer, bytes: Vec<u8>, seq: u64, index: u8, uplink_slot: u8) {
+        if self.latest_snapshot.as_ref().is_none_or(|(_, old)| seq >= *old) {
+            self.host_learn = game_core::world_ser::snapshot_meta_from_bytes(&bytes)
+                .filter(|meta| meta.phase == game_core::meta::MatchPhase::Learning)
+                .map(|meta| (seq, meta.round, meta.learn_remaining));
+            self.latest_snapshot = Some((bytes.clone(), seq));
+        }
+        let slot = if index == 0xff { &mut self.inbox.broadcast_snapshot }
+            else { &mut self.inbox.targeted_snapshot };
+        if slot.as_ref().is_none_or(|old| seq >= old.seq) {
+            *slot = Some(ReceivedSnapshot { from, bytes, seq, index, uplink_slot });
+        }
+    }
+
     /// 读缓存的最新媒体快照（不消费，迁移接管用）。
     pub fn cached_snapshot(&self) -> Option<(Vec<u8>, u64)> {
         self.latest_snapshot.clone()
@@ -1809,12 +1843,15 @@ impl<T: Transport> ClientLockstep<T> {
     /// Select and consume a cached takeover baseline. The caller's already
     /// applied World is the fallback when this snapshot cannot be installed.
     pub fn take_takeover_world(&mut self) -> Option<RejoinedWorld> {
+        self.take_takeover_world_for_slot(self.my_index)
+    }
+
+    pub fn take_takeover_world_for_slot(&mut self, index: u8) -> Option<RejoinedWorld> {
         let (bytes, seq) = self.latest_snapshot.take()?;
         if seq < self.expect_seq || seq == u64::MAX {
             return None;
         }
         let (world, meta) = game_core::world_ser::snapshot_from_bytes(&bytes)?;
-        let index = self.my_index;
         if usize::from(index) >= world.players.len() {
             return None;
         }
@@ -2034,6 +2071,7 @@ impl<T: Transport> ClientLockstep<T> {
         let Some(snapshot) = self.inbox.targeted_snapshot.as_ref() else { return Ok(None); };
         let seq = snapshot.seq;
         let index = snapshot.index;
+        let uplink_slot = snapshot.uplink_slot;
         let Some(&(_, barrier)) = self.inbox.resync.iter().find(|(baseline, _)| *baseline == seq) else {
             return Ok(None);
         };
@@ -2048,7 +2086,7 @@ impl<T: Transport> ClientLockstep<T> {
             return Ok(None);
         };
         self.commit_resync(seq, barrier);
-        self.set_my_index(index);
+        self.set_my_index(uplink_slot);
         Ok(Some(RejoinedWorld { world, meta, seq, index }))
     }
 
@@ -2080,10 +2118,15 @@ impl<T: Transport> ClientLockstep<T> {
     /// 从 transport 收一个 FRAME：入 pending 并尝试消费连续帧。
     /// 返回 `Ok(Some(entries))` 表示推进了一帧；`Ok(None)` 表示当前无可用帧（未推进）。
     pub fn step_frame(&mut self, rcv: &mut [u8]) -> io::Result<Option<FrameData>> {
-        self.pump_inbox(rcv)?;
+        self.step_frame_with_host_activity(rcv).map(|(frame, _)| frame)
+    }
+
+    /// Reports fresh, accepted traffic from the current host even when there is no frame to apply.
+    pub fn step_frame_with_host_activity(&mut self, rcv: &mut [u8]) -> io::Result<(Option<FrameData>, bool)> {
+        let host_activity = self.pump_inbox(rcv)?;
         // A handed-out snapshot must be paired with Resync before frames advance.
-        if self.inbox.selected_snapshot.is_some() { return Ok(None); }
-        Ok(self.try_advance())
+        if self.inbox.selected_snapshot.is_some() { return Ok((None, host_activity)); }
+        Ok((self.try_advance(), host_activity))
     }
 
     /// 学习期专用：排空 transport 收包（缓存快照/在线集/暂停视图/状态哈希/Takeover），**不推进帧、不 step 世界**；
@@ -2196,6 +2239,10 @@ impl<T: Transport> ClientLockstep<T> {
     /// 只读访问底层传输（诊断用，如取 `send_stats()`）。
     pub fn transport_ref(&self) -> &T {
         &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 }
 
@@ -3006,18 +3053,24 @@ mod tests {
         host.poll(&mut hrcv);
         // client 请求暂停。
         cli.send_pause_req(2000, false).unwrap();
-        host.poll(&mut hrcv);
+        host.poll_cfg(&mut hrcv);
         assert!(host.is_paused(), "host 应进入暂停");
         assert_eq!(host.pause_budget_of(2000), PAUSE_BUDGET_DEFAULT - 1, "应扣减发起者额度");
         assert!(host.try_emit().is_none(), "暂停中不产帧");
-        // client 收到 PauseState。
+        // 暂停期间，只有新收到的 PauseState 才能续房主判活。
         let mut crcv = [0u8; 4096];
-        assert!(cli.step_frame(&mut crcv).unwrap().is_none());
+        assert_eq!(cli.step_frame_with_host_activity(&mut crcv).unwrap(), (None, true));
+        assert_eq!(cli.step_frame_with_host_activity(&mut crcv).unwrap(), (None, false));
         assert!(cli.pause_view().paused);
         assert_eq!(cli.pause_view().by, 2000);
+        for _ in 0..15 {
+            host.tick_pause();
+        }
+        assert_eq!(cli.step_frame_with_host_activity(&mut crcv).unwrap(), (None, true));
+        assert_eq!(cli.step_frame_with_host_activity(&mut crcv).unwrap(), (None, false));
         // client 请求恢复（任何人可）。
         cli.send_pause_req(2000, true).unwrap();
-        host.poll(&mut hrcv);
+        host.poll_cfg(&mut hrcv);
         assert!(host.is_paused(), "恢复倒计时中仍暂停");
         assert_eq!(host.pause_view().resume_in, RESUME_COUNTDOWN_TICKS);
         for _ in 0..RESUME_COUNTDOWN_TICKS {
@@ -3128,8 +3181,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: sparse participants snapshot exposes original slot as world index"]
     fn audit_sparse_reconnect_snapshot_uses_world_index() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
         struct SteamPeerTransport(FakeTransport, u64);
         impl Transport for SteamPeerTransport {
             fn send_to(&mut self, buf: &[u8], peer: &Peer) -> io::Result<usize> { self.0.send_to(buf, peer) }
@@ -3139,22 +3195,46 @@ mod tests {
             fn local(&self) -> Peer { Peer::Steam { id: 0, conn: None } }
         }
         let (ht, ct) = pair();
-        let mut ct = SteamPeerTransport(ct, 300);
+        let ct = SteamPeerTransport(ct, 300);
         let host_peer = Peer::Steam { id: 300, conn: None };
         let mut host = HostLockstep::new(SteamPeerTransport(ht, 202), 3, true);
         host.set_client_identities(&[Some(101), Some(202)]);
         assert!(host.set_participants(&[false, true]));
-        host.set_snapshot(vec![1, 2, 3], 10);
-        ct.send_to(&Packet::ReconnectReq { identity: 202, last_known_seq: 0 }.encode(), &host_peer).unwrap();
-        let mut rcv = [0u8; 4096];
+        let snapshot = |ids: &[u32], first_shop: bool| {
+            let mut meta = MatchState::new(MatchConfig::default(), ids, 8);
+            if first_shop { meta.begin_first_round_config(); }
+            pack_snapshot(&world_to_bytes(&World::new(ids.len() as u32, 21)), &meta)
+        };
+        host.set_snapshot(snapshot(&[0, 1, 2], true), 0);
+        let mut client = ClientLockstep::new(ct, 0, host_peer);
+        let mut rcv = vec![0u8; 256 * 1024];
+        client.send_reconnect_req(101).unwrap();
         host.poll(&mut rcv);
-        let mut client = ClientLockstep::new(ct, 2, host_peer);
-        let (_, _, your_index) = client.recv_snapshot(&mut rcv).unwrap().expect("targeted snapshot");
-        assert_eq!(your_index, 1, "original slot 2 is world index 1 after compaction");
+        assert!(client.recv_rejoined_world(&mut rcv, true).unwrap().is_none(), "forged identity");
+        client.send_reconnect_req(202).unwrap();
+        host.poll(&mut rcv);
+        let first_shop = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("first shop snapshot");
+        assert!(first_shop.meta.is_first_config());
+        assert_eq!(first_shop.index, 2, "first shop uses room slots");
+
+        host.commit_world_slot_layout(|| snapshot(&[0, 1], false));
+        host.reconnect_cooldown.fill(0);
+        // A restarted client has no trustworthy copy of either slot.
+        let mut client = ClientLockstep::new(client.into_transport(), 0, host_peer);
+        client.send_reconnect_req(202).unwrap();
+        host.poll(&mut rcv);
+        let recovery = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("compacted snapshot");
+        assert_eq!(recovery.index, 1, "original slot 2 is world index 1 after compaction");
+        assert_eq!(recovery.world.players.len(), 2);
+
+        let input = encode_input(37);
+        client.send_input(&input).unwrap();
+        host.poll(&mut rcv);
+        let (_, frame) = host.try_emit().unwrap();
+        assert_eq!(frame[1], (1, input), "authorized uplink at room slot 2 feeds World slot 1");
     }
 
     #[test]
-    #[ignore = "audit: learning config updates use original slot after world compaction"]
     fn audit_sparse_learning_cfg_uses_world_index() {
         let (ht, ct) = pair();
         let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
@@ -3162,6 +3242,11 @@ mod tests {
         assert!(host.set_participants(&[false, true]));
         let mut cli = ClientLockstep::new(ct, 2, host_peer);
         let mut rcv = [0u8; 4096];
+        cli.send_cfg(&[6, 5, 4]).unwrap();
+        host.poll(&mut rcv);
+        assert_eq!(host.drain_new_room_cfgs(), vec![(2, vec![6, 5, 4])],
+            "first shop still addresses profiles by room slot");
+        assert!(host.drain_new_cfgs().is_empty(), "both paths drain the same updates");
         cli.send_cfg(&[9, 8, 7]).unwrap();
         host.poll(&mut rcv);
         let updates = host.drain_new_cfgs();
@@ -3460,6 +3545,48 @@ mod tests {
         }
         assert_eq!(host_meta.profiles[1].gold, 100);
         assert!(host_meta.profiles[1].items.contains(&ItemId::Boots1), "AUDIT_RESTORED_CFG_ROLLBACK: restoring an older client state must not erase a later host-applied purchase");
+    }
+
+    #[test]
+    fn learning_recovery_snapshot_can_precede_a_received_purchase() {
+        use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, progress::PlayerConfig};
+        use game_core::{world::World, world_ser::{pack_snapshot, snapshot_meta_from_bytes, world_to_bytes}};
+
+        let (ht, ct) = pair();
+        let host_peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut host = HostLockstep::new(ht, 2, true);
+        host.set_client_identities(&[Some(2000)]);
+        let mut client = ClientLockstep::new(ct, 1, host_peer);
+        let mut rcv = vec![0; 256 * 1024];
+        client.send_room_state(true, false, &[0]).unwrap();
+        host.poll(&mut rcv);
+
+        let mut authoritative = MatchState::new(MatchConfig::default(), &[0, 1], 8);
+        authoritative.begin_first_round_config();
+        let world_bytes = world_to_bytes(&World::new(2, 42));
+        let baseline = host.next_seq();
+        host.set_snapshot(pack_snapshot(&world_bytes, &authoritative), baseline);
+
+        let mut purchased = authoritative.profiles[1].clone();
+        assert!(purchased.buy_item(ItemId::Boots1));
+        client.send_cfg(&PlayerConfig::from_profile(&purchased).encode()).unwrap();
+        client.send_reconnect_req(2000).unwrap();
+        host.poll(&mut rcv);
+
+        // The real dispatcher answered from its cached snapshot before the
+        // caller had applied the queued learning configuration to MatchState.
+        let recovered = client.recv_rejoined_world(&mut rcv, true).unwrap().unwrap();
+        assert_eq!(recovered.seq, baseline);
+        assert_eq!(recovered.meta.profiles[1].gold, 20);
+        assert!(recovered.meta.profiles[1].items.is_empty());
+
+        let changes = host.drain_new_cfgs();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, 1);
+        PlayerConfig::decode(&changes[0].1).unwrap().apply_to(&mut authoritative.profiles[1]);
+        let fresh = snapshot_meta_from_bytes(&pack_snapshot(&world_bytes, &authoritative)).unwrap();
+        assert_eq!(fresh.profiles[1].gold, 15);
+        assert_eq!(fresh.profiles[1].items, vec![ItemId::Boots1]);
     }
 
     #[test]

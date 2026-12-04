@@ -14,7 +14,7 @@
 //!   维护 listen/accept/connect + 连接状态，极易在握手/回调解耦处出错或随网络波动断掉。messages 接口
 //!   隐式管理会话、`k_nSteamNetworkingSend_AutoRestartBrokenSession` 断后自动重启，天然消除此类卡点。
 //! 可靠语义：send 成功只代表 SDK 接受或本地入队，应用层仍须用应答与超时确认送达；会话尚未建立时
-//!   send 会返回错误——所以配合一个补发队列（`pending_sends`），失败不丢、会话建立后自动补发。
+//!   send 会返回错误，待发消息会入有界的补发队列。队列满时淘汰最旧消息。
 
 use net::transport::{Peer, Transport};
 use std::collections::{HashMap, VecDeque};
@@ -47,10 +47,13 @@ pub struct SteamTransport {
     lobby_refresh_requested: Arc<AtomicBool>,
     /// 已注册的 Steam 回调句柄（`CallbackHandle` 被 drop 即注销，故必须持有）。
     callback_handles: Vec<steamworks::CallbackHandle>,
-    /// 可靠发送补发队列：`send_to` 因「会话尚未建立 / 暂不可发」而失败时，不丢包而是入队，
+    /// 可靠发送补发队列：`send_to` 因「会话尚未建立 / 暂不可发」而失败时，尝试入队，
     /// 待会话可用后在 `flush_pending` 里按序重发；发送成功不证明对方已收到。
     /// 键=peer SteamID；值=按发送顺序的待发消息。
     pending_sends: HashMap<u64, VecDeque<Vec<u8>>>,
+    /// 本地待发队列淘汰次数，与 SDK 的发送失败分别记录。
+    pending_drops: u64,
+    dropped_learning_cfg_rounds: HashMap<u64, u32>,
     /// 诊断：本运输已打的 send 失败日志数（节流，避免刷屏）。
     send_fail_logs: u32,
     /// 诊断：直接 `send_reliable` 成功发出的消息条数（未经过补发队列）。
@@ -128,6 +131,8 @@ impl SteamTransport {
             servers_online: Arc::new(AtomicBool::new(true)),
             lobby_refresh_requested: Arc::new(AtomicBool::new(false)),
             pending_sends: HashMap::new(),
+            pending_drops: 0,
+            dropped_learning_cfg_rounds: HashMap::new(),
             send_fail_logs: 0,
             direct_sends: 0,
             queued_sends: 0,
@@ -159,6 +164,13 @@ impl SteamTransport {
     pub fn reset_inflight(&mut self) {
         self.recv_queue.clear();
         self.pending_sends.clear();
+        self.dropped_learning_cfg_rounds.clear();
+    }
+
+    /// Consume a local eviction notice for the current peer and shop round.
+    pub fn take_dropped_learning_cfg(&mut self, peer: Peer, round: u32) -> bool {
+        let Peer::Steam { id, .. } = peer else { return false; };
+        self.dropped_learning_cfg_rounds.remove(&id) == Some(round)
     }
 
     pub(crate) fn set_lobby_scope(&mut self, lobby: Option<u64>) {
@@ -201,6 +213,17 @@ impl SteamTransport {
         unsafe {
             let mm = sys::SteamAPI_SteamMatchmaking_v009();
             sys::SteamAPI_ISteamMatchmaking_RequestLobbyData(mm, lobby)
+        }
+    }
+
+    /// Transfer ownership while the current owner is still in the lobby.
+    pub fn set_lobby_owner(&self, lobby: u64, owner: u64) -> bool {
+        use steamworks::sys;
+        // This transport keeps the initialized Steam client alive.
+        unsafe {
+            let matchmaking = sys::SteamAPI_SteamMatchmaking_v009();
+            !matchmaking.is_null()
+                && sys::SteamAPI_ISteamMatchmaking_SetLobbyOwner(matchmaking, lobby, owner)
         }
     }
 
@@ -261,17 +284,20 @@ impl SteamTransport {
     }
 
     /// 把一条待发消息入队（带长度上限防无限增长：长期不可发时丢最老，避免内存膨胀）。
-    const PENDING_MAX: usize = 1024;
     fn push_pending(&mut self, id: u64, bytes: &[u8]) {
         let q = self.pending_sends.entry(id).or_default();
-        if q.len() >= Self::PENDING_MAX {
-            q.pop_front();
-            if self.send_fail_logs < 10 {
-                self.send_fail_logs += 1;
-                eprintln!("[steam-p2p] pending outbox overflow for {id}, dropping oldest");
+        if let Some(dropped) = enqueue_pending(q, bytes) {
+            self.pending_drops = self.pending_drops.saturating_add(1);
+            if let Some(round) = dropped_learning_cfg_round(self.lobby_scope, &dropped) {
+                self.dropped_learning_cfg_rounds.insert(id, round);
+            }
+            if self.pending_drops.is_power_of_two() {
+                let tag = lobby_payload(self.lobby_scope, &dropped).and_then(|payload| payload.first());
+                let event = format!("pending outbox overflow peer={id} total_dropped={} dropped_tag={tag:?} dropped_bytes={}", self.pending_drops, dropped.len());
+                eprintln!("[steam-p2p] {event}");
+                record_session_event(&self.session_events, event);
             }
         }
-        q.push_back(bytes.to_vec());
     }
 
     /// 从「指定 SteamID 频道」读取收到的消息（UDP 风格，接收方无需维护连接）。
@@ -494,6 +520,13 @@ impl SteamTransport {
 }
 
 const LOBBY_HEADER: &[u8; 4] = b"LLM\x01";
+const PENDING_MAX: usize = 1024;
+
+fn enqueue_pending(queue: &mut VecDeque<Vec<u8>>, bytes: &[u8]) -> Option<Vec<u8>> {
+    let dropped = if queue.len() >= PENDING_MAX { queue.pop_front() } else { None };
+    queue.push_back(bytes.to_vec());
+    dropped
+}
 
 fn lobby_packet(lobby: u64, payload: &[u8]) -> Vec<u8> {
     let mut packet = Vec::with_capacity(12 + payload.len());
@@ -507,6 +540,17 @@ fn lobby_payload(scope: Option<u64>, wire: &[u8]) -> Option<&[u8]> {
     match (scope, wire.strip_prefix(LOBBY_HEADER)) {
         (Some(lobby), Some(rest)) => rest.strip_prefix(lobby.to_be_bytes().as_slice()),
         (None, None) => Some(wire),
+        _ => None,
+    }
+}
+
+fn dropped_learning_cfg_round(scope: Option<u64>, wire: &[u8]) -> Option<u32> {
+    let payload = lobby_payload(scope, wire)?;
+    if payload.first() != Some(&net::proto::TAG_SKILL) {
+        return None;
+    }
+    match net::Packet::decode(payload)? {
+        net::Packet::PlayerCfg { round, .. } => Some(round),
         _ => None,
     }
 }
@@ -547,7 +591,7 @@ impl Transport for SteamTransport {
                         Ok(buf.len())
                     }
                     false => {
-                        // 会话尚未建立 / 暂不可发 / 发送失败：入队待补发，不丢失。
+                        // 会话尚未建立 / 暂不可发 / 发送失败：入队待补发。
                         if self.send_fail_logs < 10 {
                             self.send_fail_logs += 1;
                             eprintln!("[steam-p2p] send_to {id}: not sendable yet (session establishing?) -> queued for re-send");
@@ -602,6 +646,43 @@ impl Transport for SteamTransport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_outbox_can_evict_shop_config_before_it_reaches_steam() {
+        use net::Packet;
+        let lobby = 22;
+        let mut queue = VecDeque::new();
+        let config = lobby_packet(lobby, &Packet::PlayerCfg {
+            index: 1, round: 3, bytes: vec![1, 2, 3],
+        }.encode());
+        let reconnect = lobby_packet(lobby, &Packet::ReconnectReq {
+            identity: 2000, last_known_seq: 10,
+        }.encode());
+        let room_state = |seq| lobby_packet(lobby, &Packet::RoomState {
+            index: 1, ready: true, build_done: false, input_bytes: (seq as u32).to_be_bytes().to_vec(),
+        }.encode());
+
+        assert_eq!(enqueue_pending(&mut queue, &config), None);
+        for seq in 0..PENDING_MAX - 1 {
+            assert_eq!(enqueue_pending(&mut queue, &room_state(seq)), None);
+        }
+        let dropped = enqueue_pending(&mut queue, &room_state(PENDING_MAX - 1)).unwrap();
+        assert_eq!(dropped, config);
+        assert_eq!(dropped_learning_cfg_round(Some(lobby), &dropped), Some(3));
+        assert_eq!(dropped_learning_cfg_round(Some(lobby + 1), &dropped), None);
+        assert_eq!(dropped_learning_cfg_round(Some(lobby), &reconnect), None);
+        assert_eq!(dropped_learning_cfg_round(Some(lobby), &room_state(0)), None);
+        assert_eq!(enqueue_pending(&mut queue, &reconnect), Some(room_state(0)));
+        assert_eq!(queue.len(), PENDING_MAX);
+        for (seq, message) in (1..PENDING_MAX).zip(&queue) {
+            assert_eq!(message, &room_state(seq));
+        }
+        assert_eq!(queue.back(), Some(&reconnect));
+        for seq in 1..PENDING_MAX {
+            assert_eq!(enqueue_pending(&mut queue, &room_state(PENDING_MAX + seq)), Some(room_state(seq)));
+        }
+        assert_eq!(enqueue_pending(&mut queue, &room_state(2 * PENDING_MAX)), Some(reconnect));
+    }
+
     #[test]
     fn steam_lobby_scope_discards_old_seq_zero_before_dispatch() {
         use super::{lobby_packet, lobby_payload};

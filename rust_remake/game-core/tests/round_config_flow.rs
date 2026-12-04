@@ -571,15 +571,23 @@ fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
     let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
     let (mut restored, _) = snapshot_from_bytes(&snapshot).expect("dead-world snapshot must decode");
     assert_eq!(restored.players[1].cur_vel, death_velocity);
+    // The last frame before revival still carries a dead slot's action sample.
+    let aim = world.players[0].pos;
+    let cast = game_core::player::Cmd::Cast(SkillId::S000, Some(aim));
+    let mut dead_input = queued_move;
+    dead_input[1].queued.push(cast);
+    dead_input[1].cast = Some((SkillId::S000, Some(aim)));
     for _ in 0..300 {
         if world.players[1].alive { break; }
-        world.step(queued_move.clone(), dt);
-        restored.step(queued_move.clone(), dt);
+        world.step(dead_input.clone(), dt);
+        restored.step(dead_input.clone(), dt);
     }
     assert!(world.players[1].alive && restored.players[1].alive);
     assert_eq!(world_to_bytes(&world), world_to_bytes(&restored));
     assert_eq!(world.players[1].cur_vel, Vec2::ZERO);
     assert!(world.players[1].cmd_empty(), "commands sent while dead must not execute at respawn");
+    assert!(!world.players[1].caster.is_busy());
+    assert_eq!(world.players[1].caster.cooldown_remaining(SkillId::S000), Fix64::ZERO);
     let spawn = world.players[1].pos;
     let mut stopped = world.clone();
     stopped.players[1].cur_vel = Vec2::ZERO;
@@ -587,6 +595,10 @@ fn audit_deathmatch_respawn_does_not_reuse_predeath_velocity() {
     stopped.step(vec![PlayerInput::default(); 3], dt);
     assert_eq!(stopped.players[1].pos, spawn, "zero-velocity control should stay at spawn");
     assert_eq!(world.players[1].pos, spawn, "AUDIT_DM_RESPAWN_VELOCITY: no-input respawn should not inherit the prior life movement");
+    let mut fresh = vec![PlayerInput::default(); 3];
+    fresh[1].queued.push(cast);
+    world.step(fresh, dt);
+    assert!(world.players[1].caster.is_busy(), "a fresh queued fireball must still be accepted after revival");
 }
 
 #[test]
@@ -865,7 +877,6 @@ fn audit_original_s015_stream_aim_offsets() {
 }
 
 #[test]
-#[ignore = "audit: LMS treats surviving players' latest attacker as their killer"]
 fn audit_last_survivor_recent_hits_do_not_finish_round() {
     let mut world = World::new(3, 991);
     world.configure_mode(5);
@@ -894,7 +905,6 @@ fn audit_last_survivor_recent_hits_do_not_finish_round() {
 }
 
 #[test]
-#[ignore = "audit: LMS may end before the dead killer's victim can respawn"]
 fn audit_last_survivor_waits_for_victim_respawn_after_killer_dies() {
     let mut world = World::new(3, 991);
     world.configure_mode(5);
@@ -924,6 +934,44 @@ fn audit_last_survivor_waits_for_victim_respawn_after_killer_dies() {
     assert_eq!(world.players[0].last_hit_by, Some(2));
     assert!(world.players[1].respawn_at.is_some(), "victim is scheduled to revive after its killer dies");
     assert!(!world.round_over(), "AUDIT_LMS_PENDING_REVIVAL: do not end while a prior victim is scheduled to revive");
+    let mut meta = MatchState::new(MatchConfig { game_mode: 5, ..Default::default() }, &[0, 1, 2], 8);
+    meta.enter_first_round();
+    let (mut restored, restored_meta) =
+        snapshot_from_bytes(&pack_snapshot(&world_to_bytes(&world), &meta)).expect("revival snapshot");
+    assert_eq!(restored_meta.round, meta.round);
+    assert_eq!(restored_meta.phase, MatchPhase::Fighting);
+    assert_eq!(restored.players[1].respawn_at, world.players[1].respawn_at);
+    for _ in 0..200 {
+        if world.players[1].alive { break; }
+        assert!(!world.round_over());
+        assert!(!restored.round_over());
+        world.step(vec![PlayerInput::default(); 3], dt);
+        restored.step(vec![PlayerInput::default(); 3], dt);
+        assert_eq!(restored.players[1].alive, world.players[1].alive);
+    }
+    assert!(world.players[1].alive && world.players[2].alive);
+    assert_eq!(world_to_bytes(&restored), world_to_bytes(&world));
+    assert!(!world.round_over());
+
+    world.players[2].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+    world.players[2].hp = Fix64::from_num(0.1);
+    world.step(vec![PlayerInput::default(); 3], dt);
+    // Player 2's victim can still return. Until then, each slot appears only once.
+    assert!(!world.round_over());
+    assert_eq!(world.placement(), vec![1, 2, 0]);
+    for _ in 0..200 {
+        if world.players[0].alive { break; }
+        world.step(vec![PlayerInput::default(); 3], dt);
+    }
+    assert!(world.players[0].alive);
+    assert_eq!(world.placement(), vec![0, 1, 2]);
+
+    world.players[1].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+    world.players[1].hp = Fix64::from_num(0.1);
+    world.step(vec![PlayerInput::default(); 3], dt);
+    assert!(world.round_over());
+    assert_eq!(world.round_winners(), vec![0]);
+    assert_eq!(world.placement(), vec![0, 1, 2]);
 }
 
 #[test]

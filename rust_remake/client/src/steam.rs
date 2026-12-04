@@ -35,13 +35,13 @@ fn accepts_same_host_recovery(
     if current.phase != MatchPhase::Fighting || restored.phase != MatchPhase::Learning {
         return true;
     }
-    // A client that missed the FFA terminal frame can recover from an already
+    // A client that missed the terminal frame can recover from an already
     // settled World. A first-shop or previous-round snapshot cannot move it back.
     seq > current_seq
         && restored.round >= current.round
         && !restored.is_first_config()
         && restored.round_placements.len() >= restored.round as usize
-        && uses_steam_ffa_boundary(true, world, restored)
+        && uses_steam_round_boundary(true, world, restored)
         && world.round_over()
 }
 
@@ -103,6 +103,67 @@ pub(crate) fn elect_new_host(owner: u64, old_host: u64, online: &[u64]) -> u64 {
     }
 }
 
+#[cfg(feature = "steam")]
+fn departing_host_successor(host: u64, members: &[u64], participants: &[u64], online: &[u64]) -> Option<u64> {
+    // When only participants are in the lobby, Steam's automatic handoff
+    // retains the normal behavior. Explicitly hand off when it could choose a non-player.
+    if !members.iter().any(|id| !participants.contains(id)) {
+        return None;
+    }
+    online.iter().copied().find(|id| {
+        *id != 0 && *id != host && participants.contains(id) && members.contains(id)
+    })
+}
+
+#[cfg(feature = "steam")]
+const MATCH_ROSTER_KEY: &str = "cb_match_roster";
+
+#[cfg(feature = "steam")]
+#[derive(Debug, PartialEq, Eq)]
+struct LobbyMatchRoster {
+    host: u64,
+    players: Vec<u64>,
+}
+
+#[cfg(feature = "steam")]
+impl LobbyMatchRoster {
+    fn parse(value: &str) -> Option<Self> {
+        let mut fields = value.split(',');
+        let host = fields.next()?.parse().ok()?;
+        let mut players = Vec::new();
+        for field in fields {
+            let player = field.parse().ok()?;
+            if player == 0 || players.contains(&player) || players.len() >= usize::from(STEAM_MAX_PLAYERS) {
+                return None;
+            }
+            players.push(player);
+        }
+        (players.len() >= 2 && players.contains(&host)).then_some(Self { host, players })
+    }
+
+    fn relay_target(&self, me: u64, owner: u64, members: &[u64]) -> Option<u64> {
+        if me != owner || !members.contains(&me) || self.players.contains(&me) || members.contains(&self.host) {
+            return None;
+        }
+        self.players.iter().copied().find(|id| members.contains(id))
+    }
+}
+
+/// Lobby discovery for non-playing members only. Lockstep authorization still
+/// uses the participants received from the match and the actual Steam owner.
+#[cfg(feature = "steam")]
+pub(crate) fn publish_lobby_match_roster(t: &net_steam::SteamTransport, lobby: u64, players: &[u64]) {
+    let host = t.steam_id();
+    let value = std::iter::once(host).chain(players.iter().copied())
+        .map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+    if LobbyMatchRoster::parse(&value).is_some() {
+        let lobby = net_steam::steamworks::LobbyId::from_raw(lobby);
+        if !t.matchmaking().set_lobby_data(lobby, MATCH_ROSTER_KEY, &value) {
+            eprintln!("[steam-lobby] failed to publish match roster");
+        }
+    }
+}
+
 #[cfg(any(feature = "steam", test))]
 fn takeover_online_players(online: &[u64], old_host: u64, me: u64, lobby_members: &[u64]) -> Vec<u64> {
     // A roster without the new owner is not usable evidence of departure.
@@ -130,8 +191,8 @@ pub(crate) fn takeover_slot(ids: &[u64], players: usize, me: u64, slot: u8) -> O
 
 #[cfg(feature = "steam")]
 impl SteamMigrationOrigin {
-    fn capture<T: net::Transport>(cli: &mut net::lockstep::ClientLockstep<T>) -> Self {
-        Self { host: cli.host_peer(), baseline: cli.take_takeover_world() }
+    fn capture<T: net::Transport>(cli: &mut net::lockstep::ClientLockstep<T>, world_slot: u8) -> Self {
+        Self { host: cli.host_peer(), baseline: cli.take_takeover_world_for_slot(world_slot) }
     }
 
     fn capture_finished<T: net::Transport>(
@@ -242,7 +303,7 @@ impl Game {
                     .unwrap_or(0);
                 let new_host_id = elect_new_host(owner, old_host_id, &self.steam_online);
                 if new_host_id != 0 {
-                    self.steam_migration_origin = Some(SteamMigrationOrigin::capture(&mut cli));
+                    self.steam_migration_origin = Some(SteamMigrationOrigin::capture(&mut cli, self.steam_my_index));
                     self.steam_new_host_id = new_host_id;
                     // F3'：**采纳 Steam owner 的那一刻，就把上行通道指向新宿主 X**（早 retarget）。
                     // 为什么：
@@ -354,13 +415,28 @@ impl Game {
         }) else {
             return false;
         };
+        let slot = u32::from(rejoin.index);
+        let snapshot_shop = if self.net_diag && rejoin.meta.phase == MatchPhase::Learning {
+            rejoin.meta.profiles.iter().find(|profile| profile.player_id == slot)
+                .map(|profile| (profile.gold, profile.items.clone()))
+        } else {
+            None
+        };
         if cutoff {
             preserve_local_shop_config(&self.meta, previous_seq, self.steam_my_index, true, &mut rejoin);
-        } else if migrated {
+        } else {
             preserve_local_learning_config(&self.meta, previous_seq, self.steam_my_index, &mut rejoin);
         }
         let seq = rejoin.seq;
+        if let Some((gold, items)) = snapshot_shop {
+            if let Some(profile) = rejoin.meta.profiles.iter().find(|profile| profile.player_id == slot) {
+                eprintln!("[shop-recovery] seq={seq} migrated={migrated} slot={slot} snapshot_gold={gold} snapshot_items={items:?} applied_gold={} applied_items={:?}", profile.gold, profile.items);
+            }
+        }
         self.install_rejoined_world(rejoin);
+        // A successful send to the old session doesn't prove the host applied
+        // that configuration before it produced the recovery snapshot.
+        self.steam_last_sent_cfg.clear();
         if migrated {
             if let Some(online) = cli.take_online_participants() {
                 self.steam_online = online;
@@ -378,11 +454,11 @@ impl Game {
         true
     }
 
-    /// A finished FFA client can serve its committed result after Steam transfers ownership.
+    /// A finished client can serve its committed result after Steam transfers ownership.
     #[cfg(feature = "steam")]
     pub(crate) fn steam_takeover_finished_if_owner(&mut self) -> GameResult {
         if self.meta.phase != MatchPhase::Finished
-            || !crate::uses_steam_ffa_boundary(self.steam_active(), &self.world, &self.meta)
+            || !crate::uses_steam_round_boundary(self.steam_active(), &self.world, &self.meta)
         {
             return Ok(());
         }
@@ -429,7 +505,7 @@ impl Game {
             self.reset_to_main_menu(true);
             return Ok(());
         } else {
-            self.clear_transient_input();
+            self.clear_match_transient_input();
             cli.expect_seq()
         };
         let wb = game_core::world_ser::world_to_bytes(&self.world);
@@ -521,6 +597,10 @@ impl Game {
         self.steam_migrating = false;
         self.steam_migrate_ticks = 0;
         self.steam_new_host_id = 0;
+        if let (Some(lobby), Some(host)) = (self.steam_lobby_id, self.steam_host_ls.as_ref()) {
+            publish_lobby_match_roster(host.transport_ref(), lobby, &host.participant_ids(self.steam_my_id));
+        }
+        self.persist_rejoin_session();
         if self.meta.phase == MatchPhase::Finished {
             // Results remain fixed. The new host only services recovery requests.
             self.steam_host_broadcasting_takeover = false;
@@ -553,6 +633,55 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
+    pub(crate) fn steam_check_nonparticipant_handoff(&self) -> bool {
+        let (Some(lid), Some(cli)) = (self.steam_lobby_id, self.steam_cli_ls.as_ref()) else {
+            return false;
+        };
+        let t = cli.transport_ref();
+        let mm = t.matchmaking();
+        let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
+        let Some(roster) = mm.lobby_data(lobby, MATCH_ROSTER_KEY).and_then(|value| LobbyMatchRoster::parse(&value)) else {
+            return false;
+        };
+        let me = t.steam_id();
+        if me == 0 || roster.players.contains(&me) {
+            return false;
+        }
+        // Throttle ownership checks, including transient SDK failures.
+        if self.frame % 30 == 1 && self.steam_servers_online() {
+            let owner = mm.lobby_owner(lobby).raw();
+            if owner == me {
+                let members = net_steam::session::lobby_member_ids(t, lid);
+                if let Some(target) = roster.relay_target(me, owner, &members) {
+                    let ok = t.set_lobby_owner(lid, target);
+                    eprintln!("[steam-lobby] nonparticipant owner transfer: lobby={lid} target={target} ok={ok}");
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn steam_handoff_before_leaving_match(&self) {
+        if self.steam_in_lobby {
+            return;
+        }
+        let (Some(lobby), Some(host)) = (self.steam_lobby_id, self.steam_host_ls.as_ref()) else {
+            return;
+        };
+        let transport = host.transport_ref();
+        let me = transport.steam_id();
+        if me == 0 || net_steam::session::lobby_owner(transport, lobby) != me {
+            return;
+        }
+        let members = net_steam::session::lobby_member_ids(transport, lobby);
+        if let Some(next) = departing_host_successor(me, &members, &host.participant_ids(me), &host.online_ids(me)) {
+            let ok = transport.set_lobby_owner(lobby, next);
+            eprintln!("[steam-host] departing lobby owner transfer: lobby={lobby} target={next} ok={ok}");
+        }
+    }
+
+    #[cfg(feature = "steam")]
     pub(crate) fn install_rejoined_world(&mut self, rejoin: net::lockstep::RejoinedWorld) {
         self.world = rejoin.world;
         self.meta = rejoin.meta;
@@ -560,20 +689,7 @@ impl Game {
         self.pre_game_config = self.meta.is_first_config();
         self.net_cfg = NetCfgSync::Idle;
         self.steam_cfg_wait_since = 0.0;
-        self.clear_transient_input();
-    }
-
-    /// 清空本机临时的输入/目标残留（重连/迁移重建世界后用，避免把掉线期间的输入误带到接回后）。
-    #[cfg(feature = "steam")]
-    fn clear_transient_input(&mut self) {
-        self.player_target = None;
-        self.pending_cast = None;
-        self.pending_skill = None;
-        self.queued_cmds.clear();
-        self.pending_shift_skill = None;
-        self.pending_clear_signal = false;
-        self.pending_stop_signal = false;
-        self.pending_phoenix_order = false;
+        self.clear_match_transient_input();
     }
 
     /// 读取当前房间名与备注，host 从 matchmaking 读，无房间或非 host 时返回默认，返回二元组。
@@ -1271,6 +1387,28 @@ mod tests {
     }
 
     #[test]
+    fn same_host_learning_recovery_keeps_unconfirmed_local_purchase() {
+        use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World, world_ser::snapshot_from_bytes};
+        use net::lockstep::RejoinedWorld;
+
+        let mut authoritative = MatchState::new(MatchConfig::default(), &[0, 1], 8);
+        authoritative.begin_first_round_config();
+        let mut local = authoritative.clone();
+        assert!(local.profiles[1].buy_item(ItemId::Boots1));
+
+        let world_bytes = game_core::world_ser::world_to_bytes(&World::new(2, 42));
+        let bytes = game_core::world_ser::pack_snapshot(&world_bytes, &authoritative);
+        let (world, meta) = snapshot_from_bytes(&bytes).unwrap();
+        assert!(super::accepts_same_host_recovery(&local, 40, &world, &meta, 40));
+        let mut recovery = RejoinedWorld { world, meta, seq: 40, index: 1 };
+        super::preserve_local_learning_config(&local, 40, 1, &mut recovery);
+
+        assert_eq!(recovery.meta.profiles[1].items, vec![ItemId::Boots1]);
+        assert_eq!(recovery.meta.profiles[1].gold, authoritative.profiles[1].gold - 5);
+        assert_eq!(recovery.meta.profiles[0].gold, authoritative.profiles[0].gold);
+    }
+
+    #[test]
     fn cutoff_recovery_keeps_only_the_local_sale_at_the_same_shop_boundary() {
         use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, world::World};
         use net::lockstep::RejoinedWorld;
@@ -1335,7 +1473,7 @@ mod tests {
         let mut cli = net::ClientLockstep::new(wire, 3, peer(100));
         let mut rcv = vec![0; 256 * 1024];
         cli.pump_learning(&mut rcv).unwrap();
-        let origin = super::SteamMigrationOrigin::capture(&mut cli);
+        let origin = super::SteamMigrationOrigin::capture(&mut cli, 1);
         let online = [100, 200, 300, 400];
 
         assert_eq!(origin.select_owner(200, 400, &online, &mut cli), Some(200));
@@ -1349,6 +1487,7 @@ mod tests {
         assert_eq!(origin.select_owner(400, 400, &online, &mut cli), Some(400));
         assert_eq!(cli.host_peer(), peer(200), "self-promotion must not target our own SteamID");
         assert_eq!(origin.baseline.as_ref().unwrap().seq, 10);
+        assert_eq!(origin.baseline.as_ref().unwrap().index, 1, "cached takeover uses the World slot");
 
         assert_eq!(origin.select_owner(300, 400, &online, &mut cli), Some(300));
         assert!(cli.cached_snapshot().is_none());
@@ -1429,7 +1568,7 @@ mod tests {
         #[cfg(feature = "steam")]
         {
             let before = restored_meta.to_bytes();
-            assert!(!super::super::settle_steam_ffa_frame(&mut restored, &mut restored_meta, 39));
+            assert!(!super::super::settle_steam_round_frame(&mut restored, &mut restored_meta, 39));
             assert_eq!(restored_meta.to_bytes(), before, "installing the settled World must not award score or placements twice");
         }
     }
@@ -1438,6 +1577,35 @@ mod tests {
     #[test]
     fn elect_prefers_lobby_owner_when_valid() {
         assert_eq!(elect_new_host(500, 100, &[100, 500, 300]), 500);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn departing_host_hands_lobby_to_an_online_participant() {
+        use super::departing_host_successor;
+
+        let participants = [10, 20, 30, 40];
+        let members = [10, 99, 30, 40];
+        assert_eq!(departing_host_successor(10, &members, &participants, &[10, 99, 20, 30, 40]), Some(30));
+        assert_eq!(departing_host_successor(10, &members, &participants, &[10, 99, 20]), None);
+        assert_eq!(departing_host_successor(10, &[10, 30, 40], &participants, &[10, 30, 40]), None);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn waiting_lobby_owner_hands_off_only_after_match_host_leaves() {
+        let roster = super::LobbyMatchRoster::parse("10,10,20,30").unwrap();
+        assert_eq!(roster.relay_target(99, 99, &[99, 30, 20]), Some(20));
+        assert_eq!(roster.relay_target(99, 99, &[99, 30]), Some(30));
+        assert_eq!(roster.relay_target(99, 99, &[99, 10, 20]), None);
+        assert_eq!(roster.relay_target(99, 10, &[99, 20, 30]), None);
+        assert_eq!(roster.relay_target(20, 20, &[20, 30, 99]), None);
+        assert_eq!(roster.relay_target(99, 99, &[20, 30]), None);
+        assert_eq!(roster.relay_target(99, 99, &[99, 98]), None);
+
+        for malformed in ["", "10,20,30", "10,10,10", "0,0,20", "10,10,0", "10,10,broken"] {
+            assert!(super::LobbyMatchRoster::parse(malformed).is_none(), "{malformed}");
+        }
     }
 
     /// R4②：自栅栏判定。

@@ -115,6 +115,9 @@ pub enum Packet {
     RoomState { index: u8, ready: bool, build_done: bool, input_bytes: Vec<u8> },
     /// host→重连端：整场 World 快照字节 + 接回 seq。
     Snapshot { world_bytes: Vec<u8>, seq: u64, your_index: u8 },
+    /// Directed snapshot with separate uplink and World slots. The uplink slot
+    /// stays in the legacy field; the World slot is an optional trailing byte.
+    SplitSlotSnapshot { world_bytes: Vec<u8>, seq: u64, uplink_slot: u8, world_slot: u8 },
     /// host→部分端：对齐基线（各端从此 seq 重新确认一条基线后继续）。
     Resync { seq: u64 },
     /// 新 host→其余 client：主机迁移接管信号（`seq`=接管基线，`participants`=接管后的当前在线参与玩家 SteamID）。
@@ -263,15 +266,19 @@ impl Packet {
                 v.extend_from_slice(input_bytes);
                 v
             }
-            Packet::Snapshot { world_bytes, seq, your_index } => {
+            Packet::Snapshot { world_bytes, seq, your_index }
+            | Packet::SplitSlotSnapshot { world_bytes, seq, uplink_slot: your_index, .. } => {
                 // 长度用 u32：世界快照可超 64KiB，用 u16 会静默截断导致重连端拿到损坏快照。
                 let mut v = Vec::with_capacity(1 + 4 + world_bytes.len() + 8 + 1);
                 v.push(TAG_SNAPSHOT);
                 v.extend_from_slice(&(world_bytes.len() as u32).to_be_bytes());
                 v.extend_from_slice(world_bytes);
                 v.extend_from_slice(&seq.to_be_bytes());
-                // `your_index`：收件方在当前世界里的 player index（迁移后可能变）；`0xFF`=非定向（周期广播）。
+                // `0xFF` is reserved for periodic broadcast snapshots.
                 v.push(*your_index);
+                if let Packet::SplitSlotSnapshot { world_slot, .. } = self {
+                    v.push(*world_slot);
+                }
                 v
             }
             Packet::Resync { seq } => {
@@ -438,7 +445,12 @@ impl Packet {
                 let world_bytes = buf[5..end].to_vec();
                 let seq = u64::from_be_bytes(buf[end..end + 8].try_into().ok()?);
                 let your_index = buf[end + 8];
-                Some(Packet::Snapshot { world_bytes, seq, your_index })
+                match &buf[end + 9..] {
+                    [] => Some(Packet::Snapshot { world_bytes, seq, your_index }),
+                    [world_slot] if *world_slot != 0xff && your_index != 0xff =>
+                        Some(Packet::SplitSlotSnapshot { world_bytes, seq, uplink_slot: your_index, world_slot: *world_slot }),
+                    _ => None,
+                }
             }
             TAG_RESYNC if buf.len() >= 9 => {
                 Some(Packet::Resync { seq: u64::from_be_bytes(buf[1..9].try_into().ok()?) })
@@ -599,6 +611,7 @@ mod tests {
             Packet::RoomState { index: 1, ready: true, build_done: true, input_bytes: vec![1, 2, 3, 4] },
             Packet::Snapshot { world_bytes: vec![1, 2, 3, 4, 5], seq: 456, your_index: 0xFF },
             Packet::Snapshot { world_bytes: vec![9, 8, 7], seq: 42, your_index: 1 },
+            Packet::SplitSlotSnapshot { world_bytes: vec![9, 8, 7], seq: 42, uplink_slot: 3, world_slot: 2 },
             Packet::Resync { seq: 789 },
             Packet::Takeover { seq: 12345, participants: vec![111, 222, 333] },
             Packet::Participants { ids: vec![111, 222, 333] },

@@ -1,4 +1,5 @@
 use game_core::fix::{bounce_off, Fix64, Vec2};
+use game_core::meta::{MatchConfig, MatchState};
 use game_core::player::BuffKind;
 use game_core::skill::{SkillId, W098bOnHit, W098bProjKind};
 use game_core::world::{BoomerangPhase, CombatEvent, Obstacle, PlayerInput, Projectile, ProjectileKind, World};
@@ -193,6 +194,47 @@ fn reflected_fireball_credits_lethal_damage_to_the_shield_owner() {
     assert_eq!(world.damage_matrix[1][0], Fix64::from_num(10.5));
     assert_eq!(world.damage_matrix[0], [Fix64::ZERO; 3]);
     assert_eq!(world.take_kills(), [(1, 0)]);
+}
+
+#[test]
+fn posthumous_reflected_fireball_scores_once_for_the_shield_owner() {
+    let mut world = fireball_at_shield(point(-59, 0), point(1000, 0));
+    world.configure_mode(2);
+    world.configure_shrink(60.0, 30.0);
+    let mut meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1, 2], 8);
+    meta.enter_first_round();
+    let shield_gold = meta.profiles[1].gold;
+    let shooter_gold = meta.profiles[0].gold;
+    meta.profiles[1].current_streak = 3;
+
+    step(&mut world, None);
+    assert_eq!(only_projectile(&world).owner, 1);
+    world.sandbox = false;
+    world.players[1].pos = point(1800, 0);
+    world.players[1].hp = Fix64::from_num(0.1);
+    step(&mut world, None);
+    assert!(!world.players[1].alive && world.players[0].alive);
+    assert!(!meta.settle_deathmatch_frame(&mut world));
+    assert_eq!(meta.profiles[1].current_streak, 0);
+
+    world.players[0].pos = only_projectile(&world).pos + point(-58, 0);
+    world.players[0].hp = Fix64::from_num(3);
+    step(&mut world, None);
+    assert!(!world.players[0].alive && !world.players[1].alive);
+    assert_eq!(world.players[0].last_hit_by, Some(1));
+
+    // A rejoining node can recover between damage and score settlement.
+    let snapshot = game_core::world_ser::pack_snapshot(&world_to_bytes(&world), &meta);
+    let (mut world, mut meta) = game_core::world_ser::snapshot_from_bytes(&snapshot).unwrap();
+    for _ in 0..2 {
+        assert!(!meta.settle_deathmatch_frame(&mut world));
+        assert_eq!(meta.profiles[1].total_kills, 1);
+        assert_eq!(meta.profiles[1].score, meta.config.score_per_kill);
+        assert_eq!(meta.profiles[1].gold, shield_gold + meta.config.kill_gold());
+        assert_eq!(meta.profiles[1].current_streak, 0);
+        assert_eq!(meta.profiles[0].total_kills, 0);
+        assert_eq!(meta.profiles[0].gold, shooter_gold);
+    }
 }
 
 #[test]

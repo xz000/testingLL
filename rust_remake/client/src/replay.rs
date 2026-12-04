@@ -296,7 +296,7 @@ mod tests {
                     crate::authority_inputs(3, entries.clone()),
                     Fix64::from_num(TICK),
                 );
-                let terminal = crate::settle_steam_ffa_frame(&mut world, &mut meta, seq);
+                let terminal = crate::settle_steam_round_frame(&mut world, &mut meta, seq);
                 assert_eq!(
                     recorder
                         .frame(seq, entries, &world, &meta, terminal)
@@ -514,7 +514,7 @@ fn verify(input: &mut impl Read, build: u64) -> io::Result<String> {
                     };
                     let inputs = replay_inputs(world.players.len(), entries)?;
                     world.step(inputs, Fix64::from_num(TICK));
-                    let terminal = crate::settle_steam_ffa_frame(&mut world, &mut meta, seq);
+                    let terminal = crate::settle_steam_round_frame(&mut world, &mut meta, seq);
                     if recorded_terminal != terminal {
                         return Err(invalid(format!("frame {seq}: round-end decision differs")));
                     }

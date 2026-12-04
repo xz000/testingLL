@@ -373,7 +373,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit: sparse lobby slots can apply one player's purchase to another world profile"]
     fn audit_sparse_three_player_learning_purchase_owner() {
         use game_core::item::ItemId;
         use game_core::meta::{MatchConfig, MatchState};
@@ -398,7 +397,7 @@ mod tests {
         host.poll(&mut rcv);
         let updates = host.drain_new_cfgs();
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].0, 2, "learning update currently uses original lobby slot");
+        assert_eq!(updates[0].0, 1, "room slot 2 maps to world player 1");
         // Mirrors Game::apply_player_cfgs, which finds profiles by player_id.
         for (id, bytes) in updates {
             let profile = meta.profiles.iter_mut().find(|p| p.player_id == id as u32).unwrap();
@@ -411,7 +410,7 @@ mod tests {
         let (cached, cached_seq) = buyer.cached_snapshot().unwrap();
         assert_eq!(cached_seq, 42);
         let (_, snapshot_meta) = snapshot_from_bytes(&cached).unwrap();
-        assert_eq!((snapshot_meta.profiles[1].gold, snapshot_meta.profiles[2].gold), (20, 15));
+        assert_eq!((snapshot_meta.profiles[1].gold, snapshot_meta.profiles[2].gold), (15, 20));
         // If both clients later send their own correct final profiles, the
         // normal collection remaps original slots 2 and 3 to world 1 and 2.
         host.set_local_cfg(PlayerConfig::from_profile(&clean.profiles[0]).encode());
@@ -427,7 +426,7 @@ mod tests {
         let (selected, selected_seq) = takeover.current_snapshot().unwrap();
         assert_eq!(*selected_seq, 42);
         let (_, takeover_meta) = snapshot_from_bytes(selected).unwrap();
-        assert_eq!((takeover_meta.profiles[1].gold, takeover_meta.profiles[2].gold), (20, 15));
+        assert_eq!((takeover_meta.profiles[1].gold, takeover_meta.profiles[2].gold), (15, 20));
         // The new host starts with the selected snapshot. The remaining
         // client requests and receives that snapshot through the normal
         // network reconnect exchange.
@@ -440,16 +439,14 @@ mod tests {
         assert_eq!((seq, index), (42, 2));
         assert!(third.apply_resync(&mut rcv).unwrap());
         let (_, third_meta) = snapshot_from_bytes(&received).unwrap();
-        assert_eq!((third_meta.profiles[1].gold, third_meta.profiles[2].gold), (20, 15));
+        assert_eq!((third_meta.profiles[1].gold, third_meta.profiles[2].gold), (15, 20));
         third.send_cfg(&PlayerConfig::from_profile(&third_meta.profiles[2]).encode()).unwrap();
         takeover.poll(&mut rcv);
         let after_restore = takeover.collect_cfgs().expect("remaining players supplied restored configs");
         let restored_cfg = |id| PlayerConfig::decode(&after_restore.iter().find(|(slot, _)| *slot == id).unwrap().1).unwrap();
-        assert!(!restored_cfg(1).items.contains(&ItemId::Boots1));
-        assert!(restored_cfg(2).items.contains(&ItemId::Boots1));
-        assert_eq!((restored_cfg(1).gold, restored_cfg(2).gold), (20, 15));
-        eprintln!("world player 1: gold={}, items={:?}; world player 2: gold={}, items={:?}",
-            meta.profiles[1].gold, meta.profiles[1].items, meta.profiles[2].gold, meta.profiles[2].items);
+        assert!(restored_cfg(1).items.contains(&ItemId::Boots1));
+        assert!(!restored_cfg(2).items.contains(&ItemId::Boots1));
+        assert_eq!((restored_cfg(1).gold, restored_cfg(2).gold), (15, 20));
         assert_eq!((meta.profiles[1].gold, meta.profiles[2].gold), (15, 20),
             "AUDIT_SPARSE_PURCHASE_OWNER: original slot 2 belongs to world player 1");
     }

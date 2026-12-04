@@ -4,7 +4,7 @@
 //! （退房、进新房间都会覆盖/删除）→ 归队入口"很容易就没了"。
 //!
 //! 现改为**历史记录** `rejoin_history.txt`：**追加写 + 有界**（保留最近 `HISTORY_MAX` 条），
-//! 只把"最新一条**未结束**"的会话作为归队候选；结束/忽略用 `mark_ended` 打标（不删）。
+//! 从新到旧选择符合条件的未结束会话；结束/忽略用 `mark_ended` 打标（不删）。
 //!
 //! 本模块只做**序列化 + 读写 + 历史操作 + 新鲜度判定**（纯逻辑、可单测）；调用点在 `main.rs`。仅 Steam 使用。
 
@@ -34,7 +34,7 @@ pub struct RejoinSession {
     pub ended: bool,
     /// 当时轮次（提示用）。
     pub round: u32,
-    /// 当时的房主 SteamID（0=未知；提示用）。
+    /// 最后已知的对局房主 SteamID（0=未知）。
     pub host_id: u64,
     /// 房间名（提示用；可为空）。
     pub room_name: String,
@@ -43,6 +43,18 @@ pub struct RejoinSession {
 }
 
 impl RejoinSession {
+    /// Prefer an eligible Lobby owner. A non-player owner has no match
+    /// authority, so recovery can only probe the remembered host if still present.
+    #[cfg(any(feature = "steam", test))]
+    pub(crate) fn recovery_host(&self, owner: u64, members: &[u64]) -> Option<u64> {
+        if owner == 0 || !members.contains(&owner) {
+            return None;
+        }
+        let host = if self.participants.contains(&owner) { owner } else { self.host_id };
+        (host != 0 && host != self.my_steam_id
+            && self.participants.contains(&host) && members.contains(&host)).then_some(host)
+    }
+
     /// 是否仍新鲜：`now - saved_at <= max_age`。`max_age = None` 表示**不限**；时钟回拨（`now < saved_at`）视为不新鲜。
     pub fn is_fresh(&self, now: u64, max_age: Option<u64>) -> bool {
         if now < self.saved_at_unix {
@@ -86,7 +98,7 @@ impl RejoinSession {
 
     /// 解析单行；版本不符/字段缺失/数字非法 → `None`。
     pub fn parse_line(line: &str) -> Option<RejoinSession> {
-        let f: Vec<&str> = line.trim_end().split('\t').collect();
+        let f: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
         if f.len() < 12 {
             return None;
         }
@@ -145,16 +157,11 @@ fn write_all(path: &Path, list: &[RejoinSession]) {
     }
 }
 
-/// 追加（或**就地更新**）一条历史：
-/// - 若最后一条是**同一 lobby** → 用它替换（避免同一局反复写刷屏）；
-/// - 否则追加；
-/// - 始终**只保留最近 `HISTORY_MAX` 条**。
+/// 将本局更新移到末尾，同一大厅只占一个历史名额。
 pub fn push(path: &Path, s: &RejoinSession) {
     let mut list = load_all(path);
-    match list.last_mut() {
-        Some(last) if last.lobby_id == s.lobby_id => *last = s.clone(),
-        _ => list.push(s.clone()),
-    }
+    list.retain(|entry| entry.lobby_id != s.lobby_id);
+    list.push(s.clone());
     if list.len() > HISTORY_MAX {
         let drop_n = list.len() - HISTORY_MAX;
         list.drain(0..drop_n);
@@ -162,9 +169,24 @@ pub fn push(path: &Path, s: &RejoinSession) {
     write_all(path, &list);
 }
 
-/// 取「最新一条**未结束**」的会话（用于归队候选；不做新鲜度/协议过滤，由调用方判断）。
-pub fn latest_active(path: &Path) -> Option<RejoinSession> {
-    load_all(path).into_iter().rev().find(|s| !s.ended)
+pub(crate) fn select_for_menu(
+    history: Vec<RejoinSession>,
+    now: u64,
+    max_age: Option<u64>,
+    match_value: &str,
+) -> (Option<RejoinSession>, Option<u32>) {
+    let mut incompatible = None;
+    for session in history.into_iter().rev() {
+        if session.is_candidate(now, max_age, match_value) {
+            return (Some(session), None);
+        }
+        if !session.ended && session.in_match && session.match_key == match_value
+            && session.is_fresh(now, max_age) && session.protocol_version != game_core::PROTOCOL_VERSION
+        {
+            incompatible.get_or_insert(session.protocol_version);
+        }
+    }
+    (None, incompatible)
 }
 
 /// 把指定 `lobby_id` 的历史条目标记为**已结束**（不删）。不存在则无操作。
@@ -205,6 +227,45 @@ mod tests {
         let s = sample(7, false, 1000);
         let back = RejoinSession::parse_line(&s.serialize_line()).expect("应能解析");
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn spectator_owner_keeps_rejoin_target_on_present_match_host() {
+        let mut session = sample(7, false, 1000);
+        session.my_steam_id = 20;
+        session.host_id = 10;
+        session.participants = vec![10, 20, 30];
+        assert_eq!(session.recovery_host(99, &[10, 20, 30, 99]), Some(10));
+        assert_eq!(session.recovery_host(30, &[10, 20, 30, 99]), Some(30));
+        assert_eq!(session.recovery_host(99, &[20, 30, 99]), None);
+        assert_eq!(session.recovery_host(20, &[10, 20, 30, 99]), None);
+        assert_eq!(session.recovery_host(0, &[10, 20, 30, 99]), None);
+        assert_eq!(session.recovery_host(99, &[10, 20, 30]), None);
+        session.host_id = 99;
+        assert_eq!(session.recovery_host(99, &[10, 20, 30, 99]), None);
+    }
+
+    #[test]
+    fn line_roundtrip_preserves_empty_participant_field() {
+        let mut s = sample(7, false, 1000);
+        s.participants.clear();
+        assert_eq!(RejoinSession::parse_line(&format!("{}\r\n", s.serialize_line())), Some(s));
+    }
+
+    #[test]
+    fn menu_finds_older_eligible_session_behind_newer_unusable_entries() {
+        let live = sample(1, false, 9_900);
+        let mut incompatible = sample(2, false, 9_999);
+        incompatible.protocol_version = game_core::PROTOCOL_VERSION - 1;
+        let mut lobby_only = sample(3, false, 9_999);
+        lobby_only.in_match = false;
+        let expired = sample(4, false, 9_000);
+        let recently_finished = sample(5, true, 9_999);
+        let invalid = vec![incompatible.clone(), lobby_only, expired, recently_finished];
+        let mut history = vec![live.clone()];
+        history.extend(invalid.clone());
+        assert_eq!(select_for_menu(history, 10_000, Some(120), "remake_arena_v1"), (Some(live), None));
+        assert_eq!(select_for_menu(invalid, 10_000, Some(120), "remake_arena_v1"), (None, Some(incompatible.protocol_version)));
     }
 
     #[test]
@@ -258,6 +319,10 @@ mod tests {
         push(&path, &sample(1, false, 100));
         push(&path, &sample(1, false, 200));
         assert_eq!(load_all(&path).len(), 1, "同一 lobby 就地更新");
+        push(&path, &sample(2, false, 210));
+        push(&path, &sample(1, false, 220));
+        let interleaved = load_all(&path);
+        assert_eq!(interleaved.iter().map(|s| s.lobby_id).collect::<Vec<_>>(), vec![2, 1]);
         // 不同 lobby → 追加；超过 HISTORY_MAX 丢弃最旧。
         for i in 2..=(HISTORY_MAX as u64 + 3) {
             push(&path, &sample(i, false, 100 + i));
@@ -265,12 +330,11 @@ mod tests {
         let all = load_all(&path);
         assert_eq!(all.len(), HISTORY_MAX, "有界");
         assert_eq!(all.last().unwrap().lobby_id, HISTORY_MAX as u64 + 3, "保留最新的");
-        // latest_active 取最新未结束。
-        assert_eq!(latest_active(&path).unwrap().lobby_id, HISTORY_MAX as u64 + 3);
-        // 标记已结束（不删）→ latest_active 回退到上一条。
+        let latest = || select_for_menu(load_all(&path), 250, None, "remake_arena_v1").0.unwrap();
+        assert_eq!(latest().lobby_id, HISTORY_MAX as u64 + 3);
         mark_ended(&path, HISTORY_MAX as u64 + 3);
         assert_eq!(load_all(&path).len(), HISTORY_MAX, "标记不删除");
-        assert_eq!(latest_active(&path).unwrap().lobby_id, HISTORY_MAX as u64 + 2);
+        assert_eq!(latest().lobby_id, HISTORY_MAX as u64 + 2);
         let _ = std::fs::remove_file(&path);
     }
 }
