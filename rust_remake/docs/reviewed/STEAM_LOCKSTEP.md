@@ -9,6 +9,22 @@
 | [3A-2D 后续独立单帧拦截](../../tools/STEAM_LOCKSTEP_3A2D.md#三轮实际结果) | 测试专用 auth-prewarm 模式下，首发 Frame(200) 只对 C 拦截一次。正式缓存补发成功，三端最终各完成 600 帧，协议和自动化均 PASS。 |
 | [正式消息分派与 Host 授权](../../LOCKSTEP_RECEIVE_DISPATCH.md) | 统一接收分派的离线回归可查[配置等待保留 Leave](../../net/src/lockstep.rs#L2544)和[快照等待保留配置](../../net/src/lockstep.rs#L2571)。身份校验另见 [Host 授权报告](../../HOST_AUTHORIZATION.md)。 |
 
+## Steamworks 文档对应的验收证据
+
+| 核对项 | Steamworks 提供的语义 | 项目测试应查的证据 |
+| --- | --- | --- |
+| 发送与实际应用 | `SendMessageToUser` 可触发隐式建连，SDK 不会发出逐条成功通知。同一对端、同一频道的可靠消息，如果送达，会按发送顺序交付一次。[官方发送接口](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages#SendMessageToUser) | 分开记录 SDK 返回、房主 `HostLockstep` 收到配置、游戏档案应用及三端进战斗前的最终配置。`SteamTransport::send_to` 的 `Ok` 也可能表示进了本地队列。队列满会淘汰最旧消息，传输日志独立标记。 |
+| 房主静默与恢复 | `SessionFailed` 是异步回调。对端主动关闭或闲置超时不保证产生回调，`GetSessionConnectionInfo` 可作诊断。[官方会话诊断](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages#GetSessionConnectionInfo) | 用实际房主包、合法 `Leave` 或定向快照来确认游戏恢复，用连接状态辅助解释。游戏自身的静默阈值不表示 Steam 已移交大厅。 |
+| 大厅换主 | 旧大厅所有者离开后，Steam 自动将所有者交给同大厅的其他成员，`GetLobbyOwner` 提供当前所有者。[官方大厅所有者接口](https://partner.steamgames.com/doc/api/ISteamMatchmaking#GetLobbyOwner) | 记录旧房主和新 Lobby Owner 的身份，再核对快照来源、槽位、基线以及首个继续推进的帧。进厅与游戏迁移各自验收。 |
+
+先前的同房主恢复实测已经直接观察到 B 收到 20 金、无装备的快照，恢复后保留 15 金与一级速度之靴，最后三端配置相同。新增离线对照把购买和恢复请求按序交给真实锁步分派，检查房主已收到配置时，仍可能先从现有缓存回复旧快照。实机的旧快照本身无法区分“尚未收到配置”和“已收到但尚未应用”。
+
+本地待发队列每个对端最多保留 1024 条。离线回归用真实协议编码填满生产队列，验证排在最前面的 `PlayerCfg` 和 `ReconnectReq` 都会被后续 `RoomState` 淘汰。保留下来的消息仍按原顺序排队。溢出日志与 SDK 错误分开节流，累计淘汰达到 1、2、4 等次数时记录对端、被淘汰的消息类型和长度。这个对照未调用 Steam API，也没有验证真实 Steam 环境中的积压频率。开战前的最终配置核对和恢复后重报属于游戏层的独立路径。
+
+学习期客户端现在消费本地队列的配置淘汰通知。仅当被淘汰的 `PlayerCfg` 对应当前房主和当前购物轮次，才清除已提交标记并补发当前档案。普通心跳、归队请求及开战配置走原有路径。重新进入大厅清除旧通知。离线同时覆盖无淘汰时保持静默、发生淘汰时重报，以及立即提交失败时保留待发送状态。该机制观测的是游戏自己的待发队列，端到端交付仍由游戏配置核对验证。
+
+三机受控对照 `steam-v108-shop-eviction-probe-steam-20261204T054500-0e27f19-1` 通过。在隔离构建中，仅 B 的一条购物配置被实际本地队列淘汰，1024 条填充消息在进入 SDK 前全部移除。B 的正式学习期路径补发一次，A 在购物截止前已经应用 15 金与一级速度之靴。开战前三端配置一致，退出码均为 0。报告、构建哈希、三端日志和隔离探针差异见 `target/gui-v108-shop-eviction-probe/`。该实验观测了一次游戏队列淘汰后的真实 Steam 补报，尚未测量自然拥塞的发生频率或持续积压下的行为。
+
 ## 历史实验索引
 
 下列记录使用各自的实验构建。原始日志、报告、EXE 哈希及审查包保存在各次实验的本地证据目录，源码检出只包含这里的摘要和使用说明。
