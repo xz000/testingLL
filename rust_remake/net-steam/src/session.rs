@@ -627,14 +627,13 @@ impl SteamSession {
                 q.lock().unwrap().push_back(req);
             });
         }
-        // 诊断（R0）：大厅聊天回调——记录「收到后端大厅消息」这一事件（含发送者），
-        // 用来验证 V1（房主离开后其余成员能否继续收大厅聊天）。
-        // 注：`chat_id` 只在回调作用域内有效，故 R0 不读消息内容（内容读取留待 B/R4 再设计）。
+        let mut receive_lobby_text = transport.lobby_text_callback();
         transport.register_callback(move |cb: steamworks::LobbyChatMsg| {
             eprintln!(
                 "[netdiag] LobbyChatMsg recv: lobby={} from={} type={:?} chat_id={}",
                 cb.lobby.raw(), cb.user.raw(), cb.chat_entry_type, cb.chat_id
             );
+            receive_lobby_text(cb);
         });
         // H4：`LobbyDataUpdate` —— `RequestLobbyData` 的应答（`success=false` ⇒ 大厅不存在）。
         // 注：对“大厅自身数据”的更新，`m_ulSteamIDMember` == 该大厅 id（**不是 0**）；

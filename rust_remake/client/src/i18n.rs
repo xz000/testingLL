@@ -130,11 +130,11 @@ impl LangPref {
         }
     }
 
-    /// 循环到下一个选项。
-    pub fn next(self) -> LangPref {
+    /// 按方向循环。
+    pub fn cycle(self, delta: i32) -> LangPref {
         let all = LangPref::all();
         let i = all.iter().position(|&p| p == self).unwrap_or(0);
-        all[(i + 1) % all.len()]
+        all[(i as i32 + delta).rem_euclid(all.len() as i32) as usize]
     }
 
     /// 结合（可能有的）Steam 语言得出实际语言。
@@ -317,6 +317,9 @@ const EN: &[(&str, &str)] = &[
     ("导出失败：{err}", "Export failed: {err}"),
     ("已导入键位（{n} 项已变）", "Keybinds imported ({n} changed)"),
     ("导入失败：{err}", "Import failed: {err}"),
+    ("文件中没有有效键位", "The file contains no valid key bindings"),
+    ("{first}与{second}都绑定了 {key}", "{first} and {second} are both bound to {key}"),
+    ("云端设置未应用：{err}", "Cloud settings were not applied: {err}"),
     ("{key} 切换：当前已静音", "{key} toggles · currently muted"),
     ("{key} 一键静音", "{key} mutes"),
     ("固定键（不可改）：Esc/Q 返回 · ↑↓←→ 选择/平移 · 回车 确认 · Tab 页签 · Shift 预输入 · 鼠标左/右/中 · 滚轮", "Fixed keys: Esc/Q back · arrows select/pan · Enter confirm · Tab tabs · Shift queue · mouse L/R/M · wheel"),
@@ -361,10 +364,16 @@ const EN: &[(&str, &str)] = &[
     ("全屏模式", "Fullscreen"),
     ("窗口化", "Windowed"),
     ("无边框全屏", "Borderless Fullscreen"),
+    ("{actual}（首选：{preferred}）", "{actual} (preferred: {preferred})"),
     ("独占全屏", "Exclusive Fullscreen"),
     ("跟随显示器", "Follow monitor"),
     ("边缘滚屏", "Edge Scrolling"),
     ("归队会话时长", "Rejoin Session Window"),
+    ("录制对局", "Record Matches"),
+    ("录制对战聊天", "Record Match Chat"),
+    ("开（启动参数）", "On (launch option)"),
+    ("作为 Steam 自由混战房主时保存录像", "Save replays when hosting Steam free-for-all"),
+    ("同时开启录像；开打前提示参赛者", "Also enables replays and notifies players before the match"),
     ("2 小时", "2 hours"),
     ("12 小时", "12 hours"),
     ("24 小时", "24 hours"),
@@ -378,6 +387,7 @@ const EN: &[(&str, &str)] = &[
     ("开（静音）", "On (Muted)"),
     ("返回  [Esc]", "Back  [Esc]"),
     ("↑/↓ 选择 · ←/→ 调值 · 回车/点击 调整 · Esc/Q 返回", "↑/↓ Select · ←/→ Adjust · Enter/Click Apply · Esc/Q Back"),
+    ("↑/↓ 选择 · 回车/点击 执行 · Esc/Q 返回", "↑/↓ Select · Enter/Click Activate · Esc/Q Back"),
     ("当前：已静音（F10 切换）", "Muted now (F10 toggles)"),
     ("F10 一键静音", "F10 toggles mute"),
     ("（自定义）", " (custom)"),
@@ -491,6 +501,14 @@ const EN: &[(&str, &str)] = &[
     ("玩家{id}", "Player{id}"),
     ("缩圈倒计时 {secs}s", "Shrink in {secs}s"),
     ("边缘收缩中", "Arena shrinking"),
+    ("房间聊天 [Enter]", "Room chat [Enter]"),
+    ("对局聊天 [Enter]", "Match chat [Enter]"),
+    ("房主已启用对战聊天录制", "Host enabled match chat recording"),
+    ("点击聊天", "Click to chat"),
+    ("聊天消息无法显示", "Chat message unavailable"),
+    ("房间聊天", "Room chat"),
+    ("请稍后发送", "Wait a moment to send"),
+    ("发送失败", "Send failed"),
     ("出界！返回场地", "Out of bounds! Return to the arena"),
     // ---- 房间设置徒章 / 就绪界面 ----
     ("房间设置：默认（原版）", "Room settings: Default (vanilla)"),
@@ -651,7 +669,7 @@ const EN: &[(&str, &str)] = &[
     ("Shift+右键 排移动 / Shift+技能(Shift+左键点目标) 排施法 / S 清空指令队列", "Shift+Right-click queues a move / Shift+skill (Shift+Left-click target) queues a cast / S clears the queue"),
     ("开局配置", "Match Setup"),
     ("第 {round} / {total} 局结束 - 学习阶段", "Round {round} / {total} over — Learning Phase"),
-    ("自由配置 · 空格 / 回车 开始", "Free setup · Space / Enter to start"),
+    ("自由配置 · 空格 / P 开始", "Free setup · Space / P to start"),
     ("剩余 {secs}s", "{secs}s left"),
     ("购物已截止", "Shopping Closed"),
     ("{secs}s 后开战", "Combat starts in {secs}s"),
@@ -918,11 +936,11 @@ mod tests {
     fn lang_pref_cycles_auto_then_languages_and_resolves() {
         // 循环：Auto → 简体中文 → English → Auto
         let mut p = LangPref::Auto;
-        p = p.next();
+        p = p.cycle(1);
         assert_eq!(p, LangPref::Fixed(Lang::ZhHans));
-        p = p.next();
+        p = p.cycle(1);
         assert_eq!(p, LangPref::Fixed(Lang::En));
-        p = p.next();
+        p = p.cycle(1);
         assert_eq!(p, LangPref::Auto, "应循环回自动");
         // 解析：Auto 跟随 Steam，固定语言无视 Steam
         assert_eq!(LangPref::Auto.resolve(Some(Lang::En)), Lang::En, "自动应跟随 Steam");

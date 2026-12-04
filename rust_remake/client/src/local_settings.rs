@@ -74,6 +74,10 @@ pub struct LocalSettings {
     pub edge_scroll: bool,
     /// 归队会话有效期（主菜单「重新加入上一局」提示保留多久）。
     pub rejoin_window: RejoinWindow,
+    pub record_replay: bool,
+    pub record_replay_chat: bool,
+    /// 本机最近一次修改跨机偏好的时间（Unix 秒）。
+    pub cloud_preferences_updated_at: i64,
 }
 
 /// 技能键默认值（`CastKey::ALL` 顺序：C/R/E/D/Y/T/F/G）。
@@ -158,9 +162,10 @@ pub enum BindKey {
 }
 
 impl BindKey {
-    /// 持久化代号（字符小写单字符；命名键见 `NamedBind::code`；未绑 = `none`）。
+    /// 持久化代号，逗号使用 `comma` 以便放入以逗号分隔的绑定列表。
     pub fn code(self) -> String {
         match self {
+            BindKey::Char(',') => "comma".to_string(),
             BindKey::Char(c) => c.to_ascii_lowercase().to_string(),
             BindKey::Named(n) => n.code().to_string(),
             BindKey::Unbound => "none".to_string(),
@@ -193,13 +198,16 @@ impl BindKey {
         if matches!(t.to_ascii_lowercase().as_str(), "none" | "off" | "unbound") {
             return Some(BindKey::Unbound);
         }
+        if t.eq_ignore_ascii_case("comma") {
+            return Some(BindKey::Char(','));
+        }
         if let Some(n) = NamedBind::parse(t) {
             return Some(BindKey::Named(n));
         }
-        t.chars()
-            .next()
-            .filter(|c| LocalSettings::valid_bind_char(*c))
-            .map(|c| BindKey::Char(c.to_ascii_lowercase()))
+        let mut chars = t.chars();
+        let key = chars.next()?;
+        (chars.next().is_none() && LocalSettings::valid_bind_char(key))
+            .then(|| BindKey::Char(key.to_ascii_lowercase()))
     }
 }
 
@@ -345,6 +353,9 @@ impl Default for LocalSettings {
             fullscreen: FullscreenPref::Windowed,
             edge_scroll: false,
             rejoin_window: RejoinWindow::H12,
+            record_replay: false,
+            record_replay_chat: false,
+            cloud_preferences_updated_at: 0,
         }
     }
 }
@@ -358,6 +369,90 @@ fn clamp01(v: f32) -> f32 {
 }
 
 impl LocalSettings {
+    pub fn mark_cloud_preferences_changed(&mut self) {
+        self.cloud_preferences_updated_at =
+            unix_seconds(std::time::SystemTime::now()).max(self.cloud_preferences_updated_at);
+    }
+
+    pub fn apply_keybinds(&mut self, text: &str) -> usize {
+        settings_entries(text)
+            .filter_map(|(key, value)| self.apply_binding_entry(key, value))
+            .sum()
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn apply_cloud_preferences(&mut self, text: &str) -> bool {
+        let mut applied = false;
+        for (key, value) in settings_entries(text) {
+            applied |= match key {
+                "cam_pan_speed" => value.parse::<f32>().ok().filter(|speed| speed.is_finite())
+                    .map(|speed| self.cam_pan_speed = clamp_cam_pan_speed(speed)).is_some(),
+                "edge_scroll" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => { self.edge_scroll = true; true }
+                    "0" | "false" | "no" | "off" => { self.edge_scroll = false; true }
+                    _ => false,
+                },
+                "rejoin_window" => match value.to_ascii_lowercase().as_str() {
+                    "2h" | "2" | "12h" | "24h" | "24" | "unlimited" | "inf" | "none" | "0" => {
+                        self.rejoin_window = RejoinWindow::from_code(value);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => self.apply_binding_entry(key, value).is_some_and(|count| count > 0),
+            };
+        }
+        applied
+    }
+
+    fn apply_binding_entry(&mut self, key: &str, value: &str) -> Option<usize> {
+        let action = match key {
+            "key_stop" => BindAction::Stop,
+            "key_cam_center" => BindAction::CamCenter,
+            "key_cam_self" => BindAction::CamSelf,
+            "key_cam_follow" => BindAction::CamFollow,
+            "key_buy" => BindAction::Buy,
+            "key_sell" => BindAction::Sell,
+            "key_mute" => BindAction::Mute,
+            "key_pause" => BindAction::Pause,
+            "key_form_switch" => BindAction::FormSwitch,
+            "skill_keys" | "key_shop_cat" => {
+                let mut count = 0;
+                let skill = key == "skill_keys";
+                let slots = if skill { self.skill_keys.len() } else { self.key_shop_cat.len() };
+                for (index, token) in value.split(',').take(slots).enumerate() {
+                    let action = if skill { BindAction::Skill(index) } else { BindAction::ShopCat(index) };
+                    count += usize::from(self.apply_binding_token(action, token));
+                }
+                return Some(count);
+            }
+            _ => return None,
+        };
+        Some(usize::from(self.apply_binding_token(action, value)))
+    }
+
+    fn apply_binding_token(&mut self, action: BindAction, token: &str) -> bool {
+        let Some(binding) = BindKey::parse(token).filter(|&key| Self::accepts(action, key)) else {
+            return false;
+        };
+        self.set_bind(action, binding);
+        true
+    }
+
+    pub fn set_record_replay(&mut self, enabled: bool) {
+        self.record_replay = enabled;
+        if !enabled {
+            self.record_replay_chat = false;
+        }
+    }
+
+    pub fn set_record_replay_chat(&mut self, enabled: bool) {
+        self.record_replay_chat = enabled;
+        if enabled {
+            self.record_replay = true;
+        }
+    }
+
     /// 实际音效音量（含总音量与静音）。
     pub fn effective_sfx(&self) -> f32 {
         if self.muted {
@@ -411,6 +506,14 @@ impl LocalSettings {
     }
 
     /// 某可绑动作当前的键。
+    #[cfg(feature = "steam")]
+    pub(crate) fn chat_enter_available(&self, combat: bool) -> bool {
+        !BIND_ACTIONS.iter().any(|&action| {
+            (action.scope() == BindScope::Global || combat && action.scope() == BindScope::Battle)
+                && self.bind_key(action) == BindKey::Named(NamedBind::Enter)
+        })
+    }
+
     pub fn bind_key(&self, a: BindAction) -> BindKey {
         match a {
             BindAction::Skill(i) => BindKey::Char(self.skill_key(i)),
@@ -479,6 +582,17 @@ impl LocalSettings {
             .iter()
             .copied()
             .find(|b| *b != a && b.scope() == scope && self.bind_key(*b) == k)
+    }
+
+    /// Check the final batch, allowing swaps and leaving pre-existing conflicts alone.
+    pub fn new_bind_conflict(&self, previous: &Self) -> Option<(BindAction, BindAction)> {
+        BIND_ACTIONS.iter().copied().find_map(|action| {
+            let key = self.bind_key(action);
+            if key == previous.bind_key(action) {
+                return None;
+            }
+            self.bind_conflict(action, key).map(|other| (action, other))
+        })
     }
 
     /// 该动作是否仍为默认绑定。
@@ -636,14 +750,9 @@ impl RejoinWindow {
         }
     }
 
-    /// 下一个选项（UI 左右切换用，循环）。
-    pub fn next(self) -> Self {
-        match self {
-            RejoinWindow::H2 => RejoinWindow::H12,
-            RejoinWindow::H12 => RejoinWindow::H24,
-            RejoinWindow::H24 => RejoinWindow::Unlimited,
-            RejoinWindow::Unlimited => RejoinWindow::H2,
-        }
+    /// 按方向循环。
+    pub fn cycle(self, delta: i32) -> Self {
+        cycle_pref(self, &[Self::H2, Self::H12, Self::H24, Self::Unlimited], delta)
     }
 }
 
@@ -660,6 +769,26 @@ pub enum FullscreenPref {
 }
 
 impl FullscreenPref {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Windowed => "窗口化",
+            Self::Borderless => "无边框全屏",
+            Self::Exclusive => "独占全屏",
+        }
+    }
+
+    pub(crate) fn menu_value(self, preferred: Self) -> String {
+        use crate::i18n;
+        let actual = i18n::t(self.label()).to_owned();
+        if self == preferred {
+            return actual;
+        }
+        i18n::tf(
+            "{actual}（首选：{preferred}）",
+            &[("actual", actual), ("preferred", i18n::t(preferred.label()).to_owned())],
+        )
+    }
+
     /// 持久化代号。
     pub fn code(self) -> &'static str {
         match self {
@@ -678,13 +807,9 @@ impl FullscreenPref {
         }
     }
 
-    /// 下一个选项（UI 左右切换用，循环）。
-    pub fn next(self) -> Self {
-        match self {
-            FullscreenPref::Windowed => FullscreenPref::Borderless,
-            FullscreenPref::Borderless => FullscreenPref::Exclusive,
-            FullscreenPref::Exclusive => FullscreenPref::Windowed,
-        }
+    /// 按方向循环。
+    pub fn cycle(self, delta: i32) -> Self {
+        cycle_pref(self, &[Self::Windowed, Self::Borderless, Self::Exclusive], delta)
     }
 
     /// 是否为全屏（非窗口化）。
@@ -734,15 +859,15 @@ impl ResolutionPref {
         }
     }
 
-    /// 下一个选项（UI 左右切换用，循环）。
-    pub fn next(self) -> Self {
-        match self {
-            ResolutionPref::R1280x720 => ResolutionPref::R1600x900,
-            ResolutionPref::R1600x900 => ResolutionPref::R1920x1080,
-            ResolutionPref::R1920x1080 => ResolutionPref::Adaptive,
-            ResolutionPref::Adaptive => ResolutionPref::R1280x720,
-        }
+    /// 按方向循环。
+    pub fn cycle(self, delta: i32) -> Self {
+        cycle_pref(self, &[Self::R1280x720, Self::R1600x900, Self::R1920x1080, Self::Adaptive], delta)
     }
+}
+
+fn cycle_pref<T: Copy + PartialEq>(current: T, options: &[T], delta: i32) -> T {
+    let index = options.iter().position(|&option| option == current).unwrap_or(0);
+    options[(index as i32 + delta).rem_euclid(options.len() as i32) as usize]
 }
 
 /// 由显示器（逻辑）尺寸算一个「自适应」窗口尺寸：保持 16:9、不超过显示器、高度留少量边距。
@@ -755,18 +880,21 @@ pub fn adaptive_window_size(mon_w: f32, mon_h: f32) -> (f32, f32) {
     (w.round().max(320.0), h.round().max(180.0))
 }
 
+fn settings_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+}
+
 /// 解析 `key=value` 文本；未知键 / 非法值忽略，缺失项用默认。
 pub fn parse(text: &str) -> LocalSettings {
     let mut s = LocalSettings::default();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for (k, v) in settings_entries(text) {
+        if s.apply_binding_entry(k, v).is_some() {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let (k, v) = (k.trim(), v.trim());
         match k {
             "master_volume" => {
                 if let Ok(x) = v.parse::<f32>() {
@@ -794,61 +922,6 @@ pub fn parse(text: &str) -> LocalSettings {
             "icon_pack" => s.icon_pack = v.to_string(),
             "publish_pack" => s.publish_pack = v.to_string(),
             "publish_icon_pack" => s.publish_icon_pack = v.to_string(),
-            "key_stop" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_stop = k;
-                }
-            }
-            "key_cam_center" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_cam_center = k;
-                }
-            }
-            "key_cam_self" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_cam_self = k;
-                }
-            }
-            "key_cam_follow" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_cam_follow = k;
-                }
-            }
-            "key_buy" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_buy = k;
-                }
-            }
-            "key_sell" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_sell = k;
-                }
-            }
-            "key_mute" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_mute = k;
-                }
-            }
-            "key_pause" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_pause = k;
-                }
-            }
-            "key_form_switch" => {
-                if let Some(k) = BindKey::parse(v) {
-                    s.key_form_switch = k;
-                }
-            }
-            "key_shop_cat" => {
-                // 三个逗号分隔（如 `b,n,m`），非法/缺项保留默认。
-                let mut it = v.split(',').map(|t| t.trim());
-                for slot in s.key_shop_cat.iter_mut() {
-                    match it.next().and_then(BindKey::parse) {
-                        Some(k) => *slot = k,
-                        None => break,
-                    }
-                }
-            }
             "training_bots" => {
                 if let Ok(n) = v.parse::<u8>() {
                     s.training_bots = n.clamp(TRAINING_BOTS_MIN, TRAINING_BOTS_MAX);
@@ -875,15 +948,10 @@ pub fn parse(text: &str) -> LocalSettings {
                 s.edge_scroll = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
             }
             "rejoin_window" => s.rejoin_window = RejoinWindow::from_code(v),
-            "skill_keys" => {
-                let mut it = v.split(',').map(|t| t.trim());
-                for slot in s.skill_keys.iter_mut() {
-                    if let Some(t) = it.next() {
-                        if let Some(c) = t.chars().next().filter(|c| LocalSettings::valid_bind_char(*c)) {
-                            *slot = c.to_ascii_lowercase();
-                        }
-                    }
-                }
+            "record_replay" => s.record_replay = matches!(v, "1" | "true"),
+            "record_replay_chat" => s.record_replay_chat = matches!(v, "1" | "true"),
+            "cloud_preferences_updated_at" => {
+                s.cloud_preferences_updated_at = v.parse::<i64>().unwrap_or(0).max(0);
             }
             "workshop_reuse" => {
                 s.workshop_reuse = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
@@ -899,6 +967,7 @@ pub fn parse(text: &str) -> LocalSettings {
             _ => {}
         }
     }
+    s.record_replay |= s.record_replay_chat;
     s
 }
 
@@ -918,7 +987,7 @@ pub fn serialize(s: &LocalSettings) -> String {
         if s.workshop_public { 1 } else { 0 },
         s.publish_pack,
         s.publish_icon_pack,
-        s.skill_keys.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","),
+        s.skill_keys.iter().map(|&c| BindKey::Char(c).code()).collect::<Vec<_>>().join(","),
         s.key_stop.code(),
         s.key_cam_center.code(),
         s.key_cam_self.code(),
@@ -943,6 +1012,12 @@ pub fn serialize(s: &LocalSettings) -> String {
         if s.edge_scroll { 1 } else { 0 },
         s.rejoin_window.code()
     ));
+    out.push_str(&format!(
+        "record_replay={}\nrecord_replay_chat={}\ncloud_preferences_updated_at={}\n",
+        u8::from(s.record_replay),
+        u8::from(s.record_replay_chat),
+        s.cloud_preferences_updated_at,
+    ));
     for (id, fid) in &s.published {
         out.push_str(&format!("published.{id}={fid}\n"));
     }
@@ -960,24 +1035,232 @@ pub fn default_path() -> PathBuf {
 /// 读取；文件不存在或读取失败 → 默认值。
 pub fn load(path: &Path) -> LocalSettings {
     match std::fs::read_to_string(path) {
-        Ok(t) => parse(&t),
+        Ok(t) => {
+            let mut settings = parse(&t);
+            // Establish the old behavior once for legacy files, before any local-only edit.
+            if !t.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| {
+                key.trim() == "cloud_preferences_updated_at"
+            })) {
+                settings.cloud_preferences_updated_at = std::fs::metadata(path)
+                    .and_then(|metadata| metadata.modified())
+                    .map(unix_seconds)
+                    .unwrap_or(0);
+            }
+            settings
+        }
         Err(_) => LocalSettings::default(),
     }
 }
 
+fn unix_seconds(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or(0)
+}
+
 /// 写入；失败只记一行日志（不影响游戏）。
 pub fn save(path: &Path, s: &LocalSettings) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(path, serialize(s)) {
+    if let Err(e) = replace_settings_file(path, serialize(s).as_bytes()) {
         eprintln!("[settings] 保存失败（忽略）：{e}");
     }
+}
+
+fn replace_settings_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut temp_name = path.file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings file name"))?
+        .to_os_string();
+    temp_name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let temp = path.with_file_name(temp_name);
+    if let Some(dir) = temp.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_batch_detects_new_conflict_but_allows_swaps_and_cross_scope_reuse() {
+        let current = LocalSettings::default();
+        let mut candidate = current.clone();
+        candidate.apply_keybinds("key_pause=g\nkey_sell=x");
+        assert_eq!(candidate.new_bind_conflict(&current), Some((BindAction::Pause, BindAction::Skill(7))));
+
+        let mut candidate = current.clone();
+        candidate.apply_keybinds("key_pause=s\nkey_stop=f9\nkey_sell=s");
+        assert!(candidate.new_bind_conflict(&current).is_none());
+        assert_eq!(candidate.key_stop, BindKey::Named(NamedBind::F9));
+        assert_eq!(candidate.key_pause, BindKey::Char('s'));
+
+        let mut legacy = current;
+        legacy.key_pause = BindKey::Char('g');
+        let mut candidate = legacy.clone();
+        candidate.apply_keybinds("key_sell=x");
+        assert!(candidate.new_bind_conflict(&legacy).is_none());
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn cloud_rejects_partial_update_that_conflicts_with_local_custom_binding() {
+        let current = LocalSettings { key_stop: BindKey::Char('x'), ..Default::default() };
+        let mut candidate = current.clone();
+        assert!(candidate.apply_cloud_preferences("cam_pan_speed=2\nkey_pause=x"));
+        assert_eq!(candidate.new_bind_conflict(&current), Some((BindAction::Pause, BindAction::Stop)));
+        assert_eq!(current.cam_pan_speed, 1.0);
+    }
+    #[test]
+    fn partial_binding_import_changes_only_valid_entries() {
+        let mut settings = LocalSettings::default();
+        settings.key_stop = BindKey::Char('x');
+        settings.key_shop_cat = [BindKey::Char('a'), BindKey::Char('s'), BindKey::Char('d')];
+        settings.skill_keys[1] = 'v';
+        let imported = settings.apply_keybinds(
+            "key_pause=F8\nkey_cam_center=\nkey_shop_cat=comma,bad,x\nskill_keys=q,invalid,comma\nmaster_volume=0.25",
+        );
+        assert_eq!(imported, 5);
+        assert_eq!(settings.key_stop, BindKey::Char('x'));
+        assert_eq!(settings.key_pause, BindKey::Named(NamedBind::F8));
+        assert_eq!(settings.key_shop_cat, [BindKey::Char(','), BindKey::Char('s'), BindKey::Char('x')]);
+        assert_eq!(&settings.skill_keys[..3], &['q', 'v', ',']);
+        assert_eq!(settings.master_volume, 1.0);
+        assert_eq!(parse(&serialize(&settings)), settings);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn partial_cloud_preferences_preserve_unrelated_values() {
+        let mut settings = LocalSettings {
+            edge_scroll: true,
+            cam_pan_speed: 2.0,
+            rejoin_window: RejoinWindow::H24,
+            record_replay: true,
+            ..Default::default()
+        };
+        assert!(settings.apply_cloud_preferences("key_stop=x\ncam_pan_speed=1.25\nrecord_replay=0"));
+        assert_eq!(settings.key_stop, BindKey::Char('x'));
+        assert_eq!(settings.cam_pan_speed, 1.25);
+        assert!(settings.edge_scroll && settings.record_replay);
+        let before = settings.clone();
+        assert!(!settings.apply_cloud_preferences("key_stop=invalid\nedge_scroll=unknown\ncam_pan_speed=NaN\nrejoin_window=bad"));
+        assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn failed_settings_replacement_cleans_its_temporary_file() {
+        let root = std::env::temp_dir().join(format!(
+            "circle-brawl-settings-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let path = root.join("settings.txt");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(replace_settings_file(&path, b"key_stop=x\n").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn local_only_save_preserves_cloud_preference_age_across_restart() {
+        use std::fs::{self, File, FileTimes};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let path = std::env::temp_dir().join(format!(
+            "circle-brawl-cloud-settings-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::write(&path, "master_volume=0.5\nkey_stop=x\n").unwrap();
+        let set_modified = |seconds| {
+            File::options().write(true).open(&path).unwrap()
+                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .unwrap();
+        };
+        set_modified(1_000);
+        let mut settings = load(&path);
+        assert_eq!(settings.cloud_preferences_updated_at, 1_000);
+        settings.master_volume = 0.25;
+        settings.set_record_replay(true);
+        save(&path, &settings);
+        set_modified(3_000);
+        let updated = load(&path);
+        assert_eq!(updated, settings);
+        assert!(2_000 > updated.cloud_preferences_updated_at);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keybind_import_and_sync_apply_pause_only_when_present() {
+        let mut settings = LocalSettings::default();
+        settings.key_pause = BindKey::Named(NamedBind::F8);
+        for text in ["key_stop=x", "key_pause=invalid"] {
+            settings.apply_keybinds(text);
+            assert_eq!(settings.key_pause, BindKey::Named(NamedBind::F8));
+        }
+        let text = "key_pause=Enter";
+        settings.apply_keybinds(text);
+        assert_eq!(settings.key_pause, BindKey::Named(NamedBind::Enter));
+    }
+
+    #[test]
+    fn recording_preferences_default_off_and_keep_chat_dependent_on_replay() {
+        let mut s = parse("master_volume=0.5\n");
+        assert!(!s.record_replay && !s.record_replay_chat);
+        s.set_record_replay_chat(true);
+        assert!(s.record_replay && s.record_replay_chat);
+        assert_eq!(parse(&serialize(&s)), s);
+        s.set_record_replay_chat(false);
+        assert!(s.record_replay && !s.record_replay_chat);
+        s.set_record_replay_chat(true);
+        s.set_record_replay(false);
+        assert!(!s.record_replay && !s.record_replay_chat);
+        assert!(parse("record_replay_chat=1\n").record_replay);
+    }
+
+    #[test]
+    fn settings_choice_cycles_in_both_directions() {
+        assert_eq!(FullscreenPref::Windowed.cycle(-1), FullscreenPref::Exclusive);
+        assert_eq!(ResolutionPref::Adaptive.cycle(-1), ResolutionPref::R1920x1080);
+        assert_eq!(RejoinWindow::H2.cycle(-1), RejoinWindow::Unlimited);
+    }
+
+    #[test]
+    fn fullscreen_menu_reports_actual_mode_and_preserves_preference() {
+        let fallback = FullscreenPref::Borderless.menu_value(FullscreenPref::Exclusive);
+        assert!(fallback.starts_with("无边框全屏") || fallback.starts_with("Borderless Fullscreen"));
+        assert!(fallback.contains("独占全屏") || fallback.contains("Exclusive Fullscreen"));
+        let applied = FullscreenPref::Exclusive.menu_value(FullscreenPref::Exclusive);
+        assert!(applied == "独占全屏" || applied == "Exclusive Fullscreen");
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn chat_respects_existing_enter_bindings_in_their_scope() {
+        let mut settings = LocalSettings::default();
+        assert!(settings.chat_enter_available(false));
+        assert!(settings.chat_enter_available(true));
+        settings.key_stop = BindKey::Named(NamedBind::Enter);
+        assert!(settings.chat_enter_available(false));
+        assert!(!settings.chat_enter_available(true));
+        settings.key_mute = BindKey::Named(NamedBind::Enter);
+        assert!(!settings.chat_enter_available(false));
+    }
 
     #[test]
     fn default_is_full_volume_unmuted() {
@@ -1025,6 +1308,9 @@ mod tests {
             fullscreen: FullscreenPref::Borderless,
             edge_scroll: true,
             rejoin_window: RejoinWindow::H24,
+            record_replay: true,
+            record_replay_chat: true,
+            cloud_preferences_updated_at: 123,
         };
         let back = parse(&serialize(&s));
         assert_eq!(back, s);
@@ -1159,9 +1445,9 @@ mod tests {
         assert_eq!(parse("rejoin_window=unlimited\n").rejoin_window, RejoinWindow::Unlimited);
         assert_eq!(parse("rejoin_window=junk\n").rejoin_window, RejoinWindow::H12, "非法→默认");
         // 循环顺序
-        assert_eq!(RejoinWindow::H2.next(), RejoinWindow::H12);
-        assert_eq!(RejoinWindow::H24.next(), RejoinWindow::Unlimited);
-        assert_eq!(RejoinWindow::Unlimited.next(), RejoinWindow::H2);
+        assert_eq!(RejoinWindow::H2.cycle(1), RejoinWindow::H12);
+        assert_eq!(RejoinWindow::H24.cycle(1), RejoinWindow::Unlimited);
+        assert_eq!(RejoinWindow::Unlimited.cycle(1), RejoinWindow::H2);
         // 秒数
         assert_eq!(RejoinWindow::H2.secs(), Some(2 * 3600));
         assert_eq!(RejoinWindow::H12.secs(), Some(12 * 3600));
@@ -1191,9 +1477,9 @@ mod tests {
         assert_eq!(parse("fullscreen=exclusive\n").fullscreen, FullscreenPref::Exclusive);
         assert_eq!(parse("fullscreen=junk\n").fullscreen, FullscreenPref::Windowed);
         // 循环顺序
-        assert_eq!(FullscreenPref::Windowed.next(), FullscreenPref::Borderless);
-        assert_eq!(FullscreenPref::Borderless.next(), FullscreenPref::Exclusive);
-        assert_eq!(FullscreenPref::Exclusive.next(), FullscreenPref::Windowed);
+        assert_eq!(FullscreenPref::Windowed.cycle(1), FullscreenPref::Borderless);
+        assert_eq!(FullscreenPref::Borderless.cycle(1), FullscreenPref::Exclusive);
+        assert_eq!(FullscreenPref::Exclusive.cycle(1), FullscreenPref::Windowed);
         assert!(!FullscreenPref::Windowed.is_fullscreen());
         assert!(FullscreenPref::Borderless.is_fullscreen());
         assert!(FullscreenPref::Exclusive.is_fullscreen());
@@ -1210,9 +1496,9 @@ mod tests {
         assert_eq!(parse("window_resolution=auto\n").window_resolution, ResolutionPref::Adaptive);
         assert_eq!(parse("window_resolution=junk\n").window_resolution, ResolutionPref::R1280x720);
         // 循环顺序
-        assert_eq!(ResolutionPref::R1280x720.next(), ResolutionPref::R1600x900);
-        assert_eq!(ResolutionPref::R1920x1080.next(), ResolutionPref::Adaptive);
-        assert_eq!(ResolutionPref::Adaptive.next(), ResolutionPref::R1280x720);
+        assert_eq!(ResolutionPref::R1280x720.cycle(1), ResolutionPref::R1600x900);
+        assert_eq!(ResolutionPref::R1920x1080.cycle(1), ResolutionPref::Adaptive);
+        assert_eq!(ResolutionPref::Adaptive.cycle(1), ResolutionPref::R1280x720);
         // 固定档尺寸
         assert_eq!(ResolutionPref::R1600x900.fixed_dimensions(), Some((1600.0, 900.0)));
         assert_eq!(ResolutionPref::Adaptive.fixed_dimensions(), None);

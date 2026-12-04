@@ -13,6 +13,9 @@ use net::proto::{FrameData, Packet};
 
 use crate::{match_identity::MatchId, Fix64, TICK};
 
+mod chat;
+pub(crate) use chat::{verify_chat_file, ChatCapture, RecordedMessage};
+
 const MAGIC: &[u8; 8] = b"CBRPLY01";
 const SHOP: u8 = 1;
 const FRAME: u8 = 2;
@@ -20,6 +23,17 @@ const END: u8 = 3;
 const MAX_BLOB: usize = 1024 * 1024;
 const CHECK_EVERY: u64 = 60;
 static CAPTURE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static CHAT_CAPTURE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub(crate) const CHAT_CAPTURE_LOBBY_KEY: &str = "cb_chat_capture";
+pub(crate) const CHAT_CAPTURE_SEEN_KEY: &str = "cb_chat_capture_seen";
+
+pub(crate) fn set_chat_capture_enabled(enabled: bool) {
+    let _ = CHAT_CAPTURE_ENABLED.set(enabled);
+}
+
+pub(crate) fn chat_capture_enabled() -> bool {
+    CHAT_CAPTURE_ENABLED.get().copied().unwrap_or(false)
+}
 
 pub(crate) fn set_capture_enabled(enabled: bool) {
     let _ = CAPTURE_ENABLED.set(enabled);
@@ -45,11 +59,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub(crate) fn build_fingerprint() -> io::Result<u64> {
-    let mut exe = File::open(std::env::current_exe()?)?;
+    fingerprint(File::open(std::env::current_exe()?)?)
+}
+
+fn fingerprint(mut input: impl Read) -> io::Result<u64> {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let count = exe.read(&mut chunk)?;
+        let count = input.read(&mut chunk)?;
         if count == 0 {
             return Ok(hash);
         }

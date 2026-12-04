@@ -396,8 +396,8 @@ mod source_scan_tests {
     #[test]
     fn pause_confirm_blocks_escape_menu_same_frame() {
         assert!(
-            SRC.contains("if !pause_modal && self.escape_menu_update(ctx)"),
-            "暂停确认框应用帧初 pause_modal 屏蔽同帧 Esc 打开退出菜单（R7a 回归）"
+            SRC.contains("if !combat_chat_used && !pause_modal && self.escape_menu_update(ctx, &match_menu_keys)"),
+            "聊天和帧初暂停确认框都应屏蔽同帧 Esc 打开退出菜单（R7a）"
         );
     }
 

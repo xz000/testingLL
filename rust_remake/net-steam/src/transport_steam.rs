@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::session::JoinRequest;
+use crate::lobby_chat::{self, LobbyText, LobbyTextFilter, LobbyTextInbox};
 #[path = "steam_diagnostics.rs"]
 pub mod diagnostics;
 
@@ -78,6 +79,8 @@ pub struct SteamTransport {
     join_requests: Arc<Mutex<VecDeque<JoinRequest>>>,
     /// E2：`LobbyDataUpdate` 记录（H4 探活用），同上原因放 transport。
     lobby_data_updates: Arc<Mutex<VecDeque<(u64, bool)>>>,
+    lobby_text_inbox: Arc<Mutex<LobbyTextInbox>>,
+    lobby_text_filter: LobbyTextFilter,
 }
 
 /// 一个已订阅工坊物品的状态快照（传输层解码位向，供 UI 用）。
@@ -143,6 +146,8 @@ impl SteamTransport {
             lobby_scope: None,
             join_requests: Arc::new(Mutex::new(VecDeque::new())),
             lobby_data_updates: Arc::new(Mutex::new(VecDeque::new())),
+            lobby_text_inbox: Arc::new(Mutex::new(LobbyTextInbox::default())),
+            lobby_text_filter: LobbyTextFilter::default(),
         })
     }
 
@@ -154,6 +159,33 @@ impl SteamTransport {
     /// E2：`LobbyDataUpdate` 记录队列（同上）。
     pub fn lobby_data_updates(&self) -> Arc<Mutex<VecDeque<(u64, bool)>>> {
         self.lobby_data_updates.clone()
+    }
+
+    pub(crate) fn lobby_text_callback(&self) -> impl FnMut(steamworks::LobbyChatMsg) + Send + 'static {
+        let inbox = self.lobby_text_inbox.clone();
+        move |event| {
+            let lobby = event.lobby.raw();
+            let Some(text) = lobby_chat::read_callback(event) else { return };
+            let Ok(mut inbox) = inbox.lock() else { return };
+            inbox.receive(lobby, text);
+        }
+    }
+
+    pub fn send_lobby_text(&self, text: &str, round: Option<u32>) -> bool {
+        let Some(lobby) = self.lobby_scope else { return false };
+        let Some(bytes) = lobby_chat::encode(text, round) else { return false };
+        crate::session::send_lobby_chat(self, lobby, &bytes)
+    }
+
+    pub fn drain_lobby_text(&self) -> Vec<LobbyText> {
+        let Ok(mut inbox) = self.lobby_text_inbox.lock() else { return Vec::new() };
+        inbox.drain()
+    }
+
+    /// Apply the local player's Steam preferences immediately before display.
+    /// The result includes the replacement count and dictionary init status.
+    pub fn filter_lobby_text(&self, message: &LobbyText) -> Option<(String, usize, bool)> {
+        self.lobby_text_filter.filter(message)
     }
 
     /// E2：复用 transport 回菜单时清掉本 transport 已接收的缓冲和待补发队列。
@@ -177,6 +209,9 @@ impl SteamTransport {
         if self.lobby_scope != lobby {
             self.reset_inflight();
             self.lobby_scope = lobby;
+            if let Ok(mut inbox) = self.lobby_text_inbox.lock() {
+                inbox.set_lobby(lobby);
+            }
         }
     }
 

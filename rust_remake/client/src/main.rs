@@ -37,6 +37,8 @@ mod logging;
 
 // Steam 联机逻辑（feature 门控，独立模块便于阅读维护；字段与方法均属 `Game`，纯逻辑分组）。
 mod steam;
+#[cfg(feature = "steam")]
+mod lobby_chat_ui;
 /// R5a：重连会话描述（崩溃重开后「重新加入上一局」用）。仅 Steam。
 #[cfg(feature = "steam")]
 mod rejoin;
@@ -763,6 +765,28 @@ fn next_escape_selection(cur: usize, delta: isize, len: usize) -> usize {
     ((cur as isize + delta).rem_euclid(len as isize)) as usize
 }
 
+#[derive(Default)]
+struct MatchMenuKeys {
+    escape: bool,
+    up: bool,
+    down: bool,
+    enter: bool,
+}
+
+impl MatchMenuKeys {
+    fn press(&mut self, key: &winit::keyboard::Key) {
+        use winit::keyboard::{Key, NamedKey};
+        match key {
+            Key::Named(NamedKey::Escape) => self.escape = true,
+            Key::Named(NamedKey::ArrowUp) => self.up = true,
+            Key::Named(NamedKey::ArrowDown) => self.down = true,
+            Key::Named(NamedKey::Enter) => self.enter = true,
+            Key::Character(text) if text == "\r" => self.enter = true,
+            _ => {}
+        }
+    }
+}
+
 /// R7：暂停确认框的按键解析结果。
 #[cfg_attr(not(feature = "steam"), allow(dead_code))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -924,9 +948,19 @@ enum SetRow {
     Fullscreen,
     EdgeScroll,
     RejoinWindow,
+    RecordReplay,
+    RecordReplayChat,
 }
 
-const SETTINGS_ROWS: [(SetRow, &str); 26] = [
+impl SetRow {
+    fn is_action(self) -> bool {
+        matches!(self, Self::Workshop | Self::PublishPack | Self::PublishIconPack
+            | Self::OpenAudioDir | Self::OpenIconDir | Self::Audition
+            | Self::AuditionBgm | Self::GenerateExample | Self::Keybinds)
+    }
+}
+
+const SETTINGS_ROWS: [(SetRow, &str); 28] = [
     (SetRow::Master, "主音量"),
     (SetRow::Sfx, "音效音量"),
     (SetRow::SfxPack, "音效包"),
@@ -953,6 +987,8 @@ const SETTINGS_ROWS: [(SetRow, &str); 26] = [
     (SetRow::Fullscreen, "全屏模式"),
     (SetRow::EdgeScroll, "边缘滚屏"),
     (SetRow::RejoinWindow, "归队会话时长"),
+    (SetRow::RecordReplay, "录制对局"),
+    (SetRow::RecordReplayChat, "录制对战聊天"),
 ];
 
 /// 设置界面一屏可见行数（超出则滚动；行高 = 内容带 / 可见行数）。
@@ -1049,6 +1085,7 @@ enum RoomCfgAction {
 enum TextField {
     /// 房间设置编辑器（`O`）：当前行的自定义输入（房名/备注/数值）。
     CfgCustom,
+    Chat,
 }
 
 /// 文本字段长度上限（字符数，不是字节——中文一个字算 1）。
@@ -1103,6 +1140,82 @@ fn escape_menu_rows(sw: f32, sh: f32, allow_pause: bool) -> Vec<graphics::Rect> 
     let content = graphics::Rect::new(panel.x + 24.0, panel.y + 58.0, panel.w - 48.0, panel.h - 100.0);
     let n = escape_menu_items(allow_pause).len();
     (0..n).map(|i| layout::row_in(content, i, n)).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AimMode {
+    Immediate,
+    Queued,
+}
+
+#[derive(Default)]
+struct SkillAim(Option<(SkillId, AimMode)>);
+
+impl SkillAim {
+    fn select(&mut self, skill: SkillId, shift: bool) {
+        self.0 = Some((skill, if shift { AimMode::Queued } else { AimMode::Immediate }));
+    }
+
+    fn cancel(&mut self) {
+        self.0 = None;
+    }
+
+    fn take(&mut self) -> Option<(SkillId, AimMode)> {
+        self.0.take()
+    }
+}
+
+// Windows IME can replace the logical key with Process while preserving
+// its scan code. Use the fallback only for shortcuts outside text editing.
+fn ime_shortcut_binding(
+    logical: &winit::keyboard::Key,
+    physical: winit::keyboard::PhysicalKey,
+) -> Option<char> {
+    use winit::keyboard::{Key, KeyCode::*, NamedKey, PhysicalKey};
+    if *logical != Key::Named(NamedKey::Process) {
+        return None;
+    }
+    let PhysicalKey::Code(code) = physical else { return None };
+    let keys = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+        KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+        Equal, Minus, BracketLeft, BracketRight, Semicolon, Quote, Comma, Period, Slash,
+    ];
+    let index = keys.iter().position(|&key| key == code)?;
+    Some(char::from(b"abcdefghijklmnopqrstuvwxyz0123456789=-[];',./"[index]))
+}
+
+#[derive(Default)]
+struct ImeShortcutInput {
+    presses: Vec<char>,
+    stop: Option<(char, winit::keyboard::PhysicalKey)>,
+}
+
+impl ImeShortcutInput {
+    fn press(&mut self, binding: char, physical: winit::keyboard::PhysicalKey, stop: local_settings::BindKey) {
+        if !self.presses.contains(&binding) {
+            self.presses.push(binding);
+        }
+        if stop == local_settings::BindKey::Char(binding) {
+            self.stop = Some((binding, physical));
+        }
+    }
+
+    fn stop_pressed(&self, stop: local_settings::BindKey) -> bool {
+        match stop {
+            local_settings::BindKey::Char(binding) => {
+                self.presses.contains(&binding) || self.stop.is_some_and(|(held, _)| held == binding)
+            }
+            _ => false,
+        }
+    }
+
+    fn release(&mut self, physical: winit::keyboard::PhysicalKey) {
+        if self.stop.is_some_and(|(_, held)| held == physical) {
+            self.stop = None;
+        }
+    }
 }
 
 struct Game {
@@ -1178,11 +1291,9 @@ struct Game {
     /// 本机角色上一帧是否处于施法中（`note_self_cast` 用：检测"刚进入施法"的边沿来清移动目标）。
     self_was_busy: bool,
     /// 当前等左键确认的点目标技能（技能键按下后稳定保持，直到左键确认/右键/S 取消）
-    pending_skill: Option<SkillId>,
+    skill_aim: SkillAim,
     /// shift 键按住时压入的待执行指令队列（每帧把队首注入 PlayerInput.queued）
     queued_cmds: std::collections::VecDeque<game_core::player::Cmd>,
-    /// shift 键按住点目标技能时，等左键确认的技能
-    pending_shift_skill: Option<SkillId>,
     /// 本帧是否要给 World 下发"清空命令队列"信号（S / 普通即时操作打断）
     pending_clear_signal: bool,
     /// 本帧是否要给 World 下发"停止移动"信号（S 停手）
@@ -1195,6 +1306,7 @@ struct Game {
     learn_skill_index: Option<usize>,
     /// 商店页当前选中项（ItemId；None=未选）。单击只选中看详情，`=`/回车 才购买/卖出。
     learn_shop_sel: Option<game_core::item::ItemId>,
+    shop_trade_frame: Option<u64>,
     /// 成长页当前选中（0..3=精通类；None=未选）。单击只选中，`=`/回车 才购买。
     /// （技能上限突破已移到「技能」页详情的乔丹之石按钮，不再占成长页的一行。）
     learn_growth_sel: Option<usize>,
@@ -1267,6 +1379,7 @@ struct Game {
     /// IME 预编辑（拼音组合）进行中：为真时屏蔽 ASCII 白名单手工插入，
     /// 否则组合期间的物理键会被当成普通字母直接拼进去（与提交的中文重复/乱码）。
     ime_composing: bool,
+    ime_shortcuts: ImeShortcutInput,
     /// 表现层（纯客户端）：伤害/治疗飘字。
     float_texts: Vec<FloatText>,
     /// 表现层（纯客户端）：命中闪光/火花等世界层特效。
@@ -1487,6 +1600,8 @@ struct Game {
     /// Steam：当前所在房间的 LobbyId（编辑房间信息/锁房用；host/client 进入房间后设置）。
     #[cfg(feature = "steam")]
     steam_lobby_id: Option<u64>,
+    #[cfg(feature = "steam")]
+    lobby_chat: lobby_chat_ui::RoomChat,
     /// Steam：当前房间是否已锁定（他人不能再加入；host 用 set_lobby_joinable 控制，本端记录状态）。
     #[cfg(feature = "steam")]
     steam_room_locked: bool,
@@ -1533,6 +1648,7 @@ struct Game {
     escape_menu: bool,
     /// 退出菜单当前选中项（索引到 `escape_menu_items()`）。
     escape_menu_selection: usize,
+    match_menu_keys: MatchMenuKeys,
     /// 危险项（离开/退出）的二次确认挂起：`Some(选择索引)` = 等待再次确认。
     escape_menu_confirm: Option<usize>,
     /// 顶层应用状态（主菜单 / 各模式）。
@@ -1702,6 +1818,10 @@ struct Game {
     steam_stats_attempt: match_identity::StatsAttempt,
     #[cfg(feature = "steam")]
     steam_replay: Option<replay::Recorder>,
+    #[cfg(feature = "steam")]
+    steam_replay_chat: Option<(std::path::PathBuf, replay::ChatCapture)>,
+    #[cfg(feature = "steam")]
+    steam_replay_chat_advertised: bool,
     /// Steam：结算界面展示的统计快照（场次/胜场/击杀）。
     #[cfg(feature = "steam")]
     steam_stats_snapshot: Option<net_steam::session::StatsSnapshot>,
@@ -1991,9 +2111,8 @@ impl Game {
             player_target_accepted: false,
             pending_cast: None,
             self_was_busy: false,
-            pending_skill: None,
+            skill_aim: SkillAim::default(),
             queued_cmds: std::collections::VecDeque::new(),
-            pending_shift_skill: None,
             pending_clear_signal: false,
             pending_stop_signal: false,
             pending_phoenix_order: false,
@@ -2001,6 +2120,7 @@ impl Game {
             learn_tree_key: game_core::skill::CastKey::ALL.first().copied(),
             learn_skill_index: None,
             learn_shop_sel: None,
+            shop_trade_frame: None,
             learn_growth_sel: None,
             learn_page: 0,
             shop_category: 0,
@@ -2039,6 +2159,7 @@ impl Game {
             #[cfg(feature = "steam")]
             last_input_send_wall: 0.0,
             ime_composing: false,
+            ime_shortcuts: ImeShortcutInput::default(),
             float_texts: Vec::new(),
             fx: fx::FxSystem::new(),
             banners: Vec::new(),
@@ -2169,6 +2290,8 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_lobby_id: None,
             #[cfg(feature = "steam")]
+            lobby_chat: Default::default(),
+            #[cfg(feature = "steam")]
             steam_room_locked: false,
             #[cfg(feature = "steam")]
             steam_roster_refresh_ticks: 0,
@@ -2251,6 +2374,10 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_replay: None,
             #[cfg(feature = "steam")]
+            steam_replay_chat: None,
+            #[cfg(feature = "steam")]
+            steam_replay_chat_advertised: false,
+            #[cfg(feature = "steam")]
             steam_stats_snapshot: None,
             #[cfg(feature = "steam")]
             steam_toast: (String::new(), 0.0),
@@ -2261,6 +2388,7 @@ impl Game {
             pre_game_config: app != AppState::MainMenu,
             escape_menu: false,
             escape_menu_selection: 0,
+            match_menu_keys: MatchMenuKeys::default(),
             escape_menu_confirm: None,
             conn_dropped: false,
             desync_detected: false,
@@ -2333,9 +2461,9 @@ impl Game {
         self.zoom = self.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         self.scale = base * self.zoom;
 
-        // 退出菜单打开：忽略本地相机输入（保持当前视角），并清掉拖拽/滚轮残留，
+        // 退出菜单或文本框打开时保持当前视角，并清掉拖拽/滚轮残留，
         // 否则 ↑/↓（菜单导航）会同时平移相机、滚轮会缩放（见 EXIT_MENU_RECONNECT_PLAN.md E2）。
-        if self.escape_menu {
+        if self.escape_menu || self.editing_text() {
             self.pan_drag = None;
             self.wheel = 0.0;
         // 学习/整场配置阶段：相机锁定在场地中心（方向键此时用于商店滚动，不能平移）。
@@ -2480,10 +2608,21 @@ impl Game {
     /// - 按 `=` → 购买/升级当前选中的技能（第一次是购买，之后是升级）
     /// - 按 `B` → 切换当前选中技能的形态
     // 判断某字符键是否刚被按下（大小写不敏感：Caps Lock / Shift 下字母也能匹配，如选树按 c 时 Caps Lock 收 `C` 也能命中）。
-    fn char_just(ctx: &Context, s: &str) -> bool {
+    fn editing_text(&self) -> bool {
+        #[cfg(feature = "steam")]
+        { self.text_focus().is_some() }
+        #[cfg(not(feature = "steam"))]
+        { false }
+    }
+
+    fn char_just(&self, ctx: &Context, s: &str) -> bool {
         use ggez::input::keyboard::Key;
+        if self.editing_text() {
+            return false;
+        }
         ctx.keyboard.is_logical_key_just_pressed(&Key::Character(s.to_lowercase().into()))
             || ctx.keyboard.is_logical_key_just_pressed(&Key::Character(s.to_uppercase().into()))
+            || self.ime_shortcuts.presses.iter().any(|key| s.eq_ignore_ascii_case(key.encode_utf8(&mut [0; 4])))
     }
 
     /// 判断某字符键是否被**按住**（大小写不敏感）。
@@ -2622,14 +2761,11 @@ impl Game {
                     self.learn_shop_sel = Some(id);
                 }
                 LearnAction::ShopBuy(id) => {
-                    // 详情区「购买」按钮：设选中并执行（shop_confirm 按是否持有决定买/卖，此处必为买）。
-                    self.learn_shop_sel = Some(id);
-                    self.shop_confirm();
+                    self.shop_trade(id, ShopTrade::Buy);
                 }
                 LearnAction::ShopSell(id) => {
                     // 详情区「卖出」按钮：设选中并执行卖出。
-                    self.learn_shop_sel = Some(id);
-                    self.shop_confirm();
+                    self.shop_trade(id, ShopTrade::Sell);
                 }
                 LearnAction::GrowthConfirm => {
                     self.growth_confirm();
@@ -2666,7 +2802,7 @@ impl Game {
 
         // K/L：直达商店 / 成长。技能页不再是页签，由技能键或左栏技能槽进入。
         for (lp, ch) in [(1u8, "k"), (2u8, "l")] {
-            if Self::char_just(ctx, ch) {
+            if self.char_just(ctx, ch) {
                 self.learn_page = lp;
             }
         }
@@ -2688,7 +2824,7 @@ impl Game {
             if self.learn_key_taken(letter) {
                 continue;
             }
-            if Self::char_just(ctx, &letter.to_string()) {
+            if self.char_just(ctx, &letter.to_string()) {
                 let Some(quick) = learn_tree_for_letter(letter, &self.local_settings.skill_keys) else {
                     continue;
                 };
@@ -2834,33 +2970,33 @@ impl Game {
         sel.is_some_and(|id| row.contains(id))
     }
 
-    /// 由商店行模型解析"退格/Delete 该卖出哪件物品"（**纯函数**，便于单测）。
-    ///
-    /// - 选中行有可卖物 → 卖该家族**当前持有**的那件；
-    /// - 选中行无（未持有）→ 回退到第一件可卖物品；
-    /// - **未选中**时同样回退（退格不必先选择）。
+    /// 卖出快捷键和详情按钮都只出售选中家族里当前持有的物品。
     fn shop_sell_target(
         rows: &[ShopRow],
         sel: Option<game_core::item::ItemId>,
     ) -> Option<game_core::item::ItemId> {
-        if let Some(sel) = sel {
-            if let Some(row) = rows.iter().find(|r| r.contains(sel)) {
-                if let Some(sid) = row.sell {
-                    return Some(sid);
-                }
-            }
-        }
-        rows.iter().find_map(|r| r.sell)
+        let selected = sel?;
+        rows.iter().find(|row| row.contains(selected)).and_then(|row| row.sell)
     }
 
-    fn shop_confirm(&mut self) {
+    fn shop_trade(&mut self, id: game_core::item::ItemId, trade: ShopTrade) {
+        // Clicks use the previous draw's hitboxes. If a keyboard action already
+        // reached the shop this update, the click may refer to an outdated offer.
+        if self.shop_trade_frame == Some(self.frame) {
+            #[cfg(feature = "steam")]
+            if self.net_diag {
+                eprintln!("[shop] ignored second trade in update {}: {trade:?} {id:?}", self.frame);
+            }
+            return;
+        }
+        self.shop_trade_frame = Some(self.frame);
+        self.learn_shop_sel = Some(id);
         let me = self.self_index();
-        let Some(id) = self.learn_shop_sel else { return };
         let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) else { return };
         let mut changed = false;
         let mut cue: Option<audio::AudioCue> = None;
-        if profile.items.contains(&id) {
-            if profile.items.contains(&id) && profile.sell_item(id) {
+        if trade == ShopTrade::Sell {
+            if profile.sell_item(id) {
                 eprintln!("[shop] 卖出 {}（+{} 金，余 {}）", id.def().name, id.def().sell, profile.gold);
                 changed = true;
                 cue = Some(audio::AudioCue::ShopSell);
@@ -2974,8 +3110,7 @@ impl Game {
         let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
         // 数字键：只**选中**对应行（看详情）；买/卖需按 `=`/退格 或点详情按钮（与技能页一致）。
         for (i, k) in keys.iter().enumerate() {
-            let pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character((*k).into()))
-                || ctx.keyboard.is_logical_key_just_pressed(&Key::Character(k.to_uppercase().into()));
+            let pressed = self.char_just(ctx, k);
             if !pressed {
                 continue;
             }
@@ -2984,16 +3119,15 @@ impl Game {
             };
             self.learn_shop_sel = row.select_id();
         }
-        // **退格 / Delete：卖出**（选中行持有该家族物品则卖它；否则回退到第一件可卖物）。
+        // 退格 / Delete 与详情按钮使用同一选中行。
         if self.sell_just(ctx) {
             match Self::shop_sell_target(&rows, self.learn_shop_sel) {
                 Some(sid) => {
                     eprintln!("[shop] 退格：卖出 {}", sid.def().name);
-                    self.learn_shop_sel = Some(sid);
-                    self.shop_confirm(); // 持有该物品 → 走卖出分支
+                    self.shop_trade(sid, ShopTrade::Sell);
                 }
                 None => {
-                    eprintln!("[shop] 退格：当前无可卖物品（先买一件，或用数字键选中该行）")
+                    eprintln!("[shop] 未卖出：请先选中已持有的物品");
                 }
             }
         }
@@ -3004,8 +3138,7 @@ impl Game {
                 .and_then(|sel| rows.iter().find(|r| r.contains(sel)));
             match row.and_then(|r| r.buy) {
                 Some(t) => {
-                    self.learn_shop_sel = Some(t);
-                    self.shop_confirm();
+                    self.shop_trade(t, ShopTrade::Buy);
                 }
                 None => eprintln!("[shop] 该物品已满级，无法购买（按退格可卖出）"),
             }
@@ -3055,14 +3188,7 @@ impl Game {
             apply_training_settings(&mut self.world, &self.local_settings);
             self.bot_cast_wait.clear();
         }
-        self.player_target = None;
-        self.pending_cast = None;
-        self.queued_cmds.clear();
-        self.pending_clear_signal = false;
-        self.pending_stop_signal = false;
-        self.pending_phoenix_order = false;
-        self.self_was_busy = false;
-        self.pending_skill = None;
+        self.clear_match_transient_input();
         self.accumulator = 0.0;
     }
 
@@ -3179,6 +3305,9 @@ impl Game {
 
         // 玩家档案（本帧只读绑定的技能）
         let me = self.self_index();
+        if self.world.players.get(me as usize).is_some_and(|p| !p.alive) {
+            return;
+        }
         let bound_for = |key: game_core::skill::CastKey| -> Option<SkillId> {
             self.meta
                 .profiles
@@ -3194,10 +3323,7 @@ impl Game {
         // 注意：winit 对 shift+字母会给大写逻辑字符，故按大小写都匹配，否则 shift+技能无法触发。
         for key in game_core::skill::CastKey::ALL {
             let letter = self.local_settings.skill_key(key.as_u32() as usize);
-            let lower = letter.to_string();
-            let upper = letter.to_uppercase().to_string();
-            let just = ctx.keyboard.is_logical_key_just_pressed(&Key::Character(lower.into()))
-                || ctx.keyboard.is_logical_key_just_pressed(&Key::Character(upper.into()));
+            let just = self.char_just(ctx, letter.encode_utf8(&mut [0; 4]));
             if just {
                 if let Some(skill) = bound_for(key) {
                     // 链激活：Y 槽切到 S031（L1 Release / L2 Induce）——098c 隐藏 S019、显示 S031。
@@ -3213,10 +3339,8 @@ impl Game {
                     if game_core::skill::DefTable::def(skill).needs_point {
                         if shift {
                             self.player_target = None; // 队列操作：放弃即时移动目标，避免覆盖队列移动
-                            self.pending_shift_skill = Some(skill);
-                        } else {
-                            self.pending_skill = Some(skill); // 等左键确认
                         }
+                        self.skill_aim.select(skill, shift);
                     } else if shift {
                         self.player_target = None;
                         self.queued_cmds.push_back(game_core::player::Cmd::Cast(skill, None));
@@ -3228,11 +3352,11 @@ impl Game {
             }
         }
         // S（默认，可在「按键设置」改）：停止移动 + 清空 shift 预输入（含 World 里的队列）
-        if self.bind_pressed(ctx, local_settings::BindAction::Stop) {
+        let stop = local_settings::BindAction::Stop;
+        if self.bind_pressed(ctx, stop) || self.ime_shortcuts.stop_pressed(self.local_settings.bind_key(stop)) {
             self.player_target = None;
-            self.pending_skill = None;
+            self.skill_aim.cancel();
             self.pending_cast = None;
-            self.pending_shift_skill = None;
             self.queued_cmds.clear();
             self.pending_clear_signal = true; // 让 World 也清空其命令队列
             self.pending_stop_signal = true;  // 让 World 停止当前移动
@@ -3242,21 +3366,22 @@ impl Game {
         if ctx.mouse.button_just_pressed(MouseButton::Left) {
             let m = ui::mouse_design(ctx);
             let world = self.screen_to_world(m.x, m.y);
-            if let Some(skill) = self.pending_skill.take() {
+            if let Some((skill, mode)) = self.skill_aim.take() {
                 self.player_target = None;
-                self.pending_cast = Some((skill, Some(world)));
-                self.pending_clear_signal = true; // 普通施法打断已排的队列
-            } else if let Some(skill) = self.pending_shift_skill.take() {
-                self.player_target = None;
-                self.queued_cmds.push_back(game_core::player::Cmd::Cast(skill, Some(world)));
+                match mode {
+                    AimMode::Immediate => {
+                        self.pending_cast = Some((skill, Some(world)));
+                        self.pending_clear_signal = true;
+                    }
+                    AimMode::Queued => self.queued_cmds.push_back(game_core::player::Cmd::Cast(skill, Some(world))),
+                }
             }
         }
 
         // 3) 右键：设置移动目标（shift 时入列；普通右键即时移动会打断队列）
         if ctx.mouse.button_just_pressed(MouseButton::Right) {
-            self.pending_skill = None;
+            self.skill_aim.cancel();
             self.pending_cast = None;
-            self.pending_shift_skill = None;
             self.pending_phoenix_order = true;
             let m = ui::mouse_design(ctx);
             let world = self.screen_to_world(m.x, m.y);
@@ -3343,6 +3468,10 @@ impl Game {
     /// 生成本（本机玩家）这一帧要下达的命令（移动 / 施法 / shift 队列 / 清队 / 停止）。
     /// 单机模式把它放到 `PLAYER_ID`；联网模式由 `NetLink` 上行给 host、按我的序号归位。
     fn local_player_input(&mut self) -> PlayerInput {
+        if self.world.players.get(self.self_index() as usize).is_some_and(|p| !p.alive) {
+            self.clear_match_transient_input();
+            return PlayerInput::default();
+        }
         // 退出菜单打开：本地不上行任何输入（改用默认占位），避免菜单期间误施法/误移动（仅多人；单机已整帧暂停）。
         if self.escape_menu {
             return PlayerInput::default();
@@ -3427,12 +3556,14 @@ impl Game {
     /// 能覆盖零前摇技能（Windup 一帧即转 Recovery，`is_windup` 永不成立）。
     fn note_self_cast(&mut self) {
         let me = self.self_index();
-        let busy = self
-            .world
-            .players
-            .get(me as usize)
-            .map(|p| p.caster.is_busy())
-            .unwrap_or(false);
+        let player = self.world.players.get(me as usize);
+        // Clear on the authoritative death frame, including when catch-up applies
+        // both death and revival before the next input poll.
+        if player.is_some_and(|p| !p.alive) {
+            self.clear_match_transient_input();
+            return;
+        }
+        let busy = player.is_some_and(|p| p.caster.is_busy());
         if busy && !self.self_was_busy {
             self.player_target = None;
             self.pending_cast = None;
@@ -3571,9 +3702,7 @@ impl Game {
     /// 客户端掉线后的重连流程：按 R 发起重连 → 向 host 拉快照 → 重建 World 并对齐基线 → 恢复。
     /// 在该状态下不推进世界（冻结，避免与 host 分叉），只等待重连成功或玩家放弃。
     fn poll_reconnect(&mut self, ctx: &mut Context, link: &mut netlink::NetLinkUdp) {
-        use ggez::input::keyboard::Key;
-        let r_pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("r".into()))
-            || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("R".into()));
+        let r_pressed = self.char_just(ctx, "r");
         if !self.reconnect_attempting && !r_pressed {
             return; // 未按 R，不发起重连，保持空闲等待。
         }
@@ -3590,14 +3719,7 @@ impl Game {
                         self.world = w;
                         self.meta = m; // R2：快照带 meta（回合/金币/技能绑定），避免跨回合重连分歧
                         // 清空本地输入残留，避免把掉线期间的输入误带到接回后。
-                        self.player_target = None;
-                        self.pending_cast = None;
-                        self.self_was_busy = false;
-                        self.pending_skill = None;
-                        self.queued_cmds.clear();
-                        self.pending_shift_skill = None;
-                        self.pending_clear_signal = false;
-                        self.pending_stop_signal = false;
+                        self.clear_match_transient_input();
                         self.conn_dropped = false;
                         self.reconnect_attempting = false;
                         self.desync_detected = false; // 已按 host 快照重建 → 清除分歧标记
@@ -3628,7 +3750,7 @@ impl Game {
         ui::set_design_coordinates(&mut canvas, ctx);
 
         // 瞄准指示：从玩家到鼠标画一条线（点目标技能待左键确认），并显示射程截断与施法范围圈。
-        if let Some(skill) = self.pending_skill.or(self.pending_shift_skill) {
+        if let Some((skill, _)) = self.skill_aim.0 {
             if let Some(p) = self.world.players.get(self.self_index() as usize) {
                 let (max_dist, radius) = self.skill_aim_hint(skill);
                 let pfx = p.pos.x.to_num::<f32>() * self.scale + self.offset.x;
@@ -4283,14 +4405,22 @@ impl Game {
             }
         }
 
-        // 多局 meta 覆盖层（学习阶段 / 整场结束）
-        self.draw_meta_overlay(&mut canvas, ctx)?;
-
         #[cfg(feature = "steam")]
         if self.steam_in_lobby {
             self.draw_steam_ready_overlay(&mut canvas, ctx)?;
+            if !self.room_cfg_edit && !self.steam_friend_list {
+                self.draw_room_chat(&mut canvas, ctx)?;
+            }
             self.draw_lobby_overlays(&mut canvas, ctx)?;
+            if !self.steam_servers_online() {
+                self.draw_top_banner(&mut canvas, ctx, i18n::t("已与 Steam 断开，正在等待重连…"))?;
+            }
+            // Keep the arena backdrop, then finish the lobby before drawing match UI.
+            return canvas.finish(ctx);
         }
+
+        // 多局 meta 覆盖层（学习阶段 / 整场结束）
+        self.draw_meta_overlay(&mut canvas, ctx)?;
 
         // 客户端掉线/重连覆盖层
         if self.conn_dropped {
@@ -4521,6 +4651,10 @@ impl Game {
             ui::text_left(&mut canvas, ctx, &hint, 15.0, Color::from_rgb(150, 165, 185), 12.0, sh - 14.0)?;
         }
 
+        #[cfg(feature = "steam")]
+        if self.combat_chat_available() && !self.escape_menu && !self.pause_confirm {
+            self.draw_room_chat(&mut canvas, ctx)?;
+        }
         // 对局内 Esc 菜单（最上层覆盖）。
         if self.escape_menu {
             self.draw_escape_menu(&mut canvas, ctx)?;
@@ -5146,20 +5280,18 @@ impl Game {
 
     /// 对局内 Esc 菜单的输入处理（开关/导航/确认/执行）。
     /// 返回 `true` = 已执行「返回主菜单」或「退出游戏」，调用方应立即 `return Ok(())`。
-    fn escape_menu_update(&mut self, ctx: &mut Context) -> bool {
-        use ggez::input::keyboard::Key;
-        use winit::keyboard::NamedKey;
+    fn escape_menu_update(&mut self, ctx: &mut Context, keys: &MatchMenuKeys) -> bool {
         // 迁移中：Esc = 放弃本局回主菜单（迁移覆盖层提示），不走暂停菜单。
         #[cfg(feature = "steam")]
         if self.steam_migrating {
-            if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Escape)) {
+            if keys.escape {
                 self.leave_match();
                 return true;
             }
             return false;
         }
         // Esc：关闭已打开的菜单；未打开则打开。
-        if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Escape)) {
+        if keys.escape {
             if self.escape_menu {
                 self.escape_menu = false;
                 self.escape_menu_confirm = None;
@@ -5179,10 +5311,10 @@ impl Game {
         let items = escape_menu_items(self.steam_active());
         let n = items.len();
         // 上下选择（移动即取消已挂起的二次确认）。
-        if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::ArrowUp)) {
+        if keys.up {
             self.escape_menu_selection = next_escape_selection(self.escape_menu_selection, -1, n);
             self.escape_menu_confirm = None;
-        } else if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::ArrowDown)) {
+        } else if keys.down {
             self.escape_menu_selection = next_escape_selection(self.escape_menu_selection, 1, n);
             self.escape_menu_confirm = None;
         }
@@ -5199,15 +5331,16 @@ impl Game {
             }
         }
         // 回车确认（含小键盘回车 `\r`）。
-        if act.is_none()
-            && (ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Enter))
-                || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("\r".into())))
-        {
+        if act.is_none() && keys.enter {
             act = Some(self.escape_menu_selection);
         }
         if let Some(i) = act {
             if i >= n {
                 return false;
+            }
+            #[cfg(feature = "steam")]
+            if self.net_diag && self.net_cfg != NetCfgSync::Idle {
+                eprintln!("[steam-pause] shop menu confirm row={i} config={:?}", self.net_cfg);
             }
             self.escape_menu_selection = i;
             match items[i] {
@@ -5220,10 +5353,14 @@ impl Game {
                     #[cfg(feature = "steam")]
                     {
                         let paused = self.steam_paused_now();
+                        let remaining = self.steam_pause_remaining_mine();
+                        if self.net_diag && self.net_cfg != NetCfgSync::Idle {
+                            eprintln!("[steam-pause] shop menu toggle paused={paused} budget={} remaining={remaining}", self.match_cfg.pause_budget);
+                        }
                         if !paused && self.match_cfg.pause_budget == 0 {
                             let now = ctx.time.time_since_start().as_secs_f64();
                             self.pause_toast = (i18n::t("本局已禁用暂停").to_string(), now + 2.5);
-                        } else if !paused && self.steam_pause_remaining_mine() == 0 {
+                        } else if !paused && remaining == 0 {
                             let now = ctx.time.time_since_start().as_secs_f64();
                             self.pause_toast = (i18n::t("暂停次数已用尽").to_string(), now + 2.5);
                         } else {
@@ -5318,21 +5455,25 @@ impl Game {
                     eprintln!("[display] 独占全屏");
                 } else {
                     eprintln!("[display] 独占全屏不可用，回退无边框全屏");
-                    let _ = ctx.gfx.set_fullscreen(FullscreenType::Desktop);
+                    if let Err(error) = ctx.gfx.set_fullscreen(FullscreenType::Desktop) {
+                        eprintln!("[display] 回退无边框全屏失败：{error:?}");
+                    }
                 }
             }
         }
     }
 
-    /// 清空本机在对局中的临时输入残留（打开退出菜单时调用）。
+    /// 清空本机在对局中的临时输入残留（阵亡或打开退出菜单）。
     fn clear_match_transient_input(&mut self) {
+        self.ime_shortcuts = ImeShortcutInput::default();
         self.player_target = None;
+        self.player_target_accepted = false;
         self.pending_cast = None;
-        self.pending_skill = None;
-        self.pending_shift_skill = None;
+        self.skill_aim.cancel();
         self.queued_cmds.clear();
         self.pending_clear_signal = false;
         self.pending_stop_signal = false;
+        self.pending_phoenix_order = false;
         self.self_was_busy = false;
     }
 
@@ -6035,8 +6176,8 @@ impl Game {
                 let transition_note = String::new;
                 let learn_note = if shop_transition {
                     transition_note()
-                } else if self.world.sandbox {
-                    i18n::t("自由配置 · 空格 / 回车 开始").to_string()
+                } else if self.app == AppState::Solo || self.world.sandbox {
+                    i18n::t("自由配置 · 空格 / P 开始").to_string()
                 } else {
                     i18n::tf("剩余 {secs}s", &[("secs", format!("{:.0}", self.meta.learn_remaining.max(0.0)))])
                 };
@@ -7410,12 +7551,14 @@ impl Game {
 
 impl event::EventHandler for Game {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
+        // Preserve real presses even when a release was delivered before this update.
+        let match_menu_keys = std::mem::take(&mut self.match_menu_keys);
         // 帧计数（用于 IME 去重，见 `last_ime_commit_frame`）。每帧递增，含提前返回的分支。
         self.frame = self.frame.wrapping_add(1);
         let dt = ctx.time.delta().as_secs_f64();
 
-        // F10 / 自定义静音键：全机静音开关，任何界面都生效（无需焦点守卫）。
-        if self.mute_just(ctx) {
+        // 文本编辑和改绑期间，按键归当前输入控件。
+        if !self.editing_text() && !self.keybinds_capture && self.mute_just(ctx) {
             let muted = self.local_settings.toggle_mute();
             self.audio.apply(&self.local_settings);
             local_settings::save(&self.local_settings_path, &self.local_settings);
@@ -7469,7 +7612,7 @@ impl event::EventHandler for Game {
             let cancel = ctx
                 .keyboard
                 .is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
-                || Self::char_just(ctx, "q");
+                || self.char_just(ctx, "q");
             if cancel {
                 // 归队特例（真机 2026-10-17）：按 Y 归队会先清掉提示（`steam_rejoin_prompt=None`）并置
                 // `steam_rejoin_target`；若此时 Esc/Q 取消，**必须把提示/会话恢复**——否则提示再也回不来
@@ -7530,7 +7673,7 @@ impl event::EventHandler for Game {
             let dismiss = ctx
                 .keyboard
                 .is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
-                || Self::char_just(ctx, "q")
+                || self.char_just(ctx, "q")
                 || ctx
                     .keyboard
                     .is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(winit::keyboard::NamedKey::Enter));
@@ -7780,24 +7923,33 @@ impl event::EventHandler for Game {
             return Ok(());
         }
 
+        #[cfg(feature = "steam")]
+        let combat_chat_used = self.combat_chat_update(ctx);
+        #[cfg(not(feature = "steam"))]
+        let combat_chat_used = false;
         // 对局内 Esc 菜单（EXIT_MENU_RECONNECT_PLAN.md E1）：本地 UI 覆盖，不暂停多人世界，仅门控本地输入。
+        let escape_menu_was_open = self.escape_menu;
+        #[cfg(feature = "steam")]
+        let pause_modal = self.pause_confirm;
+        #[cfg(not(feature = "steam"))]
+        let pause_modal = false;
         if is_in_match(self.app) {
             // R7：暂停确认框优先于 Esc 菜单消费按键（Esc/再次按暂停键=取消），否则按一次 Esc 会
             // 既取消确认框又打开退出菜单。确认框**不**本帧 return（网络 tick 照常跑）。
             #[cfg(feature = "steam")]
             {
-                let pause_modal = self.pause_confirm;
                 if pause_modal {
-                    self.pause_confirm_update(ctx);
+                    self.pause_confirm_update(ctx, &match_menu_keys);
                 }
                 // 关键：用**帧初**的 `pause_modal` 判定，而非更新后的 `pause_confirm`。
                 // 否则「确认框打开→本帧按 Esc 取消」会把 pause_confirm 置回 false，紧接着同一帧的
                 // escape_menu_update 又用**同一个 Esc** 打开退出菜单（这正是实测到的 bug）。
-                if !pause_modal && self.escape_menu_update(ctx) {
+                if !combat_chat_used && !pause_modal && self.escape_menu_update(ctx, &match_menu_keys) {
                     return Ok(()); // 已「返回主菜单」或「退出游戏」
                 }
                 // 按暂停键弹确认框（未开菜单、非确认框处理帧）；实际发送由 host/client 分支完成。
-                if !pause_modal
+                if !combat_chat_used
+                    && !pause_modal
                     && !self.pause_confirm
                     && self.steam_active()
                     && !self.escape_menu
@@ -7810,7 +7962,7 @@ impl event::EventHandler for Game {
             }
             #[cfg(not(feature = "steam"))]
             {
-                if self.escape_menu_update(ctx) {
+                if self.escape_menu_update(ctx, &match_menu_keys) {
                     return Ok(()); // 已「返回主菜单」或「退出游戏」
                 }
             }
@@ -7874,7 +8026,7 @@ impl event::EventHandler for Game {
                         false
                     }
                 };
-                if !self.escape_menu && !paused {
+                if !self.escape_menu && !escape_menu_was_open && !pause_modal && !paused {
                     self.poll_learning(ctx);
                     self.poll_growth_buy(ctx);
                     self.poll_shop(ctx);
@@ -7906,7 +8058,7 @@ impl event::EventHandler for Game {
                 }
 
                 // 单机试验场（含主菜单入口）：配置阶段**不计时**——想试多久就试多久，
-                // 只用 空格 / 回车 / P 手动开始（首局配置与局间配置同一条路径）。
+                // 空格 / P 手动开始。回车留给学习页和对局菜单的确认。
                 // 此前首局只靠 `pre_game_timer` 兜底自动开、局间还会走 30s 倒计时 → 试验场会自己跑起来。
                 let solo_config = !self.steam_active()
                     && self.net_link.is_none()
@@ -7915,13 +8067,10 @@ impl event::EventHandler for Game {
                     && (self.app == AppState::Solo || self.world.sandbox);
                 if solo_config {
                     use ggez::input::keyboard::Key;
-                    use winit::keyboard::NamedKey;
                     let done = space_just(ctx)
                         || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("p".into()))
-                        || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("P".into()))
-                        || ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Enter))
-                        || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("\r".into()));
-                    if done {
+                        || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("P".into()));
+                    if done && !self.escape_menu && !escape_menu_was_open {
                         eprintln!("[solo] config done -> manual start");
                         if self.meta.is_first_config() {
                             self.meta.finish_first_round_config();
@@ -8014,7 +8163,7 @@ impl event::EventHandler for Game {
                 // 退出对局统一走「对局内 Esc 菜单」（`escape_menu_update`，见 EXIT_MENU_RECONNECT_PLAN.md E1）：
                 // 这里不再直接读 Esc，否则会与菜单同帧冲突、立即退回主菜单。
                 // 每帧轮询输入（技能键 / 鼠标）；菜单打开时 `poll_input` 自行早退。
-                if !self.steam_active() || self.net_cfg == NetCfgSync::Idle {
+                if !combat_chat_used && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle) {
                     self.poll_input(ctx);
                 }
                 self.accumulator = accumulate_tick(self.accumulator, dt);
@@ -8145,7 +8294,7 @@ impl event::EventHandler for Game {
                                 // First-round team assignment uses the finalized participant slots.
                                 if stage_first {
                                     self.stage_world_for_participants(p, STEAM_SEED);
-                                    self.begin_steam_replay(host.next_seq());
+                                    self.begin_steam_replay(&host);
                                 }
                                 assign_steam_shop_teams(&self.meta, &mut all);
                                 host.broadcast_final_cfgs(&all);
@@ -8904,11 +9053,41 @@ impl event::EventHandler for Game {
     /// 作用：区分“按键根本没到本进程（窗口无焦点/多窗口）”与“到了但逻辑没处理”。
     /// ggez 的键盘由 winit 事件分发，**窗口无焦点时不发 KeyboardInput**，直接观察日志即可定位。
     fn key_down_event(&mut self, _ctx: &mut Context, input: ggez::input::keyboard::KeyInput, repeated: bool) -> GameResult {
-        eprintln!("[input] key_down focused logical={:?} repeated={repeated}", input.event.logical_key);
+        #[cfg(feature = "steam")]
+        if self.text_focus() == Some(TextField::Chat) && !self.ime_composing {
+            if let Some(text) = input.event.text.as_deref() {
+                append_text_limited(&mut self.lobby_chat.key_text, text, net_steam::lobby_chat::MAX_TEXT_CHARS);
+            }
+        }
+        let mods = input.mods;
+        if !repeated && !self.editing_text() && !mods.control_key() && !mods.alt_key() && !mods.super_key() {
+            if let Some(binding) = ime_shortcut_binding(&input.event.logical_key, input.event.physical_key) {
+                let combat = self.meta.phase == MatchPhase::Fighting && !self.escape_menu;
+                #[cfg(feature = "steam")]
+                let combat = combat && !self.steam_in_lobby;
+                let stop = if combat {
+                    self.local_settings.bind_key(local_settings::BindAction::Stop)
+                } else {
+                    local_settings::BindKey::Unbound
+                };
+                self.ime_shortcuts.press(binding, input.event.physical_key, stop);
+            }
+        }
+        if self.editing_text() { return Ok(()); }
+        eprintln!("[input] key_down focused logical={:?} physical={:?} repeated={repeated}", input.event.logical_key, input.event.physical_key);
+        Ok(())
+    }
+
+    fn key_up_event(&mut self, _ctx: &mut Context, input: ggez::input::keyboard::KeyInput) -> GameResult {
+        self.ime_shortcuts.release(input.event.physical_key);
         Ok(())
     }
 
     fn focus_event(&mut self, _ctx: &mut Context, gained: bool) -> GameResult {
+        if !gained {
+            self.ime_shortcuts = ImeShortcutInput::default();
+            self.match_menu_keys = MatchMenuKeys::default();
+        }
         eprintln!("[input] window focus gained={gained}");
         Ok(())
     }
@@ -9034,6 +9213,9 @@ impl Game {
     /// 当前文本输入焦点；`None` = 非文本态（字母快捷键生效）。见 `TextField`。
     #[cfg(feature = "steam")]
     fn text_focus(&self) -> Option<TextField> {
+        if (self.steam_in_lobby || self.combat_chat_available()) && self.lobby_chat.draft.is_some() {
+            return Some(TextField::Chat);
+        }
         if self.room_cfg_edit {
             // 设置编辑器打开时：只有正在自定义输入某行才接管文本，否则快捷键（分组/导航）照常。
             return if self.room_cfg_input.is_some() {
@@ -9049,6 +9231,7 @@ impl Game {
     #[cfg(feature = "steam")]
     fn text_buffer_mut(&mut self, f: TextField) -> Option<&mut String> {
         match f {
+            TextField::Chat => self.lobby_chat.draft.as_mut(),
             TextField::CfgCustom => self.room_cfg_input.as_mut(),
         }
     }
@@ -9067,8 +9250,15 @@ impl Game {
                 return;
             }
             let Some(focus) = self.text_focus() else { return };
+            let limit = if focus == TextField::Chat {
+                self.lobby_chat.key_text.clear();
+                if self.net_diag {
+                    eprintln!("[room-chat] ime_commit chars={} bytes={}", clean.chars().count(), clean.len());
+                }
+                net_steam::lobby_chat::MAX_TEXT_CHARS
+            } else { TEXT_FIELD_MAX_CHARS };
             if let Some(buf) = self.text_buffer_mut(focus) {
-                append_text_limited(buf, &clean, TEXT_FIELD_MAX_CHARS);
+                append_text_limited(buf, &clean, limit);
             }
         }
         #[cfg(not(feature = "steam"))]
@@ -9108,6 +9298,11 @@ impl Game {
     /// - `false`（对局结束/干净退出房间）→ 清会话与提示。
     #[cfg_attr(not(feature = "steam"), allow(unused_variables))]
     fn reset_to_main_menu(&mut self, keep_rejoin: bool) {
+        #[cfg(feature = "steam")]
+        {
+            self.lobby_chat = Default::default();
+            self.steam_replay_chat_advertised = false;
+        }
         #[cfg(feature = "steam")]
         self.end_partial_steam_replay("returned to main menu");
         // 主菜单与 Solo 共用同一份训练场世界/配置（金币 9999 / 轮数不终局）。
@@ -9246,13 +9441,7 @@ impl Game {
         self.bot_rngs = Vec::new();
         self.bot_retarget = Vec::new();
         self.bot_cast_wait.clear();
-        self.player_target = None;
-        self.pending_cast = None;
-        self.pending_skill = None;
-        self.queued_cmds.clear();
-        self.pending_shift_skill = None;
-        self.pending_clear_signal = false;
-        self.pending_stop_signal = false;
+        self.clear_match_transient_input();
         self.accumulator = 0.0;
     }
 
@@ -9524,6 +9713,7 @@ impl Game {
         }
         eprintln!("[steam] leave room -> main menu");
         self.steam_lobby_id = None;
+        self.lobby_chat = Default::default();
         self.steam_room_locked = false;
         // H1：退房**不再清除**归队历史（保留历史，可随时再连回）；仅“对局正常结束”标 ended。
         self.reset_to_main_menu(true);
@@ -9670,7 +9860,6 @@ impl Game {
     /// Steam 房间/就绪阶段（每帧）：client 每帧上行「就绪+在场」合包；host poll 收各端、全员就绪倒数计时进配置。
     #[cfg(feature = "steam")]
     fn steam_lobby_update(&mut self, ctx: &Context, dt: f64, waiting_during_match: bool) -> GameResult {
-        use ggez::input::keyboard::Key;
         use ggez::input::mouse::MouseButton;
         // 孤岛检测：自认在大厅里，但 Steam 成员表已无自己（被移出，如断网超时被踢）→ 回主菜单（保留会话）。
         // 每 ~0.5s 查一次，连续 4 次（~2s）才判定，避免建房/瞬断的假阳性。
@@ -9710,11 +9899,11 @@ impl Game {
         // 「邀请好友」面板展开时由面板优先吃键（I/Q 收起、↑↓ 选择、回车 邀请、A 开 Steam 邀请窗口、R 刷新）。
         // 面板是**非模态**的：下面房间的网络逻辑（上行/广播/倒计时）照常每帧跑，
         // 否则 host 打开面板挑人时 client 会因收不到 host 心跳而判定「host 已离开」自动退房。
+        let chat_used = self.room_chat_update(ctx, None);
         let panel_open = self.steam_friend_list;
         // I：展开/收起「邀请好友」面板（展开时拉一次好友列表）。
-        let i_pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("i".into()))
-            || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("I".into()));
-        if i_pressed && !panel_open && !self.room_cfg_edit {
+        let i_pressed = self.char_just(ctx, "i");
+        if !chat_used && i_pressed && !panel_open && !self.room_cfg_edit {
             self.steam_friend_list = true;
             self.steam_friend_hint = String::new();
             self.steam_refresh_friends();
@@ -9726,12 +9915,10 @@ impl Game {
             self.steam_friend_list_update(ctx);
         }
         // 房间阶段只用 [U] 就绪/取消就绪；不再用 o/空格（避免 o 多重语义、避免与“配置确认”混淆）。
-        let ready_pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("u".into()))
-            || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("U".into()));
+        let ready_pressed = self.char_just(ctx, "u");
         // Q：退出房间（leave_lobby + 回主菜单）。面板展开时 Q 只收起面板（由面板处理），避免误退出。
-        let q_pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("q".into()))
-            || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("Q".into()));
-        if q_pressed && !panel_open && !self.room_cfg_edit {
+        let q_pressed = self.char_just(ctx, "q");
+        if !chat_used && q_pressed && !panel_open && !self.room_cfg_edit {
             self.steam_leave_room();
             self.accumulator = 0.0;
             return Ok(());
@@ -9747,8 +9934,8 @@ impl Game {
         if self.steam_host_ls.is_some()
             && !self.room_cfg_edit
             && !panel_open
-            && (ctx.keyboard.is_logical_key_just_pressed(&Key::Character("l".into()))
-                || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("L".into())))
+            && !chat_used
+            && self.char_just(ctx, "l")
         {
             if let Some(lid) = self.steam_lobby_id {
                 if let Some(ls) = self.steam_host_ls.as_ref() {
@@ -9770,12 +9957,10 @@ impl Game {
                 let badge_rect = graphics::Rect::new(sw / 2.0 - 260.0, sh * 0.075 - 10.0, 520.0, 32.0);
                 badge_rect.contains(ui::mouse_design(ctx))
             };
-        let o_pressed = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("o".into()))
-            || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("O".into()))
-            || badge_clicked;
+        let o_pressed = badge_clicked || self.char_just(ctx, "o");
         // 房主可改、客户端可看（只读）——只要能确定在当前房间里就允许打开。
         // 好友面板展开时不响应（面板优先吃键；见 ROOM_UI_REVIEW.md P7）。
-        if o_pressed && !panel_open && (self.steam_host_ls.is_some() || self.steam_cli_ls.is_some()) {
+        if !chat_used && o_pressed && !panel_open && (self.steam_host_ls.is_some() || self.steam_cli_ls.is_some()) {
             self.room_cfg_edit = !self.room_cfg_edit;
             self.room_cfg_hint.clear();
             if self.room_cfg_edit {
@@ -9857,7 +10042,7 @@ impl Game {
             }
         }
 
-        if ready_pressed && !locked && !panel_open && !self.room_cfg_edit {
+        if !chat_used && ready_pressed && !locked && !panel_open && !self.room_cfg_edit {
             self.steam_local_ready = !self.steam_local_ready;
             if !self.steam_local_ready {
                 // 本端取消就绪：立即重置本地倒计时（不依赖 host 快照回传，避免“取消后重准备不重新数 5 秒”）。
@@ -9865,11 +10050,11 @@ impl Game {
                 self.steam_countdown = 0.0;
             }
             eprintln!("[steam-lobby] local ready = {}", self.steam_local_ready);
-        } else if ready_pressed && locked {
+        } else if !chat_used && ready_pressed && locked {
             eprintln!("[steam-lobby] ignoring ready-cancel during locked countdown");
         }
         // 鼠标点击主操作按钮：等效键盘 U（就绪/取消）或房主回车（开始倒计时）。
-        if !panel_open {
+        if !chat_used && !panel_open {
             let (sw, sh) = ui::view_size(ctx);
             let cx = sw / 2.0;
             let (_, rnote) = self.steam_current_room_info();
@@ -9984,7 +10169,7 @@ impl Game {
             // 给其他人一个可见的缓冲，期间任何人按 U 取消就绪都会撤销这次倒计时；
             // 归零后与满员路径共用同一段「set_participants + broadcast_start_config」。
             // 面板展开时回车归面板（邀请好友），这里让位，避免“想邀请却开局”。
-            if underfull_ready && !panel_open && !self.steam_manual_countdown {
+            if underfull_ready && !chat_used && !panel_open && !self.room_cfg_edit && !self.steam_manual_countdown {
                 use winit::keyboard::NamedKey;
                 let enter = ctx.keyboard.is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(NamedKey::Enter))
                     || ctx.keyboard.is_logical_key_just_pressed(&ggez::input::keyboard::Key::Character("\r".into()));
@@ -10066,6 +10251,7 @@ impl Game {
             self.steam_refresh_roster();
         }
         if entered_config {
+            self.lobby_chat = Default::default();
             // 早加入者的 world/profiles 是**进房时**按当时大厅人数建的（可能少于现在）；而槽位/索引按**当前**
             // 大厅算 ⇒ `self_index()` 可能超出 profiles 范围 → 学习界面查不到本机档案而“空白”。
             // 进首局配置时按当前成员数重建（配置同步时还会按真实参与集再建一次），保证索引覆盖。
@@ -10818,6 +11004,7 @@ impl Game {
         };
         // R5c：本次进房是否为「归队」（从主菜单「重新加入上一局」发起）。
         let rejoin = self.steam_rejoin_target.take();
+        self.steam_replay_chat_advertised = false;
         let seed = 20260812u64;
         let res = (|| -> std::io::Result<()> {
             let mut sess = self
@@ -10844,6 +11031,13 @@ impl Game {
                     self.match_cfg.game_mode = self.match_mode;
                     self.match_cfg.base_regen = self.match_regen;
                     sess.host_set_cfg(&self.match_cfg.to_meta_string())?;
+                    if self.replay_chat_recording_enabled() {
+                        self.steam_replay_chat_advertised = sess.transport.matchmaking()
+                            .set_lobby_data(lobby, replay::CHAT_CAPTURE_LOBBY_KEY, "1");
+                        if !self.steam_replay_chat_advertised {
+                            eprintln!("[replay-chat] lobby notification failed; capture disabled");
+                        }
+                    }
                     sess.prepare_transport()?;
                     self.steam_my_index = sess.my_slot();
                     self.steam_my_id = sess.transport.steam_id();
@@ -11226,13 +11420,10 @@ impl Game {
 
     /// R7：暂停确认框的按键处理（Esc/再次按暂停键=取消，回车/=确认）；确认后置 `pause_pending`。
     #[cfg(feature = "steam")]
-    fn pause_confirm_update(&mut self, ctx: &Context) {
-        use ggez::input::keyboard::Key;
-        use winit::keyboard::NamedKey;
-        let esc = ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Escape));
+    fn pause_confirm_update(&mut self, ctx: &Context, menu_keys: &MatchMenuKeys) {
         let pause_key = self.bind_just(ctx, local_settings::BindAction::Pause);
-        let confirm = keys::confirm_just(ctx);
-        match resolve_pause_confirm_key(esc, pause_key, confirm) {
+        let confirm = menu_keys.enter || keys::confirm_just(ctx);
+        match resolve_pause_confirm_key(menu_keys.escape, pause_key, confirm) {
             PauseConfirmKey::Cancel => self.pause_confirm = false,
             PauseConfirmKey::Confirm => {
                 self.pause_confirm = false;
@@ -11411,6 +11602,10 @@ impl Game {
 
     /// 调整设置行并应用/保存。`wrap` = 满则回 0（点击/回车）；否则夹到 0..1（方向键）。
     fn settings_adjust(&mut self, row: usize, delta: i32, wrap: bool) {
+        let Some((row_kind, _)) = SETTINGS_ROWS.get(row).copied() else { return };
+        if row_kind.is_action() && !wrap {
+            return;
+        }
         // demo 构建：创意工坊相关行**保留可见但不可用**（比隐藏行简单，且玩家知道“买了正式版能用”）。
         // 行结构（`SETTINGS_ROWS` 定长数组 + 行号被 layout/键位索引引用）不动，只在这里早退。
         if let Some(r) = SETTINGS_ROWS.get(row).map(|r| r.0) {
@@ -11429,14 +11624,19 @@ impl Game {
                 return;
             }
         }
+        let previous_cloud_preferences = (
+            self.local_settings.cam_pan_speed,
+            self.local_settings.edge_scroll,
+            self.local_settings.rejoin_window,
+        );
         match SETTINGS_ROWS.get(row).map(|r| r.0) {
             Some(SetRow::Mute) => {
                 self.local_settings.toggle_mute();
             }
             Some(SetRow::Lang) => {
-                // 语言行：点击/回车/方向键均循环切到下一选项（顺序：自动 → 简体中文 → English）。
+                // 左右键按方向切换，点击和回车前进一档。
                 // 玩家主动选择 = 清除 `--lang` 覆盖并持久化。
-                let next = self.lang_pref().next();
+                let next = self.lang_pref().cycle(delta);
                 self.lang_override = None;
                 self.local_settings.lang = next;
                 i18n::set_lang(next.resolve(self.steam_lang));
@@ -11509,7 +11709,6 @@ impl Game {
                 let step = if wrap { 0.25 } else { delta as f32 * 0.25 };
                 self.local_settings.cam_pan_speed =
                     local_settings::clamp_cam_pan_speed(self.local_settings.cam_pan_speed + step);
-                self.upload_cloud_settings(); // 跨机偏好 → 入云
             }
             Some(SetRow::Resolution) => {
                 // 分辨率：循环切档（含自适应）；下一帧按需应用窗口尺寸。
@@ -11518,24 +11717,28 @@ impl Game {
                     self.settings_flash(i18n::t("全屏时分辨率跟随显示器").to_string());
                 } else {
                     self.local_settings.window_resolution =
-                        self.local_settings.window_resolution.next();
+                        self.local_settings.window_resolution.cycle(delta);
                     self.pending_display_apply = true;
                 }
             }
             Some(SetRow::Fullscreen) => {
                 // 全屏模式：循环切档（窗口化/无边框/独占）；下一帧应用。
-                self.local_settings.fullscreen = self.local_settings.fullscreen.next();
+                self.local_settings.fullscreen = self.local_settings.fullscreen.cycle(delta);
                 self.pending_display_apply = true;
             }
             Some(SetRow::EdgeScroll) => {
                 // 边缘滚屏开关（玩家自选；窗口化/全屏通用）。
                 self.local_settings.edge_scroll = !self.local_settings.edge_scroll;
-                self.upload_cloud_settings(); // 跨机偏好 → 入云
             }
             Some(SetRow::RejoinWindow) => {
                 // 归队会话时长：循环切档（2h/12h/24h/不限）。
-                self.local_settings.rejoin_window = self.local_settings.rejoin_window.next();
-                self.upload_cloud_settings(); // 跨机偏好 → 入云
+                self.local_settings.rejoin_window = self.local_settings.rejoin_window.cycle(delta);
+            }
+            Some(SetRow::RecordReplay) => {
+                self.local_settings.set_record_replay(!self.local_settings.record_replay);
+            }
+            Some(SetRow::RecordReplayChat) => {
+                self.local_settings.set_record_replay_chat(!self.local_settings.record_replay_chat);
             }
             Some(SetRow::Keybinds) => {
                 self.keybinds_open = true;
@@ -11579,6 +11782,8 @@ impl Game {
                     | SetRow::Fullscreen
                     | SetRow::EdgeScroll
                     | SetRow::RejoinWindow
+                    | SetRow::RecordReplay
+                    | SetRow::RecordReplayChat
                     | SetRow::SfxPack
                     | SetRow::MusicPack
                     | SetRow::IconPack
@@ -11612,6 +11817,8 @@ impl Game {
                     | SetRow::Fullscreen
                     | SetRow::EdgeScroll
                     | SetRow::RejoinWindow
+                    | SetRow::RecordReplay
+                    | SetRow::RecordReplayChat
                     | SetRow::SfxPack
                     | SetRow::MusicPack
                     | SetRow::IconPack
@@ -11632,8 +11839,21 @@ impl Game {
             }
             None => {}
         }
+        if row_kind.is_action() {
+            self.audio.play(audio::AudioCue::UiConfirm);
+            return;
+        }
         self.audio.apply(&self.local_settings);
-        local_settings::save(&self.local_settings_path, &self.local_settings);
+        let cloud_preferences = (
+            self.local_settings.cam_pan_speed,
+            self.local_settings.edge_scroll,
+            self.local_settings.rejoin_window,
+        );
+        if cloud_preferences != previous_cloud_preferences {
+            self.save_cloud_settings();
+        } else {
+            local_settings::save(&self.local_settings_path, &self.local_settings);
+        }
         self.audio.play(audio::AudioCue::UiConfirm);
     }
 
@@ -11715,8 +11935,12 @@ impl Game {
         }
     }
 
-    /// 选中包的详情文本（作者 / 覆盖多少音效 / 含哪些 BGM 场景）；非包行返回 `None`。
-    fn pack_detail_text(&self) -> Option<String> {
+    fn settings_detail_text(&self) -> Option<String> {
+        match SETTINGS_ROWS.get(self.settings_row).map(|row| row.0) {
+            Some(SetRow::RecordReplay) => return Some(i18n::t("作为 Steam 自由混战房主时保存录像").to_owned()),
+            Some(SetRow::RecordReplayChat) => return Some(i18n::t("同时开启录像；开打前提示参赛者").to_owned()),
+            _ => {}
+        }
         let pack = self.selected_pack()?;
         let stems: Vec<&str> = audio::AudioCue::ALL
             .iter()
@@ -11861,7 +12085,7 @@ impl Game {
     fn bind_just(&self, ctx: &Context, a: local_settings::BindAction) -> bool {
         use ggez::input::keyboard::Key;
         match self.local_settings.bind_key(a) {
-            local_settings::BindKey::Char(c) => Self::char_just(ctx, &c.to_string()),
+            local_settings::BindKey::Char(c) => self.char_just(ctx, &c.to_string()),
             local_settings::BindKey::Named(n) => {
                 ctx.keyboard.is_logical_key_just_pressed(&Key::Named(named_key(n)))
             }
@@ -11939,29 +12163,37 @@ impl Game {
     fn import_keybinds(&mut self) -> Result<usize, String> {
         let path = self.keybinds_export_path();
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let parsed = local_settings::parse(&text);
-        let before: Vec<local_settings::BindKey> = local_settings::BIND_ACTIONS
-            .iter()
-            .map(|a| self.local_settings.bind_key(*a))
-            .collect();
-        self.local_settings.skill_keys = parsed.skill_keys;
-        self.local_settings.key_stop = parsed.key_stop;
-        self.local_settings.key_cam_center = parsed.key_cam_center;
-        self.local_settings.key_cam_self = parsed.key_cam_self;
-        self.local_settings.key_cam_follow = parsed.key_cam_follow;
-        self.local_settings.key_buy = parsed.key_buy;
-        self.local_settings.key_sell = parsed.key_sell;
-        self.local_settings.key_mute = parsed.key_mute;
-        self.local_settings.key_form_switch = parsed.key_form_switch;
-        self.local_settings.key_shop_cat = parsed.key_shop_cat;
-        local_settings::save(&self.local_settings_path, &self.local_settings);
-        self.upload_cloud_settings();
+        let mut candidate = self.local_settings.clone();
+        if candidate.apply_keybinds(&text) == 0 {
+            return Err(i18n::t("文件中没有有效键位").to_owned());
+        }
+        if let Some((action, other)) = candidate.new_bind_conflict(&self.local_settings) {
+            return Err(Self::keybind_import_conflict(&candidate, action, other));
+        }
         let changed = local_settings::BIND_ACTIONS
             .iter()
-            .zip(before)
-            .filter(|(a, old)| self.local_settings.bind_key(**a) != *old)
+            .filter(|&&a| candidate.bind_key(a) != self.local_settings.bind_key(a))
             .count();
+        if changed > 0 {
+            self.local_settings = candidate;
+            self.save_cloud_settings();
+        }
         Ok(changed)
+    }
+
+    fn keybind_import_conflict(
+        candidate: &local_settings::LocalSettings,
+        action: local_settings::BindAction,
+        other: local_settings::BindAction,
+    ) -> String {
+        i18n::tf(
+            "{first}与{second}都绑定了 {key}",
+            &[
+                ("first", Self::bind_action_label(action)),
+                ("second", Self::bind_action_label(other)),
+                ("key", candidate.bind_key(action).label()),
+            ],
+        )
     }
 
     /// 云同步文件名：键位 + 相机平移速度 + 边缘滚屏等**跨机偏好**
@@ -11978,11 +12210,11 @@ impl Game {
             .local_settings
             .skill_keys
             .iter()
-            .map(|c| c.to_string())
+            .map(|&c| local_settings::BindKey::Char(c).code())
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "skill_keys={keys}\nkey_stop={}\nkey_cam_center={}\nkey_cam_self={}\nkey_cam_follow={}\nkey_buy={}\nkey_sell={}\nkey_mute={}\nkey_form_switch={}\nkey_shop_cat={}\n",
+            "skill_keys={keys}\nkey_stop={}\nkey_cam_center={}\nkey_cam_self={}\nkey_cam_follow={}\nkey_buy={}\nkey_sell={}\nkey_mute={}\nkey_pause={}\nkey_form_switch={}\nkey_shop_cat={}\n",
             self.local_settings.key_stop.code(),
             self.local_settings.key_cam_center.code(),
             self.local_settings.key_cam_self.code(),
@@ -11990,6 +12222,7 @@ impl Game {
             self.local_settings.key_buy.code(),
             self.local_settings.key_sell.code(),
             self.local_settings.key_mute.code(),
+            self.local_settings.key_pause.code(),
             self.local_settings.key_form_switch.code(),
             self.local_settings.key_shop_cat.iter().map(|k| k.code()).collect::<Vec<_>>().join(",")
         )
@@ -12007,8 +12240,10 @@ impl Game {
         )
     }
 
-    /// 上传云同步设置（Steam 构建且云可用时）。
-    fn upload_cloud_settings(&self) {
+    /// 保存跨机偏好和独立时间戳，有 Steam Cloud 时再上传。
+    fn save_cloud_settings(&mut self) {
+        self.local_settings.mark_cloud_preferences_changed();
+        local_settings::save(&self.local_settings_path, &self.local_settings);
         #[cfg(feature = "steam")]
         if let Some(t) = self.steam_transport() {
             if t.cloud_enabled() {
@@ -12043,40 +12278,35 @@ impl Game {
             let _ = t.cloud_write(Self::SETTINGS_CLOUD_FILE, &payload);
             return;
         }
-        let local_ts = std::fs::metadata(&self.local_settings_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let text = if cloud_ts > local_ts { t.cloud_read(file) } else { None };
+        let local_ts = self.local_settings.cloud_preferences_updated_at;
+        let text = if cloud_ts > local_ts {
+            let Some(text) = t.cloud_read(file) else {
+                eprintln!("[cloud] could not read settings (file={file})");
+                return;
+            };
+            Some(text)
+        } else {
+            None
+        };
         // 至此不再借用 `t`（`cloud_read` 返回拥有所有权的 `String`），以下可安全改 `self`。
         if let Some(text) = text {
-            {
-                let parsed = local_settings::parse(&text);
-                self.local_settings.skill_keys = parsed.skill_keys;
-                self.local_settings.key_stop = parsed.key_stop;
-                self.local_settings.key_cam_center = parsed.key_cam_center;
-                self.local_settings.key_cam_self = parsed.key_cam_self;
-                self.local_settings.key_cam_follow = parsed.key_cam_follow;
-                self.local_settings.key_buy = parsed.key_buy;
-                self.local_settings.key_sell = parsed.key_sell;
-                self.local_settings.key_mute = parsed.key_mute;
-                self.local_settings.key_form_switch = parsed.key_form_switch;
-                self.local_settings.key_shop_cat = parsed.key_shop_cat;
-                // 旧档只含键位：仅当载荷带对应字段时才覆盖本机偏好，避免被默认值冲掉。
-                if text.contains("cam_pan_speed=") {
-                    self.local_settings.cam_pan_speed = parsed.cam_pan_speed;
-                    self.local_settings.edge_scroll = parsed.edge_scroll;
-                }
-                if text.contains("rejoin_window=") {
-                    self.local_settings.rejoin_window = parsed.rejoin_window;
-                }
-                local_settings::save(&self.local_settings_path, &self.local_settings);
-                eprintln!(
-                    "[cloud] applied cloud settings (file={file}, cloud={cloud_ts} > local={local_ts})"
-                );
+            let mut candidate = self.local_settings.clone();
+            if !candidate.apply_cloud_preferences(&text) {
+                eprintln!("[cloud] cloud settings contained no valid preferences");
+                return;
             }
+            if let Some((action, other)) = candidate.new_bind_conflict(&self.local_settings) {
+                let error = Self::keybind_import_conflict(&candidate, action, other);
+                eprintln!("[cloud] rejected conflicting settings (file={file}): {error}");
+                if self.app == AppState::MainMenu {
+                    self.menu_hint = i18n::tf("云端设置未应用：{err}", &[("err", error)]);
+                }
+                return;
+            }
+            candidate.cloud_preferences_updated_at = cloud_ts;
+            self.local_settings = candidate;
+            local_settings::save(&self.local_settings_path, &self.local_settings);
+            eprintln!("[cloud] applied cloud settings (file={file}, cloud={cloud_ts} > local={local_ts})");
         }
         // 迁移：读取旧档后把当前状态写回新档名，下次直接用新档。
         if legacy {
@@ -12356,7 +12586,11 @@ impl Game {
     }
 
     /// 设置行的值文本（音量百分比 / 静音开关 / 语言名 / 音频包名）。
-    fn settings_value_text(&self, row: usize) -> String {
+    fn settings_value_text(
+        &self,
+        row: usize,
+        actual_fullscreen: local_settings::FullscreenPref,
+    ) -> String {
         // demo 构建：创意工坊相关行的值列直接标“demo 不支持”（行仍可见，点击会给出提示）。
         if !appid::workshop_enabled() {
             if let Some(r) = SETTINGS_ROWS.get(row).map(|r| r.0) {
@@ -12442,12 +12676,7 @@ impl Game {
                     }
                 }
             }
-            Some(SetRow::Fullscreen) => i18n::t(match self.local_settings.fullscreen {
-                local_settings::FullscreenPref::Windowed => "窗口化",
-                local_settings::FullscreenPref::Borderless => "无边框全屏",
-                local_settings::FullscreenPref::Exclusive => "独占全屏",
-            })
-            .to_string(),
+            Some(SetRow::Fullscreen) => actual_fullscreen.menu_value(self.local_settings.fullscreen),
             Some(SetRow::EdgeScroll) => {
                 if self.local_settings.edge_scroll {
                     i18n::t("开").to_string()
@@ -12462,6 +12691,15 @@ impl Game {
                 local_settings::RejoinWindow::Unlimited => "不限",
             })
             .to_string(),
+            Some(SetRow::RecordReplay) | Some(SetRow::RecordReplayChat) => {
+                let chat_row = SETTINGS_ROWS[row].0 == SetRow::RecordReplayChat;
+                #[cfg(feature = "steam")]
+                if if chat_row { replay::chat_capture_enabled() } else { replay::capture_enabled() } {
+                    return i18n::t("开（启动参数）").to_owned();
+                }
+                let enabled = if chat_row { self.local_settings.record_replay_chat } else { self.local_settings.record_replay };
+                i18n::t(if enabled { "开" } else { "关" }).to_owned()
+            }
             Some(SetRow::Keybinds) => {
                 let n = self.local_settings.non_default_binds();
                 if n == 0 {
@@ -12530,7 +12768,7 @@ impl Game {
         use ggez::input::keyboard::Key;
         use winit::keyboard::NamedKey;
         let pressed = |nm: NamedKey| ctx.keyboard.is_logical_key_just_pressed(&Key::Named(nm));
-        if Self::char_just(ctx, "q") || pressed(NamedKey::Escape) {
+        if self.char_just(ctx, "q") || pressed(NamedKey::Escape) {
             self.workshop_open = false;
             self.audio.play(audio::AudioCue::UiCancel);
             return;
@@ -12544,11 +12782,11 @@ impl Game {
             self.workshop_sel = (self.workshop_sel + n - 1) % n;
             self.audio.play(audio::AudioCue::UiMove);
         }
-        if Self::char_just(ctx, "o") {
+        if self.char_just(ctx, "o") {
             self.open_workshop();
             return;
         }
-        if Self::char_just(ctx, "r") {
+        if self.char_just(ctx, "r") {
             #[cfg(feature = "steam")]
             {
                 self.refresh_workshop_items();
@@ -12620,20 +12858,20 @@ impl Game {
     }
 
     /// 捕获“刚按下的可绑定字符”（字母/数字/几个符号），无则 `None`。
-    fn capture_char(ctx: &Context) -> Option<char> {
+    fn capture_char(&self, ctx: &Context) -> Option<char> {
         const CHARS: &str = "abcdefghijklmnopqrstuvwxyz0123456789=-[];',./";
-        CHARS.chars().find(|c| Self::char_just(ctx, &c.to_string()))
+        CHARS.chars().find(|c| self.char_just(ctx, &c.to_string()))
     }
 
     /// 捕获“刚按下的可绑定绑定值”（命名键优先，避免空格被当成字符），无则 `None`。
-    fn capture_key(ctx: &Context) -> Option<local_settings::BindKey> {
+    fn capture_key(&self, ctx: &Context) -> Option<local_settings::BindKey> {
         use ggez::input::keyboard::Key;
         for n in local_settings::NamedBind::ALL {
             if ctx.keyboard.is_logical_key_just_pressed(&Key::Named(named_key(n))) {
                 return Some(local_settings::BindKey::Named(n));
             }
         }
-        Self::capture_char(ctx).map(local_settings::BindKey::Char)
+        self.capture_char(ctx).map(local_settings::BindKey::Char)
     }
 
     /// 可绑动作的显示名（左列）。
@@ -12679,7 +12917,7 @@ impl Game {
                 self.keybinds_msg = i18n::t("已取消").to_string();
                 return;
             }
-            if let Some(k) = Self::capture_key(ctx) {
+            if let Some(k) = self.capture_key(ctx) {
                 let action = local_settings::BIND_ACTIONS[self.keybinds_sel];
                 if !local_settings::LocalSettings::accepts(action, k) {
                     self.keybinds_msg = if action.char_only() {
@@ -12692,7 +12930,6 @@ impl Game {
                     self.keybinds_msg = i18n::tf("冲突：已被 {name} 占用", &[("name", name)]);
                 } else {
                     self.local_settings.set_bind(action, k);
-                    local_settings::save(&self.local_settings_path, &self.local_settings);
                     let name = Self::bind_action_label(action);
                     let mut msg = i18n::tf(
                         "已改：{name} → {key}",
@@ -12712,12 +12949,12 @@ impl Game {
                     }
                     self.keybinds_msg = msg;
                     self.keybinds_capture = false;
-                    self.upload_cloud_settings();
+                    self.save_cloud_settings();
                 }
             }
             return;
         }
-        if Self::char_just(ctx, "q") || pressed(NamedKey::Escape) {
+        if self.char_just(ctx, "q") || pressed(NamedKey::Escape) {
             self.keybinds_open = false;
             self.keybinds_msg.clear();
             self.audio.play(audio::AudioCue::UiCancel);
@@ -12773,16 +13010,15 @@ impl Game {
             self.keybinds_sel = (self.keybinds_sel + n - 1) % n;
             self.audio.play(audio::AudioCue::UiMove);
         }
-        if Self::char_just(ctx, "r") {
+        if self.char_just(ctx, "r") {
             self.local_settings.reset_binds();
-            local_settings::save(&self.local_settings_path, &self.local_settings);
             self.keybinds_msg = i18n::t("已恢复默认").to_string();
-            self.upload_cloud_settings();
+            self.save_cloud_settings();
             self.audio.play(audio::AudioCue::UiConfirm);
             return;
         }
         // E：导出键位到文件（便于备份/分享）；I：从该文件导入。
-        if Self::char_just(ctx, "e") {
+        if self.char_just(ctx, "e") {
             self.keybinds_msg = match self.export_keybinds() {
                 Ok(p) => i18n::tf("已导出键位：{path}", &[("path", p.display().to_string())]),
                 Err(e) => i18n::tf("导出失败：{err}", &[("err", e)]),
@@ -12790,10 +13026,13 @@ impl Game {
             self.audio.play(audio::AudioCue::UiConfirm);
             return;
         }
-        if Self::char_just(ctx, "i") {
+        if self.char_just(ctx, "i") {
             self.keybinds_msg = match self.import_keybinds() {
                 Ok(n) => i18n::tf("已导入键位（{n} 项已变）", &[("n", n.to_string())]),
-                Err(e) => i18n::tf("导入失败：{err}", &[("err", e)]),
+                Err(e) => {
+                    eprintln!("[keybinds] import failed: {e}");
+                    i18n::tf("导入失败：{err}", &[("err", e)])
+                }
             };
             self.audio.play(audio::AudioCue::UiConfirm);
             return;
@@ -12818,10 +13057,9 @@ impl Game {
         } else {
             self.local_settings
                 .set_bind(action, local_settings::BindKey::Unbound);
-            local_settings::save(&self.local_settings_path, &self.local_settings);
             let name = Self::bind_action_label(action);
             self.keybinds_msg = i18n::tf("已解除绑定：{name}", &[("name", name)]);
-            self.upload_cloud_settings();
+            self.save_cloud_settings();
         }
         self.audio.play(audio::AudioCue::UiConfirm);
     }
@@ -12936,8 +13174,8 @@ impl Game {
         let mouse = ui::mouse_design(ctx);
         self.settings_hitboxes.clear();
 
-        ui::text_center(&mut canvas, ctx, i18n::t("设置（本机）"), 34.0, ui::theme::accent(), cx, sh * 0.13)?;
-        ui::text_center(&mut canvas, ctx, i18n::t("音量与静音仅影响本机，不影响联机"), 17.0, ui::theme::text_dim(), cx, sh * 0.13 + 32.0)?;
+        ui::text_center(&mut canvas, ctx, i18n::t("设置（本机）"), 34.0, ui::theme::accent(), cx, sh * 0.035)?;
+        ui::text_center(&mut canvas, ctx, i18n::t("音量与静音仅影响本机，不影响联机"), 17.0, ui::theme::text_dim(), cx, sh * 0.035 + 34.0)?;
 
         let panel = layout::centered_panel(sw, sh, 0.66, 0.80);
         let (px, py, pw, ph) = (panel.x, panel.y, panel.w, panel.h);
@@ -12947,6 +13185,11 @@ impl Game {
         let (win_start, win_end) =
             ui::scroll_window(SETTINGS_ROWS.len(), SETTINGS_VISIBLE, self.settings_scroll);
         let vis = win_end - win_start;
+        let actual_fullscreen = match ctx.gfx.window().fullscreen() {
+            Some(winit::window::Fullscreen::Exclusive(_)) => local_settings::FullscreenPref::Exclusive,
+            Some(winit::window::Fullscreen::Borderless(_)) => local_settings::FullscreenPref::Borderless,
+            None => local_settings::FullscreenPref::Windowed,
+        };
         for (i, item) in SETTINGS_ROWS.iter().enumerate().take(win_end).skip(win_start) {
             let (kind, label) = *item;
             let r = layout::row_in(content, i - win_start, vis);
@@ -12968,7 +13211,7 @@ impl Game {
                 let fg = Mesh::new_rectangle(&ctx.gfx, DrawMode::fill(), fill, ui::theme::ok())?;
                 canvas.draw(&fg, graphics::DrawParam::new());
             }
-            ui::text_right(&mut canvas, ctx, &self.settings_value_text(i), ui::theme::BODY, col, r.x + r.w - 14.0, r.y + 8.0)?;
+            ui::text_right(&mut canvas, ctx, &self.settings_value_text(i, actual_fullscreen), ui::theme::BODY, col, r.x + r.w - 14.0, r.y + 8.0)?;
             self.settings_hitboxes.push((r, SettingsAction::Row(i)));
         }
         // 滚动条（仅超一屏时）：右缘细轨 + 按偏移定位的滑块。
@@ -13005,7 +13248,7 @@ impl Game {
                 cx, py + ph - 22.0,
             )?;
         } else {
-            match self.pack_detail_text() {
+            match self.settings_detail_text() {
                 Some(detail) => {
                     ui::text_center(
                         &mut canvas, ctx, &detail, ui::theme::SMALL, ui::theme::text_dim(),
@@ -13015,7 +13258,11 @@ impl Game {
                 None => {
                     ui::text_center(
                         &mut canvas, ctx,
-                        i18n::t("↑/↓ 选择 · ←/→ 调值 · 回车/点击 调整 · Esc/Q 返回"),
+                        i18n::t(if SETTINGS_ROWS[self.settings_row].0.is_action() {
+                            "↑/↓ 选择 · 回车/点击 执行 · Esc/Q 返回"
+                        } else {
+                            "↑/↓ 选择 · ←/→ 调值 · 回车/点击 调整 · Esc/Q 返回"
+                        }),
                         ui::theme::SMALL, ui::theme::text_dim(), cx, py + ph - 22.0,
                     )?;
                 }
@@ -13080,11 +13327,7 @@ impl Game {
         apply_training_settings(&mut self.world, &self.local_settings);
         self.reseed_presentation();
         self.accumulator = 0.0;
-        self.player_target = None;
-        self.pending_cast = None;
-        self.pending_skill = None;
-        self.pending_shift_skill = None;
-        self.queued_cmds.clear();
+        self.clear_match_transient_input();
         self.bot_targets.clear();
         self.bot_rngs.clear();
         self.bot_retarget.clear();
@@ -13160,7 +13403,7 @@ impl Game {
                 }
             }
         }
-        if back || Self::char_just(ctx, "q") || pressed(NamedKey::Escape) {
+        if back || self.char_just(ctx, "q") || pressed(NamedKey::Escape) {
             self.training_open = false;
             self.audio.play(audio::AudioCue::UiCancel);
             return;
@@ -14142,6 +14385,12 @@ struct ShopRow {
     desc: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShopTrade {
+    Buy,
+    Sell,
+}
+
 impl ShopRow {
     /// 用于「选中」判定的代表 id（优先可购买目标，否则已持有物）。
     fn select_id(&self) -> Option<game_core::item::ItemId> {
@@ -14378,6 +14627,15 @@ impl winit::application::ApplicationHandler for GameApp {
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 // 拼音组合中：非空 = 正在预编辑。期间屏蔽手工 ASCII 插入（见 `ime_composing`）。
+                #[cfg(feature = "steam")]
+                if self.game.text_focus() == Some(TextField::Chat)
+                    && (self.game.ime_composing || !text.is_empty())
+                {
+                    self.game.lobby_chat.ime_activity = true;
+                    if self.game.net_diag && !self.game.ime_composing && !text.is_empty() {
+                        eprintln!("[room-chat] ime_preedit_started");
+                    }
+                }
                 self.game.ime_composing = !text.is_empty();
             }
             WindowEvent::Ime(Ime::Enabled) | WindowEvent::Ime(Ime::Disabled) => {
@@ -14406,7 +14664,12 @@ impl winit::application::ApplicationHandler for GameApp {
             WindowEvent::Focused(gained) => {
                 let _ = self.game.focus_event(&mut self.ctx, gained);
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                if event.state == ElementState::Pressed && !event.repeat && !is_synthetic
+                    && is_in_match(self.game.app) && !self.game.editing_text()
+                {
+                    self.game.match_menu_keys.press(&event.logical_key);
+                }
                 let input = ggez::input::keyboard::KeyInput {
                     event,
                     mods: self.ctx.keyboard.active_modifiers,
@@ -14512,6 +14775,7 @@ impl winit::application::ApplicationHandler for GameApp {
             event_loop.exit();
             return;
         }
+        self.game.ime_shortcuts.presses.clear();
         self.ctx.mouse.reset_delta();
         self.ctx.keyboard.save_keyboard_state();
         self.ctx.mouse.save_mouse_state();
@@ -14532,6 +14796,15 @@ fn main() -> GameResult {
     }
     #[cfg(feature = "steam")]
     {
+        if args.get(1).is_some_and(|arg| arg == "--verify-replay-chat") {
+            let path = args.get(2).ok_or_else(|| {
+                ggez::GameError::CustomError("--verify-replay-chat requires a .cbr file path".into())
+            })?;
+            let summary = replay::verify_chat_file(std::path::Path::new(path))
+                .map_err(|error| ggez::GameError::CustomError(error.to_string()))?;
+            println!("{summary}");
+            return Ok(());
+        }
         if let Some(index) = args.iter().position(|arg| arg == "--verify-replay") {
             let result = args.get(index + 1)
                 .ok_or_else(|| "--verify-replay requires a file path".to_string())
@@ -14545,7 +14818,9 @@ fn main() -> GameResult {
             }
             return Ok(());
         }
-        replay::set_capture_enabled(args.iter().any(|arg| arg == "--record-replay"));
+        let record_chat = args.iter().any(|arg| arg == "--record-replay-chat");
+        replay::set_chat_capture_enabled(record_chat);
+        replay::set_capture_enabled(record_chat || args.iter().any(|arg| arg == "--record-replay"));
     }
     // 无窗口 CLI：导出图标键→名对照表（供 tools/gen_demo_icon_pack.py 使用），打印后退出。
     if args.iter().any(|a| a == "--dump-icon-keys") {
@@ -14650,6 +14925,27 @@ mod tests {
         assert_eq!(last_sent, cfg);
     }
 
+    #[test]
+    fn match_menu_keeps_a_press_released_before_update() {
+        use super::MatchMenuKeys;
+        use ggez::input::keyboard::KeyboardContext;
+        use winit::keyboard::{Key, NamedKey};
+        let mut keyboard = KeyboardContext::new();
+        let mut menu = MatchMenuKeys::default();
+        let enter = Key::Named(NamedKey::Enter);
+
+        keyboard.pressed_logical_keys.insert(enter.clone());
+        menu.press(&enter);
+        keyboard.pressed_logical_keys.remove(&enter);
+        assert!(!keyboard.is_logical_key_just_pressed(&enter));
+        assert!(std::mem::take(&mut menu).enter);
+        assert!(!std::mem::take(&mut menu).enter);
+
+        menu.press(&Key::Named(NamedKey::ArrowDown));
+        menu.press(&Key::Character("\r".into()));
+        assert!(menu.down && menu.enter && !menu.up && !menu.escape);
+    }
+
     #[cfg(feature = "steam")]
     #[test]
     fn shop_wait_budget_excludes_multiple_pauses() {
@@ -14663,6 +14959,71 @@ mod tests {
         assert_eq!(clock.active_wait(100.0, 10.0, false), STEAM_SHOP_CLIENT_WAIT_SECS);
     }
 
+    #[test]
+    fn ime_stop_survives_frame_boundary_but_releases_by_physical_key() {
+        use super::{local_settings::BindKey, ImeShortcutInput};
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let stop = BindKey::Char('s');
+        let physical = PhysicalKey::Code(KeyCode::KeyS);
+        let mut input = ImeShortcutInput::default();
+        input.press('s', physical, stop);
+        input.presses.clear();
+        input.release(PhysicalKey::Code(KeyCode::KeyG));
+        assert!(input.stop_pressed(stop));
+        assert!(!input.stop_pressed(BindKey::Unbound));
+        input.release(physical);
+        assert!(!input.stop_pressed(stop));
+    }
+
+    #[test]
+    fn ime_stop_tap_between_updates_still_cancels_once() {
+        use super::{local_settings::BindKey, ImeShortcutInput};
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let stop = BindKey::Char('s');
+        let physical = PhysicalKey::Code(KeyCode::KeyS);
+        let mut input = ImeShortcutInput::default();
+        input.press('s', physical, stop);
+        input.release(physical);
+        assert!(input.stop_pressed(stop));
+        input.presses.clear();
+        assert!(!input.stop_pressed(stop));
+    }
+
+    #[test]
+    fn ime_shortcuts_fallback_only_accepts_process_with_a_known_scan_code() {
+        use super::ime_shortcut_binding;
+        use winit::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey};
+        let process = Key::Named(NamedKey::Process);
+        let g = PhysicalKey::Code(KeyCode::KeyG);
+        assert_eq!(ime_shortcut_binding(&process, g), Some('g'));
+        assert_eq!(ime_shortcut_binding(&process, PhysicalKey::Code(KeyCode::BracketLeft)), Some('['));
+        assert_eq!(ime_shortcut_binding(&Key::Character("x".into()), g), None);
+        assert_eq!(ime_shortcut_binding(&process, PhysicalKey::Unidentified(NativeKeyCode::Unidentified)), None);
+    }
+
+    #[test]
+    fn switching_point_aim_replaces_the_unconfirmed_skill_in_both_directions() {
+        use super::{AimMode, SkillAim, SkillId};
+        for (shift, expected) in [(true, AimMode::Queued), (false, AimMode::Immediate)] {
+            let mut aim = SkillAim::default();
+            aim.select(SkillId::S000, !shift);
+            aim.select(SkillId::S002, shift);
+            assert_eq!(aim.take(), Some((SkillId::S002, expected)));
+            assert_eq!(aim.take(), None);
+        }
+    }
+
+
+    #[test]
+    fn cancelling_point_aim_leaves_no_skill_for_the_next_click() {
+        use super::{SkillAim, SkillId};
+        for shift in [false, true] {
+            let mut aim = SkillAim::default();
+            aim.select(SkillId::S000, shift);
+            aim.cancel();
+            assert_eq!(aim.take(), None);
+        }
+    }
 
     #[test]
     fn shop_verification_checks_every_applied_profile() {
@@ -15082,7 +15443,7 @@ mod tests {
     }
 
     /// 退格卖出的**目标解析**（纯函数）：三种情形都要对 ——
-    /// ① 未选中 → 回退到第一件可卖物；② 选中"已持有家族的购买行" → 卖**当前持有**那件；
+    /// ① 未选中或未持有 → 不卖；② 选中"已持有家族的购买行" → 卖**当前持有**那件；
     /// ③ 选中"满级行" → 卖它自己。
     #[test]
     fn shop_sell_target_resolution() {
@@ -15108,16 +15469,15 @@ mod tests {
             Some(ItemId::Boots1),
             "选中购买行应卖当前持有那件"
         );
-        // 未选中 → 回退到第一件可卖物
+        // 未选中时不能卖出其他物品。
         assert_eq!(
             super::Game::shop_sell_target(&rows, None),
-            Some(ItemId::Boots1),
-            "未选中时应回退到第一件可卖物"
+            None
         );
-        // 选中一行没有卖出动作（未持有）→ 回退仍然给出可卖物（而不是 None）
+        // 当前分类即使有别件装备，也不能用它替代未持有的选中行。
         assert_eq!(
             super::Game::shop_sell_target(&rows, Some(ItemId::Cloak1)),
-            Some(ItemId::Boots1)
+            None
         );
 
         // ③ 满级行：无购买目标，持有物本身可卖
@@ -15129,8 +15489,7 @@ mod tests {
         );
         assert_eq!(
             super::Game::shop_sell_target(&maxed, None),
-            Some(ItemId::Boots3),
-            "满级行未选中也应能卖（回退）"
+            None
         );
     }
 
@@ -15660,6 +16019,17 @@ mod tests {
 
     /// 技能槽显示状态：文字 / 形态角标 / 图标键三者同源（与 `icon_pack::slot_state` 一致）。
     /// 设置滚动：当前行必须被夹进可见窗口（含上下边界 clamp）。
+    #[test]
+    fn settings_external_actions_require_activation() {
+        for row in [SetRow::PublishPack, SetRow::PublishIconPack, SetRow::OpenAudioDir,
+            SetRow::OpenIconDir, SetRow::GenerateExample, SetRow::Keybinds] {
+            assert!(row.is_action());
+        }
+        for row in [SetRow::Master, SetRow::Lang, SetRow::Resolution, SetRow::RejoinWindow] {
+            assert!(!row.is_action());
+        }
+    }
+
     #[test]
     fn scroll_to_show_keeps_row_visible() {
         // 已在窗口内 → 不动

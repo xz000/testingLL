@@ -957,15 +957,37 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
-    pub(crate) fn begin_steam_replay(&mut self, seq: u64) {
-        if !crate::replay::capture_enabled() || !crate::uses_steam_ffa_boundary(true, &self.world, &self.meta) {
+    pub(crate) fn replay_chat_recording_enabled(&self) -> bool {
+        crate::replay::chat_capture_enabled() || self.local_settings.record_replay_chat
+    }
+
+    #[cfg(feature = "steam")]
+    pub(crate) fn begin_steam_replay(&mut self, host: &net::lockstep::HostLockstep<net_steam::SteamTransport>) {
+        if !(crate::replay::capture_enabled() || self.local_settings.record_replay)
+            || !crate::uses_steam_ffa_boundary(true, &self.world, &self.meta)
+        {
             return;
         }
         let Some(id) = self.steam_match_id() else { return; };
         let path = std::path::Path::new("logs/replays");
-        match crate::replay::Recorder::start(path, id, crate::STEAM_SEED, seq, &self.world, &self.meta) {
+        match crate::replay::Recorder::start(path, id, crate::STEAM_SEED, host.next_seq(), &self.world, &self.meta) {
             Ok((recorder, path)) => {
                 crate::logging::log(&format!("[replay] match_id={id} path={}", path.display()));
+                if self.replay_chat_recording_enabled() && self.steam_replay_chat_advertised {
+                    let lobby = net_steam::steamworks::LobbyId::from_raw(id.lobby);
+                    let matchmaking = host.transport_ref().matchmaking();
+                    let all_notified = host.participant_ids(self.steam_my_id).into_iter()
+                        .filter(|&peer| peer != self.steam_my_id)
+                        .all(|peer| matchmaking.get_lobby_member_data(
+                            lobby, net_steam::steamworks::SteamId::from_raw(peer),
+                            crate::replay::CHAT_CAPTURE_SEEN_KEY,
+                        ).as_deref() == Some("1"));
+                    if all_notified {
+                        self.steam_replay_chat = Some((path, Default::default()));
+                    } else {
+                        eprintln!("[replay-chat] participant notice acknowledgement missing; capture disabled");
+                    }
+                }
                 self.steam_replay = Some(recorder);
             }
             Err(error) => crate::logging::log(&format!("[replay] match_id={id} could not record: {error}")),
@@ -974,6 +996,7 @@ impl Game {
 
     #[cfg(feature = "steam")]
     pub(crate) fn end_partial_steam_replay(&mut self, reason: &str) {
+        self.steam_replay_chat = None;
         if let Some(mut recorder) = self.steam_replay.take() {
             let result = recorder.flush();
             crate::logging::log(&format!("[replay] partial: {reason}; flush={result:?}"));
@@ -1000,6 +1023,12 @@ impl Game {
                     if finished {
                         self.steam_replay = None;
                         crate::logging::log(&format!("[replay] complete at seq={seq}"));
+                        if let Some((path, chat)) = self.steam_replay_chat.take() {
+                            match chat.finish(&path) {
+                                Ok((messages, omitted)) => eprintln!("[replay-chat] finished messages={messages} omitted={omitted}"),
+                                Err(error) => eprintln!("[replay-chat] could not write chat file: {error}"),
+                            }
+                        }
                     }
                 }
                 Err(error) => self.end_partial_steam_replay(&error.to_string()),
@@ -1009,7 +1038,7 @@ impl Game {
 
     #[cfg(feature = "steam")]
     pub(crate) fn trace_steam_replay_checkpoint(&self, kind: &str, seq: u64, force: bool) {
-        if !crate::replay::capture_enabled()
+        if !(crate::replay::capture_enabled() || self.local_settings.record_replay)
             || !crate::replay::checkpoint_due(seq, force)
             || !crate::uses_steam_ffa_boundary(true, &self.world, &self.meta)
         {
