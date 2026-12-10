@@ -57,6 +57,14 @@ pub(crate) struct PhoenixMark {
 /// 每个玩家拥有的技能槽数量（= 全技能上限，用于等级数组宽度）。
 const SKILL_SLOTS: usize = crate::MAX_SKILL_SLOTS;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KickKind {
+    Contact = 0,
+    BurningDash = 1,
+    WindwalkCharge = 2,
+}
+
 /// 一次"踢击/撞击"窗口：原版 `ColliderScript::StartKick`。
 /// 携带者的碰撞在有 Kick 起效期间会把撞到的人推开/造成伤害，然后消耗。
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -66,10 +74,7 @@ pub struct Kick {
     pub push_damage: Fix64,
     /// 剩余生效时间
     pub remaining: Fix64,
-    /// 命中后施法者是否急停（098c `BA`：Q=S=U=w=0）。
-    /// 仅「冲撞」Dash 为 true（`war3map_pretty.j:3771`）；潜行踢/疾风步·冲锋/凤凰/
-    /// 冲刺斩都是持续型位移，命中后不停，故为 false。
-    pub stop_on_hit: bool,
+    pub kind: KickKind,
 }
 
 /// 强制位移状态（原版 `MoveScript.controllable=false + Givenvelocity`）。
@@ -242,6 +247,8 @@ pub struct Player {
     // 蓝量（mana/max_mana/mana_regen）已移除（PORT_098B_DECISIONS.md D3，无蓝量系统）。
     /// 当前移动目标点；`None` 表示本帧没有移动命令（停下来）。
     pub move_target: Option<Vec2>,
+    /// TimeShift canceled the last movement order. Held input cannot restore it.
+    pub(crate) awaiting_move_order_after_rewind: bool,
     /// 施法状态机（前摇 / 后摇 / 冷却 / 打断）
     pub caster: Caster,
     /// 各技能等级（索引 = SkillId::as_u32）
@@ -391,6 +398,7 @@ impl Player {
             hp: max_hp,
             max_hp,
             move_target: None,
+            awaiting_move_order_after_rewind: false,
             caster: Caster::new(),
             skill_levels: [1; SKILL_SLOTS],
             last_hit_by: None,
@@ -547,6 +555,8 @@ impl Player {
     /// 清除全部**减益** buff（098c S006 时光回溯 tooltip「Dispels link and negative buffs」）。
     pub fn clear_debuffs(&mut self) {
         self.phoenix_marks.clear();
+        // The S017 B slot lock is tracked outside the timed buff array.
+        self.silenced_trees.fill(Fix64::ZERO);
         for slot in self.buffs.iter_mut() {
             if slot.remaining > Fix64::ZERO && slot.kind.is_debuff() {
                 slot.remaining = Fix64::ZERO;
@@ -616,8 +626,8 @@ impl Player {
     ///
     /// 风步使用专属增益，提前结束时保留其他技能的移速和隐身。
     pub fn end_windwalk(&mut self) {
-        if self.windwalk_state <= Fix64::ZERO && !self.charging {
-            return;
+        if self.kick.is_some_and(|kick| kick.kind == KickKind::WindwalkCharge) {
+            self.kick = None;
         }
         self.windwalk_state = Fix64::ZERO;
         self.charging = false;
@@ -627,11 +637,29 @@ impl Player {
         self.remove_buff(BuffKind::WindwalkSpeed(0.0));
     }
 
+    pub(crate) fn tick_windwalk(&mut self, dt: Fix64) {
+        if self.windwalk_state > Fix64::ZERO {
+            if self.windwalk_state <= dt {
+                self.end_windwalk();
+            } else {
+                self.windwalk_state -= dt;
+            }
+        }
+    }
+
     pub(crate) fn end_windwalk_for_cast(&mut self, skill: crate::skill::SkillId) {
         // 098c uC/WB 保留风步 B（Fr）；风步 A（fr）仍按原有施法规则结束。
         if skill != crate::skill::SkillId::S012 || !self.form_of(skill) || self.charging {
             self.end_windwalk();
         }
+    }
+
+    /// Drop the burning dash's remaining contact hit. Each exit handles its own momentum.
+    pub(crate) fn end_burning_dash(&mut self) {
+        if self.kick.is_some_and(|kick| kick.kind == KickKind::BurningDash) {
+            self.kick = None;
+        }
+        self.burning = false;
     }
 
     /// 是否被束缚（不能施法）。
@@ -1037,8 +1065,11 @@ impl Player {
         self.control = None;
         self.pull = Vec2::ZERO;
         self.cur_vel = Vec2::ZERO;
+        self.kb_vel = Vec2::ZERO;
         self.move_target = None; // 清掉上一轮的移动目标，避免新轮继续移动
+        self.awaiting_move_order_after_rewind = false;
         self.clear_buffs();
+        self.silenced_trees.fill(Fix64::ZERO);
         self.kick = None;
         self.shadow_anchor = None;
         self.shadow_window = Fix64::ZERO;
@@ -1061,11 +1092,14 @@ impl Player {
         self.lava_boot_cd = Fix64::ZERO;
         self.chain_action_cd = Fix64::ZERO;
         self.phoenix_remaining = Fix64::ZERO;
-        self.windwalk_state = Fix64::ZERO;
+        self.end_windwalk();
+        self.end_burning_dash();
         self.role_kb_mult = 1.0;
         self.role_regen_mult = 1.0;
         self.aegis_charged = false;
         self.respawn_at = None;
+        self.doom = 0.0;
+        self.doom_remaining = Fix64::ZERO;
         self.on_ice = false;
         self.caster = Caster::new();
     }

@@ -390,15 +390,21 @@ mod source_scan_tests {
         assert!(body.contains("ROOM_NOTE_KEY"), "publish_room_cfg 应发布备注");
     }
 
-    /// 回归（R7a）：暂停确认框必须用**帧初** `pause_modal` 屏蔽同帧 Esc 打开退出菜单。
-    /// 若写成 `!self.pause_confirm`，则「确认框打开→本帧按 Esc 取消」会把同一帧的 Esc 交给
-    /// `escape_menu_update` → 打开退出菜单（实测 bug）。
+    /// 取消确认框、关闭菜单和结束聊天后，同一帧仍由界面消费。
     #[test]
-    fn pause_confirm_blocks_escape_menu_same_frame() {
-        assert!(
-            SRC.contains("if !combat_chat_used && !pause_modal && self.escape_menu_update(ctx, &match_menu_keys)"),
-            "聊天和帧初暂停确认框都应屏蔽同帧 Esc 打开退出菜单（R7a）"
-        );
+    fn match_overlays_consume_input_before_gameplay() {
+        let route = fn_body("fn route_match_input(").split_whitespace().collect::<Vec<_>>().join(" ");
+        let pause = route.find("self.pause_confirm_update(ctx, keys);").expect("pause dialog");
+        let escape = route.find("self.escape_menu_update(ctx, keys)").expect("escape menu");
+        assert!(route[pause..escape].contains("return MatchInput::Overlay;"));
+        assert!(route.contains("if chat_used { return MatchInput::Overlay;"));
+        assert!(route.contains("if menu_was_open || self.escape_menu { return MatchInput::Overlay;"));
+        assert!(route.contains("self.steam_pause_try_open(ctx); if self.pause_confirm { return MatchInput::Overlay;"));
+
+        let update = fn_body("fn update(&mut self, ctx: &mut Context)").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(update.contains("if gameplay_input && !paused { self.poll_learning(ctx);"));
+        assert!(update.contains("if gameplay_input && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle)"));
+        assert!(!update.contains("self.steam_pause_try_open(ctx)"), "shop must not reopen the dialog on its cancel key");
     }
 
     /// 回归（E1）：对局内 Esc 不再**立即**退回主菜单，而是走退出菜单（`escape_menu_update`）。

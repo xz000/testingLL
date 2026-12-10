@@ -6,7 +6,7 @@
 
 use crate::balance::Balance;
 use crate::fix::{Fix64, Vec2};
-use crate::player::{BuffKind, Cmd, Kick, PhoenixMark, Player};
+use crate::player::{BuffKind, Cmd, Kick, KickKind, PhoenixMark, Player};
 use crate::rng::Rng;
 use crate::skill::{SkillEffect, SkillId, DefTable};
 
@@ -38,7 +38,7 @@ pub struct PlayerInput {
     pub clear_queue: bool,
     /// 若为 true，则本帧清除该玩家的移动目标（停止移动；S 停手）。
     pub stop_move: bool,
-    /// 本帧是否有**新的点地指令**（S012B 凤凰转向边沿；普通移动不使用）。
+    /// 本帧是否收到新的点地指令。凤凰转向和解除回溯后的移动等待使用此边沿。
     pub phoenix_order: bool,
 }
 
@@ -1007,6 +1007,11 @@ impl World {
             if pi.stop_move {
                 p.move_target = None;
             }
+            // The right-click edge survives lockstep buffering. A held target alone
+            // is not a new order, even if it arrives after the rewind frame.
+            if pi.phoenix_order && pi.set_target.is_some() {
+                p.awaiting_move_order_after_rewind = false;
+            }
             for c in pi.queued.iter().copied() {
                 p.cmd_push(c);
             }
@@ -1025,10 +1030,11 @@ impl World {
             if !p.alive || just_cast[i] {
                 continue;
             }
+            let target = if p.awaiting_move_order_after_rewind { None } else { pi.set_target };
             // C4 幻象：若处于「待幻」且收到移动目标 → 触发留假身+瞬移（不真正移动）。
             // 只有给出移动目标才触发；无目标时不取消（由 tick_buffs 的超时窗口回收）。
             if p.fake_active.is_some() {
-                if let Some(target) = pi.set_target {
+                if let Some(target) = target {
                     fake_locs.push((i as u32, target));
                 }
                 continue;
@@ -1037,8 +1043,7 @@ impl World {
             // B4-R 凤凰态（098c `WB`/`UB`）：
             //   - 普通移动指令 → `bO(gX, 18×0.5^(v/20))` **转向冲刺**（v 为每 tick 速度，单位/帧）；
             //   - 疾风步状态中（`Fr[gX]`）→ 额外发射凤凰弹（`tB`，速度 1000、半径 44）。
-            if pi.phoenix_order && pi.set_target.is_some() && p.phoenix_remaining > Fix64::ZERO {
-                let t = pi.set_target.unwrap();
+            if let Some(t) = target.filter(|_| pi.phoenix_order && p.phoenix_remaining > Fix64::ZERO) {
                 let d = t - p.pos;
                 if d.length() > Fix64::ZERO {
                     let nd = d.normalized();
@@ -1055,7 +1060,7 @@ impl World {
                 }
                 continue;
             }
-            if pi.set_target.is_some() && p.dash_active {
+            if target.is_some() && p.dash_active {
                 p.dash_active = false;
                 p.dash_vel = Vec2::ZERO;
                 p.control = None; // 若有残留强制态也一并清除
@@ -1066,7 +1071,7 @@ impl World {
             // 客户端的移动目标是**持续电平量**（每帧重发，防帧同步输入缓存丢指令），
             // 且它只在「观察到 busy」那一帧才清自己的 `player_target` —— 网络下有 RTT，
             // 所以 host 侧必须自己丢掉施法期间到达的旧目标，否则角色会一边施法一边继续走。
-            if let Some(t) = pi.set_target {
+            if let Some(t) = target {
                 if !p.caster.is_busy() {
                     p.move_target = Some(t);
                 }
@@ -1101,17 +1106,9 @@ impl World {
             if p.lava_boot_cd > Fix64::ZERO {
                 p.lava_boot_cd = (p.lava_boot_cd - dt).max(Fix64::ZERO);
             }
+            // 098c `Fr[unit]`: S010 A 冲锋 / B 隐身共享时限。
+            p.tick_windwalk(dt);
             // 凤凰态倒计时（B4-R）：到期解除冲刺。
-            // 098c `Fr[unit]`：疾风步状态（A 冲锋 / B 隐身两形态都置位）。
-            if p.windwalk_state > Fix64::ZERO {
-                p.windwalk_state = (p.windwalk_state - dt).max(Fix64::ZERO);
-                // 风步/冲锋结束 → 清招架就绪（098c `AA`）与冲锋标志（098c `DR`）。
-                if p.windwalk_state == Fix64::ZERO {
-                    p.parry_ready = false;
-                    p.parry_cd = Fix64::ZERO;
-                    p.charging = false;
-                }
-            }
             if p.phoenix_remaining > Fix64::ZERO {
                 p.phoenix_remaining = (p.phoenix_remaining - dt).max(Fix64::ZERO);
                 if p.phoenix_remaining == Fix64::ZERO && p.dash_active {
@@ -1163,7 +1160,7 @@ impl World {
         }
 
         // 3b) S006 回溯收尾（098c `RR`）：断自己拥有的链（`aR(ii)`）+ 挣脱**敌方**钩在自己身上的链（`VR(ii,false)`）。
-        for id in rewind_done {
+        for id in rewind_done.drain(..) {
             self.clear_rewind_links(id);
         }
 
@@ -1176,12 +1173,24 @@ impl World {
         let collision_events =
             resolve_player_collisions(&mut self.players, dt, self.damage_mult, self.knockback_mult);
         self.combat_events.extend(collision_events);
+        // Contact damage is applied directly by the collision solver. Resolve its
+        // lethal TimeShifts before later phases consume the pre-teleport motion.
+        for (player, motion) in self.players.iter_mut().zip(&mut player_motion) {
+            if Self::rewind_from_lethal_hit(player) {
+                *motion = None;
+                player.contact_by_enemy = None;
+                rewind_done.push(player.id);
+            }
+        }
+        for id in rewind_done {
+            self.clear_rewind_links(id);
+        }
         // 招架（098c `CA`）：在处理完本 tick 伤害后统一判定。
         self.process_parry(dt);
         // 燃烧冲刺熄灭/结束（自然结束或被打断）时清 `burning`。
         for p in self.players.iter_mut() {
             if p.burning && p.control.is_none() && p.kick.is_none() {
-                p.burning = false;
+                p.end_burning_dash();
             }
         }
         // 5b) 玩家与障碍（圆形柱子）的分离
@@ -1350,20 +1359,19 @@ impl World {
                         break; // 开始移动：本帧停止级联，等到达后再执行下一个
                     }
                     Cmd::Cast(skill, target) => {
-                        let target = Self::clamp_cast_target(&self.players[i], skill, target);
+                        let skill = skill.with_role_override(self.f_override.get(i).copied().flatten());
+                        let player = &mut self.players[i];
+                        player.cmd_pop();
+                        if player.tied() || player.silenced() || player.tree_silenced(skill.tree()) {
+                            break;
+                        }
+                        let target = Self::clamp_cast_target(player, skill, target);
                         let def = crate::skill::DefTable::def(skill);
-                        let lv = self.players[i].skill_level(skill);
-                        let pos = self.players[i].pos;
-                        let r = self.players[i].radius;
-                        let ok = self.players[i]
-                            .caster
-                            .try_cast(&def, lv, target, pos, r)
-                            .is_ok();
-                        self.players[i].cmd_pop(); // 无论成败均消耗该指令
-                        if ok {
+                        let level = player.skill_level(skill);
+                        if player.caster.try_cast(&def, level, target, player.pos, player.radius).is_ok() {
                             // 施法开始（会取消移动）；施法状态机由下一帧 handle_casts 推进并结算效果。
-                            self.players[i].move_target = None;
-                            self.players[i].end_windwalk_for_cast(skill);
+                            player.move_target = None;
+                            player.end_windwalk_for_cast(skill);
                         }
                         break; // 本帧不再继续执行后续指令（若施成功则进入 busy，若不成功则丢弃）
                     }
@@ -1448,11 +1456,7 @@ impl World {
                     continue; // 链已存在/在途：忽略（098c S019 不可用）
                 }
                 // F 槽替换（模式 3/4）：天罚 S001 在化身/国王手里变成灾变/虔诚。
-                let skill = if skill == SkillId::S001 {
-                    f_overrides.get(idx).copied().flatten().unwrap_or(skill)
-                } else {
-                    skill
-                };
+                let skill = skill.with_role_override(f_overrides.get(idx).copied().flatten());
                 // 098c `AC` **逐技能槽沉默**：该技能所属树被沉默 → 拒施（与全局 `silenced()`/`tied()` 并行）。
                 if p.tree_silenced(skill.tree()) {
                     continue;
@@ -1865,6 +1869,8 @@ impl World {
         // flight keep their owner and can still hit and score after death.
         let player = &mut self.players[victim as usize];
         player.phoenix_marks.clear();
+        // 098c AI -> BR executes the ae-tagged callbacks that restore silenced skills.
+        player.silenced_trees.fill(Fix64::ZERO);
         player.caster.interrupt();
         player.rewind = None;
         player.sweep = None;
@@ -1933,6 +1939,7 @@ impl World {
         p.hp = p.max_hp;
         p.pos = pos;
         p.move_target = None;
+        p.awaiting_move_order_after_rewind = false;
         p.control = None;
         p.pull = Vec2::ZERO;
         p.cur_vel = Vec2::ZERO;
@@ -1940,12 +1947,9 @@ impl World {
         p.kick = None;
         p.dash_active = false;
         p.dash_vel = Vec2::ZERO;
-        p.burning = false;
-        p.charging = false;
-        p.parry_ready = false;
-        p.parry_cd = Fix64::ZERO;
+        p.end_burning_dash();
+        p.end_windwalk();
         p.phoenix_remaining = Fix64::ZERO;
-        p.windwalk_state = Fix64::ZERO;
         p.ricochet_pending = None;
         p.ricochet_kick = None;
         p.ricochet_window = Fix64::ZERO;
@@ -1985,6 +1989,8 @@ impl World {
 
     fn restore_rewind(player: &mut Player, rewind: crate::player::Rewind) {
         player.pos = rewind.pos;
+        player.move_target = None;
+        player.awaiting_move_order_after_rewind = true;
         player.hp = player.hp.max(rewind.hp);
         if player.mana > rewind.mana {
             player.mana = rewind.mana + rewind.mana_keep * (player.mana - rewind.mana);
@@ -4222,7 +4228,7 @@ impl World {
         // S003 自撞 Burn out（098c `lb` Hr 分支）：`Hr=false, ev=0, Q*=0.2, U=w=0`——结束硬体冲刺并大幅减速。
         for pid in homing_burnouts.drain(..) {
             if let Some(p) = self.players.get_mut(pid as usize) {
-                p.burning = false;
+                p.end_burning_dash();
                 p.cur_vel = p.cur_vel * Fix64::from_num(0.2);
                 p.kb_vel = p.kb_vel * Fix64::from_num(0.2);
                 if let Some(c) = p.control.as_mut() {
@@ -4300,7 +4306,7 @@ impl World {
                     proj: crate::skill::W098bProjKind::Magma, col_mask, ..
                 } if col_mask & W098B_COL_MISSILE != 0);
                 // The eligible counterpart is another boulder or a projectile that can hit class 1.
-                if !other_boulder && !other.kind.missile_collision().is_some_and(|(_, mask)| mask & 1 != 0) {
+                if !other_boulder && other.kind.missile_collision().is_none_or(|(_, mask)| mask & 1 == 0) {
                     continue;
                 }
                 let other_radius = match other.kind {
@@ -5772,10 +5778,10 @@ impl World {
         self.arena_radius = Fix64::from_num(Balance::start_radius_for(self.players.len() as u32));
         self.shrink_ref_radius = self.arena_radius;
         self.time = Fix64::ZERO;
-        // 缩圈计时重启（098c XA：回合开始即启动 EA 定时器）
-        let alive = self.players.iter().filter(|p| p.alive).count().max(1) as f64;
-        // 延迟同样按 √存活 缩放（098c `TimerStart(Sa, wo*SquareRoot(sn), ...)`）。
-        self.shrink_timer = self.shrink_delay_secs * Fix64::from_num(alive.sqrt());
+        // All World players respawn below. Scale the delay by the new round's
+        // roster, as on the first round, even if some players died last round.
+        let round_players = self.players.len().max(1) as f64;
+        self.shrink_timer = self.shrink_delay_secs * Fix64::from_num(round_players.sqrt());
         // 冰面（冰面批）
         self.roll_ice();
         // 每轮推进布局种子 → 下一小局的柱子配置与上一轮不同（联机下两端 world 同步此字段，确定性一致）。
@@ -6575,7 +6581,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                                 push_time: Fix64::from_num(0.3),
                                 push_damage: stats.damage,
                                 remaining: p.windwalk_state,
-                                stop_on_hit: false,
+                                kind: KickKind::WindwalkCharge,
                             });
                         }
                     }
@@ -6598,7 +6604,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         // 时长 = min(点击距离, 最大距离)/速度。
                         // 注意：098c `ev` 另有手调的 +3 tick 尾部（补偿最后一 tick 的 20% 速度/残影），
                         // 本实现按用户拍板选 B：为了使冲撞停在点击点附近，**有意去掉该 +3 tick**。
-                        // 撞敌即停见碰撞结算 stop_on_hit，撞墙截断见 resolve_obstacles（清 control）。
+                        // 撞敌即停见碰撞结算，撞墙截断见 resolve_obstacles（清 control）。
                         if let Some(p) = world.players.get_mut(idx as usize) {
                             let dir = match target {
                                 Some(t) => { let d = t - p.pos; if d.length() > Fix64::ZERO { d.normalized() } else { Vec2::new(Fix64::ONE, Fix64::ZERO) } }
@@ -6621,7 +6627,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                                 push_time: Fix64::from_num(W098B_KB_TIME),
                                 push_damage: stats.damage,
                                 remaining: Fix64::from_num(dur_s),
-                                stop_on_hit: true, // 098c BA：命中即停（Q=S=U=w=0）
+                                kind: KickKind::BurningDash, // 098c BA：命中即停（Q=S=U=w=0）
                             });
                             // 098c `Hr`：S012 A 冲刺期间处于燃烧状态（撞队友 → Burnout）。
                             p.burning = true;
@@ -7126,7 +7132,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         push_time: stats.push_time,
                         push_damage: stats.push_damage,
                         remaining: stats.duration,
-                        stop_on_hit: false,
+                        kind: KickKind::Contact,
                     });
                 }
             }
@@ -7139,7 +7145,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         push_time: stats.push_time,
                         push_damage: stats.push_damage,
                         remaining: duration,
-                        stop_on_hit: false,
+                        kind: KickKind::Contact,
                     });
                 }
             }
@@ -7151,7 +7157,7 @@ fn execute_effects(world: &mut World, queue: &[(u32, SkillId, Option<Vec2>)]) {
                         push_time: stats.push_time,
                         push_damage: stats.push_damage,
                         remaining: duration,
-                        stop_on_hit: false,
+                        kind: KickKind::Contact,
                     };
                     p.add_buff(BuffKind::Stealth, duration.to_num::<f64>());
                     p.kick = Some(k);
@@ -8042,12 +8048,11 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                     // 098c `CA` 按**攻方状态**的额外效果（见 SKILL_STATE_AUDIT §3）：
                     // - `fr`（S010A 冲锋）→ `bA`：范围精通>0 时以攻方为圆心 AoE（×Gn）。
                     // - `Hr`（S012A 燃烧）→ `FX` 自伤（不经 Gn）+ 若范围精通>0 且非冲锋则 AoE（×Gn）。
-                    let (apos, aid, charging, burning) =
-                        (players[i].pos, players[i].id, players[i].charging, players[i].burning);
+                    let (apos, aid, burning) = (players[i].pos, players[i].id, players[i].burning);
                     let xi = players[i].mastery[1] as f64;
                     let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
                     let qi = 0.15 * xi;
-                    if charging {
+                    if kick.kind == KickKind::WindwalkCharge {
                         players[i].remove_buff(BuffKind::WindwalkStealth);
                         if xi > 0.0 && splash_damage(players, apos, aid, kick.push_damage, radius, qi, damage_mult) > 0 {
                             events.push(CombatEvent::Splash { pos: apos, radius });
@@ -8059,10 +8064,10 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                         }
                     }
                     players[i].remove_buff(BuffKind::Stealth);
-                    if kick.stop_on_hit {
+                    if kick.kind == KickKind::BurningDash {
                         players[i].control = None;
                         players[i].cur_vel = Vec2::ZERO;
-                        players[i].burning = false;
+                        players[i].end_burning_dash();
                     }
                 }
                 if let Some(kick) = players[j].kick.take() {
@@ -8073,12 +8078,11 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                         * Fix64::from_num(1.0 - players[i].mastery_kb_reduction())
                         * knockback_mult;
                     players[i].push(-dir_b_from_a * imp, kick.push_time.to_num::<f64>());
-                    let (apos, aid, charging, burning) =
-                        (players[j].pos, players[j].id, players[j].charging, players[j].burning);
+                    let (apos, aid, burning) = (players[j].pos, players[j].id, players[j].burning);
                     let xi = players[j].mastery[1] as f64;
                     let radius = Fix64::from_num(SI_RADIUS_BASE * (1.0 + 0.12 * xi));
                     let qi = 0.15 * xi;
-                    if charging {
+                    if kick.kind == KickKind::WindwalkCharge {
                         players[j].remove_buff(BuffKind::WindwalkStealth);
                         if xi > 0.0 && splash_damage(players, apos, aid, kick.push_damage, radius, qi, damage_mult) > 0 {
                             events.push(CombatEvent::Splash { pos: apos, radius });
@@ -8090,10 +8094,10 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                         }
                     }
                     players[j].remove_buff(BuffKind::Stealth);
-                    if kick.stop_on_hit {
+                    if kick.kind == KickKind::BurningDash {
                         players[j].control = None;
                         players[j].cur_vel = Vec2::ZERO;
-                        players[j].burning = false;
+                        players[j].end_burning_dash();
                     }
                 }
             } else {
@@ -8105,7 +8109,7 @@ fn resolve_player_collisions(players: &mut [Player], _dt: Fix64, damage_mult: Fi
                         let dmg = Fix64::from_num(0.45 * (7.0 + xi).sqrt());
                         players[ally].hp = (players[ally].hp - players[ally].soak_boost(dmg)).max(Fix64::ZERO);
                         players[ally].last_hit_by = Some(players[burner].id);
-                        players[burner].burning = false;
+                        players[burner].end_burning_dash();
                         players[burner].control = None;
                         players[burner].cur_vel = Vec2::ZERO;
                         events.push(CombatEvent::Burnout { owner: players[burner].id, pos: players[burner].pos });
@@ -9889,6 +9893,41 @@ mod tests {
         assert_eq!(world.players[0].hp, hp0, "自撞不应自伤");
     }
 
+    #[test]
+    fn own_homing_projectile_extinguishes_dash_contact_hit() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut world = World::new(2, 1151);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.sandbox = true;
+        world.players[0].pos = Vec2::ZERO;
+        let enemy_pos = Vec2::new(d60(40.0), Fix64::ZERO);
+        world.players[1].pos = enemy_pos;
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S003, Some(enemy_pos))), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        for _ in 0..60 {
+            if !world.projectiles.is_empty() && !world.players[0].caster.is_busy() {
+                break;
+            }
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S012, Some(-enemy_pos))), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        assert!(world.players[0].burning && world.players[0].kick.is_some());
+        let dash_velocity = world.players[0].control.as_ref().unwrap().vel;
+        world.players[0].pos = world.projectiles[0].pos;
+        world.step(vec![PlayerInput::default(); 2], dt);
+
+        let player = &world.players[0];
+        assert!(player.has_buff(BuffKind::SpeedSteal(0.0)), "the homing projectile must hit its caster");
+        assert!(!player.burning && player.kick.is_none());
+        assert_eq!(player.control.as_ref().map(|control| control.vel), Some(dash_velocity * Fix64::from_num(0.2)));
+    }
+
     /// S003 追踪弹：命中**队友（同队异主）**——098c `lb` 的 `Vv==Vv`（自）与 `cn!=cn`（敌）两分支都不入
     /// ⇒ **无伤害、无增益、且不销毁**（穿过队友，继续飞向目标）。
     #[test]
@@ -11114,20 +11153,41 @@ mod tests {
     #[test]
     fn burnout_triggers_on_ally_contact_while_burning() {
         // 098c `lb`：燃烧冲刺（Hr）撞到**同队**单位 → Burnout（熄火 + 对队友造成伤害）。
-        let mut w = World::new(2, 5);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut w = World::new(3, 5);
+        w.obstacles.clear();
+        w.ice.clear();
         w.players[0].team = 0;
         w.players[1].team = 0;
         w.players[0].pos = Vec2::ZERO;
-        w.players[1].pos = Vec2::new(Fix64::from_num(1.0), Fix64::ZERO);
-        w.players[0].burning = true;
+        let target = Vec2::new(Fix64::from_num(360), Fix64::ZERO);
+        w.players[1].pos = -target;
+        w.players[2].pos = Vec2::new(Fix64::ZERO, Fix64::from_num(360));
+        w.step(vec![
+            PlayerInput { cast: Some((SkillId::S012, Some(target))), ..Default::default() },
+            PlayerInput::default(),
+            PlayerInput::default(),
+        ], dt);
+        assert!(w.players[0].burning && w.players[0].kick.is_some());
+
+        let contact = Vec2::new(Fix64::ONE, Fix64::ZERO);
+        w.players[1].pos = w.players[0].pos + contact;
         let hp1 = w.players[1].hp;
-        let evs = resolve_player_collisions(&mut w.players, Fix64::from_num(1.0 / 60.0), Fix64::ONE, Fix64::ONE);
+        let evs = resolve_player_collisions(&mut w.players, dt, Fix64::ONE, Fix64::ONE);
         assert!(
             evs.iter().any(|e| matches!(e, CombatEvent::Burnout { .. })),
             "同队接触应触发 Burnout 事件"
         );
         assert!(w.players[1].hp < hp1, "队友应受到 Burnout 伤害");
         assert!(!w.players[0].burning, "Burnout 应熄灭燃烧状态");
+        assert!(w.players[0].control.is_none() && w.players[0].cur_vel == Vec2::ZERO);
+
+        // An enemy walks into the extinguished caster within the old kick window.
+        w.players[1].pos = -target;
+        w.players[2].pos = w.players[0].pos + contact;
+        let enemy_hp = w.players[2].hp;
+        resolve_player_collisions(&mut w.players, dt, Fix64::ONE, Fix64::ONE);
+        assert_eq!(w.players[2].hp, enemy_hp, "the spent dash cannot hit again");
     }
 
     #[test]
@@ -11201,13 +11261,21 @@ mod tests {
             let snapshot = crate::world_ser::world_to_bytes(&w);
             let mut w = crate::world_ser::world_from_bytes(&snapshot).expect("restore windwalk snapshot");
             assert_eq!(crate::world_ser::world_to_bytes(&w), snapshot);
-            let p = &mut w.players[0];
-            p.tick_buffs(expected - dt);
+            let expiry_ticks = (expected / dt).ceil().to_num::<u32>();
+            for _ in 1..expiry_ticks {
+                w.step(vec![PlayerInput::default(); 2], dt);
+            }
+            let p = &w.players[0];
             assert!(p.stealth(), "stealth must survive until one tick before expiry");
             assert_eq!(p.base_speed_for_test(), baseline_speed + Fix64::from_num(100.0));
-            p.tick_buffs(dt);
+            assert!(p.parry_ready, "parry should be ready before windwalk expires");
+            w.step(vec![PlayerInput::default(); 2], dt);
+            let p = &w.players[0];
             assert!(!p.stealth(), "stealth must expire at the refreshed deadline");
             assert_eq!(p.base_speed_for_test(), baseline_speed, "speed must expire at the refreshed deadline");
+            assert_eq!(p.windwalk_state, Fix64::ZERO);
+            assert!(!p.parry_ready);
+            assert_eq!(p.parry_cd, Fix64::ZERO);
         }
     }
 
@@ -11266,6 +11334,64 @@ mod tests {
         );
         assert!(w.players[0].has_buff(BuffKind::FlatSpeed(0.0)));
         assert_eq!(w.players[0].buff_value(BuffKind::Speed(0.0)), 1.1);
+    }
+
+    #[test]
+    fn casting_a_spell_cancels_the_charge_hit() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut world = World::new(2, 4242);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = Vec2::new(d60(8.0), Fix64::ZERO);
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        for _ in 0..60 {
+            if !world.players[0].caster.is_busy() {
+                break;
+            }
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        assert!(!world.players[0].caster.is_busy());
+        assert!(world.players[0].charging && world.players[0].kick.is_some());
+        let snapshot = crate::world_ser::world_to_bytes(&world);
+        world = crate::world_ser::world_from_bytes(&snapshot).expect("restore an active charge");
+        assert_eq!(world.players[0].kick.unwrap().kind, KickKind::WindwalkCharge);
+
+        let aim = -world.players[1].pos;
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S000, Some(aim))), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        assert!(world.players[0].caster.is_busy());
+        assert!(!world.players[0].charging && !world.players[0].stealth());
+
+        world.players[1].pos = world.players[0].pos + Vec2::new(Fix64::ONE, Fix64::ZERO);
+        let hp = world.players[1].hp;
+        resolve_player_collisions(&mut world.players, dt, Fix64::ONE, Fix64::ONE);
+        assert_eq!(world.players[1].hp, hp, "the ended charge cannot hit a later contact");
+    }
+
+    #[test]
+    fn ending_windwalk_preserves_a_rearmed_ricochet_kick() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut world = World::new(1, 4242);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() }], dt);
+        let player = &mut world.players[0];
+        assert!(player.charging);
+
+        // A delayed wall ricochet can replace the contact hit during charge.
+        let ricochet = Kick { kind: KickKind::Contact, ..player.kick.unwrap() };
+        player.ricochet_kick = Some(ricochet);
+        player.ricochet_pending = Some(dt);
+        player.ricochet_window = Fix64::ONE;
+        player.tick_buffs(dt);
+        assert_eq!(player.kick, Some(ricochet));
+        player.end_windwalk();
+        assert!(!player.charging);
+        assert_eq!(player.kick, Some(ricochet));
     }
 
     #[test]
@@ -12710,6 +12836,145 @@ mod tests {
         world.step(vec![PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() }], dt);
         let remaining = world.players[0].rewind.as_ref().expect("rewind should be active").remaining.to_num::<f64>();
         assert!((remaining - (3.6 * 1.25 - dt.to_num::<f64>())).abs() < 0.01, "AUDIT_ORIGINAL_REWIND_DURATION: remaining={remaining}");
+    }
+
+    #[test]
+    fn s006_rewind_discards_old_move_until_a_new_right_click() {
+        let dt = Fix64::from_num(1.0 / 64.0);
+        let mut world = World::new(2, 956);
+        world.sandbox = true;
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = Vec2::new(Fix64::ZERO, Fix64::from_num(500));
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        for _ in 0..30 {
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        let anchor = world.players[0].rewind.expect("TimeShift must be active");
+        let target = Vec2::new(Fix64::from_num(2500), Fix64::ZERO);
+        let moving = |fresh| vec![
+            PlayerInput { set_target: Some(target), phoenix_order: fresh, ..Default::default() },
+            PlayerInput::default(),
+        ];
+        world.step(moving(true), dt);
+        assert_eq!(world.players[0].move_target, Some(target));
+
+        for lethal in [false, true] {
+            let mut trial = world.clone();
+            if lethal {
+                trial.damage_player(0, Fix64::from_num(250), Some(1));
+            } else {
+                for _ in 0..240 {
+                    if trial.players[0].rewind.is_none() {
+                        break;
+                    }
+                    trial.step(moving(false), dt);
+                }
+            }
+            let saved = &trial.players[0];
+            assert!(saved.alive && saved.rewind.is_none());
+            assert_eq!(saved.pos, anchor.pos);
+            assert_eq!(saved.cur_vel, anchor.cur_vel);
+            assert!(saved.move_target.is_none(), "rewind must cancel the old target");
+
+            let snapshot = crate::world_ser::world_to_bytes(&trial);
+            let mut trial = crate::world_ser::world_from_bytes(&snapshot).expect("restore rewind result");
+            for _ in 0..6 {
+                trial.step(moving(false), dt);
+            }
+            assert_eq!(trial.players[0].pos, anchor.pos, "held input must stay canceled");
+            trial.step(moving(true), dt);
+            assert_eq!(trial.players[0].move_target, Some(target), "a new click at the same point must work");
+            trial.step(moving(false), dt);
+            assert!(trial.players[0].pos.x > anchor.pos.x);
+        }
+    }
+
+    #[test]
+    fn s006_rewind_dispels_twin_projectile_silence() {
+        let dt = Fix64::from_num(1.0 / 64.0);
+        let mut world = World::new(2, 956);
+        world.configure_shrink(1000.0, 90.0);
+        world.obstacles.clear();
+        world.ice.clear();
+        let victim = Vec2::new(d60(3.0), Fix64::ZERO);
+        world.players[0].pos = victim;
+        world.players[1].pos = Vec2::ZERO;
+        world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+        world.players[0].add_buff(BuffKind::FlatSpeed(40.0), 10.0);
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() },
+            PlayerInput { cast: Some((SkillId::S017, Some(victim))), ..Default::default() },
+        ], dt);
+        let fireball = SkillId::S000;
+        let idle = vec![PlayerInput::default(); 2];
+        for _ in 0..64 {
+            if world.players[0].tree_silenced(fireball.tree()) {
+                break;
+            }
+            world.step(idle.clone(), dt);
+        }
+        let player = &world.players[0];
+        let rewind = player.rewind.expect("the real cast must arm TimeShift");
+        assert!(player.silenced_trees[fireball.tree().index()] > rewind.remaining);
+
+        for lethal in [false, true] {
+            let mut trial = world.clone();
+            if lethal {
+                trial.damage_player(0, Fix64::from_num(250), Some(1));
+            } else {
+                let ticks = (rewind.remaining / dt).ceil().to_num::<u32>();
+                for _ in 0..ticks {
+                    trial.step(idle.clone(), dt);
+                }
+            }
+            let player = &trial.players[0];
+            assert!(player.alive && player.rewind.is_none());
+            assert!(!player.tree_silenced(fireball.tree()), "silence survived TimeShift (lethal={lethal})");
+            assert!(player.has_buff(BuffKind::FlatSpeed(0.0)));
+            trial.step(vec![
+                PlayerInput { cast: Some((fireball, Some(Vec2::ZERO))), ..Default::default() },
+                PlayerInput::default(),
+            ], dt);
+            assert!(trial.players[0].caster.is_busy());
+        }
+    }
+
+    #[test]
+    fn s006_lethal_charge_contact_triggers_rewind_before_death() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut world = World::new(2, 956);
+        world.configure_mode(2);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.base_regen = 0.0;
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = Vec2::new(d60(5.0), Fix64::ZERO);
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() },
+            PlayerInput { cast: Some((SkillId::S010, None)), ..Default::default() },
+        ], dt);
+        let anchor = world.players[0].rewind.expect("TimeShift was cast");
+        assert!(world.players[1].charging && world.players[1].kick.is_some());
+        world.players[0].hp = Fix64::ONE;
+        world.players[0].pos = world.players[1].pos + Vec2::new(Fix64::ONE, Fix64::ZERO);
+        let mut without_rewind = world.clone();
+        without_rewind.players[0].rewind = None;
+        without_rewind.step(vec![PlayerInput::default(); 2], dt);
+        assert!(!without_rewind.players[0].alive);
+        assert_eq!(without_rewind.take_kills(), [(1, 0)]);
+
+        world.step(vec![PlayerInput::default(); 2], dt);
+        let player = &world.players[0];
+        assert!(player.alive, "lethal contact must rewind before recording death");
+        assert!(player.rewind.is_none() && player.respawn_at.is_none());
+        assert!(player.control.is_none(), "the damage frame's knockback must not replace the anchor's motion");
+        assert_eq!((player.pos, player.hp), (anchor.pos, anchor.hp));
+        assert!(world.take_deathmatch_deaths().is_empty());
     }
 
     #[test]

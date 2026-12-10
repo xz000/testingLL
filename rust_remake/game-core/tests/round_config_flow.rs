@@ -6,6 +6,220 @@ use game_core::skill::{CastKey, SkillId};
 use game_core::world::{PlayerInput, World};
 use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, state_hash, world_to_bytes};
 
+#[test]
+fn queued_cast_respects_immediate_cast_restrictions() {
+    use game_core::player::{BuffKind, Cmd};
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let skill = SkillId::S002;
+    for restriction in [Some(BuffKind::Tied), Some(BuffKind::Silenced), None] {
+        let mut queued = World::new(2, 991);
+        let player = &mut queued.players[0];
+        if let Some(buff) = restriction {
+            player.add_buff(buff, 5.0);
+        } else {
+            player.silenced_trees[skill.tree().index()] = Fix64::from_num(5.0);
+        }
+        let target = Some(player.pos + Vec2::new(Fix64::from_num(60), Fix64::ZERO));
+        let mut immediate = queued.clone();
+        immediate.step(vec![PlayerInput { cast: Some((skill, target)), ..Default::default() }, PlayerInput::default()], dt);
+        queued.step(vec![PlayerInput { queued: vec![Cmd::Cast(skill, target)], ..Default::default() }, PlayerInput::default()], dt);
+        assert!(!immediate.players[0].caster.is_busy(), "immediate cast under {restriction:?}");
+        assert!(!queued.players[0].caster.is_busy(), "queued cast under {restriction:?}");
+        assert!(queued.players[0].cmd_empty(), "failed queue entries are consumed");
+        assert_eq!(queued.players[0].caster.cooldown_remaining(skill), Fix64::ZERO);
+    }
+}
+
+#[test]
+fn queued_f_cast_uses_avatar_and_king_skills() {
+    use game_core::player::Cmd;
+    let dt = Fix64::from_num(1.0 / 60.0);
+    for (mode, expected) in [(3, SkillId::S020), (4, SkillId::S021)] {
+        let mut world = World::new(3, 991);
+        world.configure_mode(mode);
+        if mode == 3 {
+            world.set_roles(Some(0), &[]);
+        } else {
+            world.set_roles(None, &[0, 1]);
+        }
+        world.step(vec![PlayerInput { queued: vec![Cmd::Cast(SkillId::S001, None)], ..Default::default() }, PlayerInput::default(), PlayerInput::default()], dt);
+        for _ in 0..60 { world.step(vec![PlayerInput::default(); 3], dt); }
+        assert!(world.players[0].caster.cooldown_remaining(expected) > Fix64::ZERO, "mode {mode} must use {expected:?}");
+        assert_eq!(world.players[0].caster.cooldown_remaining(SkillId::S001), Fix64::ZERO);
+    }
+}
+
+#[test]
+fn next_round_starts_without_previous_knockback() {
+    let mut world = World::new(3, 991);
+    world.players[0].kb_vel = Vec2::new(Fix64::from_num(180), Fix64::ZERO);
+    world.players[1].alive = false;
+    world.players[2].alive = false;
+    assert!(world.round_over());
+
+    world.reset_round();
+    let spawn = world.players[0].pos;
+    world.step(vec![PlayerInput::default(); 3], Fix64::from_num(1.0 / 60.0));
+    assert_eq!(world.players[0].pos, spawn, "no movement input on the first frame");
+    assert_eq!(world.players[0].kb_vel, Vec2::ZERO);
+}
+
+#[test]
+fn next_round_clears_previous_skill_tree_silence() {
+    let mut world = World::new(3, 991);
+    let tree = game_core::skill::SkillTree::D;
+    world.players[0].silenced_trees[tree.index()] = Fix64::from_num(2);
+    world.players[1].alive = false;
+    world.players[2].alive = false;
+    assert!(world.round_over());
+    assert!(world.players[0].tree_silenced(tree));
+
+    world.reset_round();
+    assert!(!world.players[0].tree_silenced(tree), "the previous round's silence carried over");
+}
+
+#[test]
+fn next_round_clears_active_dash_and_windwalk_flags() {
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let target = Vec2::new(Fix64::from_num(360), Fix64::ZERO);
+    for (skill, alternate, aim) in [
+        (SkillId::S010, false, None),
+        (SkillId::S010, true, None),
+        (SkillId::S012, false, Some(target)),
+    ] {
+        let mut world = World::new(3, 991);
+        world.configure_shrink(1000.0, 90.0);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = Vec2::ZERO;
+        world.players[1].pos = -target;
+        world.players[2].pos = Vec2::new(Fix64::ZERO, Fix64::from_num(360));
+        world.players[0].forms[skill.as_u32() as usize] = alternate;
+        let active = |world: &World| {
+            let player = &world.players[0];
+            match (skill, alternate) {
+                (SkillId::S010, false) => player.charging,
+                (SkillId::S010, true) => player.parry_ready,
+                _ => player.burning,
+            }
+        };
+        world.step(
+            vec![
+                PlayerInput { cast: Some((skill, aim)), ..Default::default() },
+                PlayerInput::default(),
+                PlayerInput::default(),
+            ],
+            dt,
+        );
+        for _ in 0..60 {
+            if active(&world) {
+                break;
+            }
+            world.step(vec![PlayerInput::default(); 3], dt);
+        }
+        assert!(active(&world), "{skill:?} alternate={alternate} must activate");
+        for player in &mut world.players[1..] {
+            player.pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+            player.hp = Fix64::from_num(0.1);
+        }
+        world.step(vec![PlayerInput::default(); 3], dt);
+        assert!(world.round_over() && world.players[0].alive && active(&world));
+
+        world.reset_round();
+        let player = &world.players[0];
+        assert!(!active(&world), "{skill:?} alternate={alternate} carried a flag across rounds");
+        assert!(!player.stealth());
+        assert!(player.kick.is_none() && player.control.is_none());
+        assert_eq!(player.windwalk_state, Fix64::ZERO);
+        assert_eq!(player.parry_cd, Fix64::ZERO);
+    }
+}
+
+#[test]
+fn deathmatch_respawn_ends_active_windwalk() {
+    let dt = Fix64::from_num(1.0 / 64.0);
+    let windwalk = SkillId::S010;
+    let idle = vec![PlayerInput::default(); 3];
+    for alternate in [false, true] {
+        let mut world = World::new(3, 991);
+        world.configure_mode(2);
+        world.configure_shrink(1000.0, 90.0);
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].forms[windwalk.as_u32() as usize] = alternate;
+        world.players[0].dur_mult = 2.0;
+        let mut inputs = idle.clone();
+        inputs[0].cast = Some((windwalk, None));
+        world.step(inputs, dt);
+        assert!(world.players[0].windwalk_state > Fix64::from_num(4.0) + dt);
+        assert!(world.players[0].stealth());
+
+        world.players[0].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+        world.players[0].hp = Fix64::from_num(0.1);
+        world.step(idle.clone(), dt);
+        assert!(!world.players[0].alive && !world.round_over());
+        for _ in 0..255 {
+            world.step(idle.clone(), dt);
+        }
+        assert!(!world.players[0].alive && world.players[0].stealth());
+        world.step(idle.clone(), dt);
+
+        let player = &world.players[0];
+        assert!(player.alive);
+        assert!(!player.stealth() && !player.charging && !player.parry_ready);
+        assert_eq!(player.windwalk_state, Fix64::ZERO);
+        assert_eq!(player.parry_cd, Fix64::ZERO);
+        assert!(player.kick.is_none());
+    }
+}
+
+#[test]
+fn next_king_round_clears_the_previous_king_death_penalty() {
+    let mut world = World::new(4, 993);
+    world.configure_mode(4);
+    world.configure_shrink(1000.0, 90.0);
+    world.obstacles.clear();
+    world.ice.clear();
+    for (slot, player) in world.players.iter_mut().enumerate() {
+        player.team = (slot / 2) as u8;
+    }
+    world.set_roles(None, &[0, 2]);
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let lava = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+    world.players[0].pos = lava;
+    world.players[0].hp = Fix64::from_num(0.1);
+    world.step(vec![PlayerInput::default(); 4], dt);
+    assert!(!world.players[0].alive && !world.round_over());
+    assert!(world.players[1].doom_remaining > Fix64::ZERO);
+    for player in &mut world.players[2..] {
+        player.pos = -lava;
+        player.hp = Fix64::from_num(0.1);
+    }
+    world.step(vec![PlayerInput::default(); 4], dt);
+    assert!(world.round_over());
+
+    world.reset_round();
+    assert!(world.players.iter().all(|player| player.alive));
+    world.step(vec![PlayerInput::default(); 4], dt);
+    assert_eq!(world.players[1].hp, world.players[1].max_hp, "old king death must not drain health in the new round");
+    assert_eq!(world.players[1].doom_remaining, Fix64::ZERO);
+}
+
+#[test]
+fn next_round_shrink_delay_uses_the_new_round_player_count() {
+    let mut world = World::new(3, 991);
+    world.configure_shrink(10.0, 30.0);
+    let first_delay = world.shrink_remaining_secs();
+    world.players[1].alive = false;
+    world.players[2].alive = false;
+    assert!(world.round_over());
+
+    world.reset_round();
+    assert!(world.players.iter().all(|player| player.alive));
+    let next_delay = world.shrink_remaining_secs();
+    assert!((next_delay - first_delay).abs() < 0.001, "first round {first_delay:.3}s, next round {next_delay:.3}s");
+}
+
 // Mirrors Game::settle_round for mode 1. Callers exercise the world and match
 // state here; client scheduling, rendering and transport are outside this test.
 fn settle_default_round(world: &mut World, meta: &mut MatchState) {
@@ -535,6 +749,55 @@ fn audit_deathmatch_repeated_deaths_snapshot_roundtrip() {
         }
         assert!(world.players[1].alive, "death {death} must be followed by respawn");
     }
+}
+
+#[test]
+fn deathmatch_respawn_does_not_carry_over_twin_projectile_silence() {
+    let mut world = World::new(2, 1005);
+    world.configure_mode(2);
+    world.configure_shrink(1000.0, 90.0);
+    world.obstacles.clear();
+    world.ice.clear();
+    let dt = Fix64::from_num(1.0 / 60.0);
+    let victim = Vec2::new(Fix64::from_num(180), Fix64::ZERO);
+    world.players[0].pos = victim;
+    world.players[1].pos = Vec2::ZERO;
+    world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+    world.step(vec![PlayerInput::default(), PlayerInput {
+        cast: Some((SkillId::S017, Some(victim))),
+        ..Default::default()
+    }], dt);
+
+    let tree = SkillId::S000.tree();
+    let idle = vec![PlayerInput::default(); 2];
+    for _ in 0..60 {
+        if world.players[0].tree_silenced(tree) { break; }
+        world.step(idle.clone(), dt);
+    }
+    assert!(world.players[0].silenced_trees[tree.index()] > Fix64::from_num(4.0));
+    world.players[0].pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+    world.players[0].hp = Fix64::from_num(0.1);
+    world.step(idle.clone(), dt);
+    assert!(!world.players[0].alive);
+    assert!(world.players[0].respawn_at.is_some());
+
+    let meta = MatchState::new(MatchConfig { game_mode: 2, ..Default::default() }, &[0, 1], 8);
+    let snapshot = pack_snapshot(&world_to_bytes(&world), &meta);
+    let (mut restored, _) = snapshot_from_bytes(&snapshot).expect("snapshot with pending respawn");
+    for _ in 0..250 {
+        if world.players[0].alive { break; }
+        world.step(idle.clone(), dt);
+        restored.step(idle.clone(), dt);
+    }
+    assert!(world.players[0].alive && restored.players[0].alive);
+    let input = vec![PlayerInput {
+        cast: Some((SkillId::S000, Some(Vec2::ZERO))),
+        ..Default::default()
+    }, PlayerInput::default()];
+    world.step(input.clone(), dt);
+    restored.step(input, dt);
+    assert!(world.players[0].caster.is_busy(), "a fresh fireball should cast immediately after respawn");
+    assert_eq!(world_to_bytes(&world), world_to_bytes(&restored));
 }
 
 #[test]

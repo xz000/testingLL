@@ -164,4 +164,8 @@ pub fn version() -> &'static str {
 // v107 propagates the match-assigned teams into World before round setup.
 // v108 waits for Last Survivor revivals and settles on the terminal Steam frame.
 // v109 distinguishes the uplink and World slots in directed recovery snapshots.
-pub const PROTOCOL_VERSION: u32 = 109;
+// v110 clears old life/round state, fixes shrink timing and corrects queued and chain casts.
+// v111 preserves the source of a pending contact hit in World snapshots.
+// v112 preserves TimeShift's cancellation of a held movement order across snapshots.
+// v113 resolves lethal contact damage through TimeShift before later combat phases.
+pub const PROTOCOL_VERSION: u32 = 113;

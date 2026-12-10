@@ -1045,7 +1045,11 @@ impl Game {
             return;
         }
         if let Some(id) = self.steam_match_id() {
-            let meta = force.then(|| format!(" meta={:016x}", crate::replay::meta_hash(&self.meta))).unwrap_or_default();
+            let meta = if force {
+                format!(" meta={:016x}", crate::replay::meta_hash(&self.meta))
+            } else {
+                String::new()
+            };
             crate::logging::log(&format!("[replay-check] match_id={id} slot={} kind={kind} seq={seq} round={} world={:016x}{meta}",
                 self.steam_my_index, self.meta.round, game_core::world_ser::state_hash(&self.world)));
         }

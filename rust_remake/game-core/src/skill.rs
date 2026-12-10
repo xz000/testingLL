@@ -285,6 +285,15 @@ pub enum SkillId {
 }
 
 impl SkillId {
+    /// The F-slot binding stays S001; the active role selects what it casts.
+    pub fn with_role_override(self, role_skill: Option<Self>) -> Self {
+        if self == Self::S001 {
+            role_skill.unwrap_or(self)
+        } else {
+            self
+        }
+    }
+
     /// 每个技能归属的技能树。
     pub fn tree(self) -> SkillTree {
         use SkillId::*;

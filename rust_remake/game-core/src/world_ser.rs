@@ -5,7 +5,7 @@
 
 use crate::fix::{Fix64, Vec2};
 use crate::meta::MatchState;
-use crate::player::{Buff, BuffKind, Cmd, Control, Kick, Player, SweepState, MAX_CMDS};
+use crate::player::{Buff, BuffKind, Cmd, Control, Kick, KickKind, Player, SweepState, MAX_CMDS};
 use crate::skill::{CastPhase, Caster, SkillId};
 use crate::world::{DeathmatchDeath, Obstacle, ProjClass, Projectile, ProjectileKind, ScatterKind, World};
 
@@ -48,6 +48,35 @@ fn fixat(b: &[u8], p: &mut usize) -> Option<Fix64> {
 }
 fn vecat(b: &[u8], p: &mut usize) -> Option<Vec2> {
     Some(Vec2::new(fixat(b, p)?, fixat(b, p)?))
+}
+
+fn wopt_kick(o: &mut Vec<u8>, kick: Option<Kick>) {
+    wu8(o, u8::from(kick.is_some()));
+    if let Some(kick) = kick {
+        wfix(o, kick.push_power);
+        wfix(o, kick.push_time);
+        wfix(o, kick.push_damage);
+        wfix(o, kick.remaining);
+        wu8(o, kick.kind as u8);
+    }
+}
+
+fn opt_kick(b: &[u8], p: &mut usize) -> Option<Option<Kick>> {
+    if u8at(b, p)? == 0 {
+        return Some(None);
+    }
+    Some(Some(Kick {
+        push_power: fixat(b, p)?,
+        push_time: fixat(b, p)?,
+        push_damage: fixat(b, p)?,
+        remaining: fixat(b, p)?,
+        kind: match u8at(b, p)? {
+            0 => KickKind::Contact,
+            1 => KickKind::BurningDash,
+            2 => KickKind::WindwalkCharge,
+            _ => return None,
+        },
+    }))
 }
 
 // ===== 快照打包（World + Meta）=====
@@ -357,6 +386,7 @@ fn encode_player(o: &mut Vec<u8>, p: &Player) {
         wu32(o, it.as_u32());
     }
     wopt_vec(o, p.move_target);
+    wu8(o, u8::from(p.awaiting_move_order_after_rewind));
     encode_caster(o, &p.caster);
     for lv in &p.skill_levels {
         wu32(o, *lv);
@@ -388,17 +418,7 @@ fn encode_player(o: &mut Vec<u8>, p: &Player) {
     }
     wopt_vec(o, p.shadow_anchor);
     wfix(o, p.shadow_window);
-    match p.kick {
-        Some(k) => {
-            wu8(o, 1);
-            wfix(o, k.push_power);
-            wfix(o, k.push_time);
-            wfix(o, k.push_damage);
-            wfix(o, k.remaining);
-            wu8(o, k.stop_on_hit as u8);
-        }
-        None => wu8(o, 0),
-    }
+    wopt_kick(o, p.kick);
     wfix(o, p.boost_soaked);
     wfix(o, p.s007_absorb);
     wfix(o, p.s007_bonus);
@@ -429,17 +449,7 @@ fn encode_player(o: &mut Vec<u8>, p: &Player) {
         }
         None => wu8(o, 0),
     }
-    match p.ricochet_kick {
-        Some(k) => {
-            wu8(o, 1);
-            wfix(o, k.push_power);
-            wfix(o, k.push_time);
-            wfix(o, k.push_damage);
-            wfix(o, k.remaining);
-            wu8(o, k.stop_on_hit as u8);
-        }
-        None => wu8(o, 0),
-    }
+    wopt_kick(o, p.ricochet_kick);
     wfix(o, p.ricochet_window);
     match p.sweep {
         Some(s) => {
@@ -551,6 +561,7 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
         items.push(crate::item::ItemId::from_u32(u32at(b, p)?)?);
     }
     let move_target = opt_vec(b, p)?;
+    let awaiting_move_order_after_rewind = u8at(b, p)? != 0;
     let mut caster = Caster::new();
     decode_caster(&mut caster, b, p)?;
     let mut skill_levels = [0u32; crate::MAX_SKILL_SLOTS];
@@ -589,17 +600,7 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
     }
     let shadow_anchor = opt_vec(b, p)?;
     let shadow_window = fixat(b, p)?;
-    let kick = if u8at(b, p)? != 0 {
-        Some(Kick {
-            push_power: fixat(b, p)?,
-            push_time: fixat(b, p)?,
-            push_damage: fixat(b, p)?,
-            remaining: fixat(b, p)?,
-            stop_on_hit: u8at(b, p)? != 0,
-        })
-    } else {
-        None
-    };
+    let kick = opt_kick(b, p)?;
     let boost_soaked = fixat(b, p)?;
     let s007_absorb = fixat(b, p)?;
     let s007_bonus = fixat(b, p)?;
@@ -612,17 +613,7 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
     let parry_ready = u8at(b, p)? != 0;
     let parry_cd = fixat(b, p)?;
     let ricochet_pending = if u8at(b, p)? != 0 { Some(fixat(b, p)?) } else { None };
-    let ricochet_kick = if u8at(b, p)? != 0 {
-        Some(Kick {
-            push_power: fixat(b, p)?,
-            push_time: fixat(b, p)?,
-            push_damage: fixat(b, p)?,
-            remaining: fixat(b, p)?,
-            stop_on_hit: u8at(b, p)? != 0,
-        })
-    } else {
-        None
-    };
+    let ricochet_kick = opt_kick(b, p)?;
     let ricochet_window = fixat(b, p)?;
     let sweep = if u8at(b, p)? != 0 {
         Some(SweepState {
@@ -700,6 +691,7 @@ fn decode_player(b: &[u8], p: &mut usize, np: usize) -> Option<Player> {
     pl.items = items;
     pl.recompute_item_fx();
     pl.move_target = move_target;
+    pl.awaiting_move_order_after_rewind = awaiting_move_order_after_rewind;
     pl.caster = caster;
     pl.skill_levels = skill_levels;
     pl.last_hit_by = last_hit_by;

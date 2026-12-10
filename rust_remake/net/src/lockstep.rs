@@ -51,10 +51,15 @@ struct InputBuffer {
 impl InputBuffer {
     const ACTION_LIMIT: usize = 64;
 
+    fn is_chain_action(input: &game_core::world::PlayerInput) -> bool {
+        matches!(input.cast, Some((game_core::skill::SkillId::S031, _)))
+    }
+
     fn push(&mut self, bytes: Vec<u8>) {
         use game_core::netcode::decode_player_input;
         if let Ok(input) = decode_player_input(&bytes) {
-            if input.phoenix_order || input.stop_move || input.clear_queue || !input.queued.is_empty() {
+            let chain_action = Self::is_chain_action(&input);
+            if chain_action || input.phoenix_order || input.stop_move || input.clear_queue || !input.queued.is_empty() {
                 if self.actions.len() < Self::ACTION_LIMIT {
                     self.actions.push_back(input);
                     self.latest = None;
@@ -65,10 +70,10 @@ impl InputBuffer {
                     eprintln!("[net] input action buffer full; dropping new discrete actions");
                     self.overflow_reported = true;
                 }
-                // Keep fresh movement and cast intent even when the action buffer is full.
+                // Preserve continuous intent when the bounded action queue is full.
                 self.latest = Some(game_core::netcode::encode_player_input(&game_core::world::PlayerInput {
                     set_target: input.set_target,
-                    cast: input.cast,
+                    cast: if chain_action { None } else { input.cast },
                     ..Default::default()
                 }));
                 return;
@@ -84,9 +89,9 @@ impl InputBuffer {
     fn take_for_frame(&mut self) -> Vec<u8> {
         use game_core::netcode::{decode_player_input, encode_player_input};
         if let Some(mut action) = self.actions.pop_front() {
-            if self.has_pending() {
-                // Cast is sent as current intent until World accepts it. Older
-                // action samples must not extend a cast the player has withdrawn.
+            if self.has_pending() && !Self::is_chain_action(&action) {
+                // Ordinary casts are current intent. S031 is a single action that
+                // must survive later movement or idle samples.
                 action.cast = None;
             }
             self.held_target = action.set_target;
@@ -2375,6 +2380,29 @@ mod tests {
     }
 
     #[test]
+    fn room_state_keeps_one_chain_action_before_new_movement() {
+        use game_core::{fix::{Fix64, Vec2}, netcode::{decode_player_input, encode_player_input}, skill::SkillId, world::PlayerInput};
+        let (ht, ct) = pair();
+        let mut host = HostLockstep::new(ht, 2, true);
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let target = Vec2::new(Fix64::from_num(9), Fix64::ZERO);
+        let chain_action = Some((SkillId::S031, None));
+        for input in [
+            PlayerInput { cast: chain_action, clear_queue: true, ..Default::default() },
+            PlayerInput { set_target: Some(target), ..Default::default() },
+        ] {
+            client.send_room_state(true, false, &encode_player_input(&input)).unwrap();
+        }
+        host.poll(&mut [0; 4096]);
+        for (cast, move_to, clear) in [(chain_action, None, true), (None, Some(target), false), (None, Some(target), false)] {
+            let (_, frame) = host.try_emit().unwrap();
+            let input = decode_player_input(&frame[1].1).unwrap();
+            assert_eq!((input.cast, input.set_target, input.clear_queue), (cast, move_to, clear));
+        }
+    }
+
+    #[test]
     fn room_state_preserves_action_before_new_movement() {
         use game_core::{fix::{Fix64, Vec2}, netcode::{decode_player_input, encode_player_input}, world::PlayerInput};
         let (ht, ct) = pair();
@@ -2466,6 +2494,73 @@ mod tests {
         let held = game_core::netcode::decode_player_input(&second.iter().find(|(i, _)| *i == 1).unwrap().1).unwrap();
         assert_eq!(held.set_target, Some(target));
         assert!(!held.phoenix_order, "AUDIT_PHOENIX_EDGE_REPEAT: held 输入不应重复新点地指令");
+    }
+
+    #[test]
+    fn timeshift_ignores_a_held_lockstep_target_until_a_new_click() {
+        use game_core::fix::{Fix64, Vec2};
+        use game_core::netcode::{decode_player_input, encode_player_input};
+        use game_core::skill::SkillId;
+        use game_core::world::{PlayerInput, World};
+        use game_core::world_ser::world_to_bytes;
+
+        let (ht, ct) = pair();
+        let host_peer = Peer::Udp(ct.peer_addr);
+        let mut host = HostLockstep::new(ht, 2, true);
+        let mut client = ClientLockstep::new(ct, 1, host_peer);
+        let mut buf = [0; 4096];
+        let dt = Fix64::from_num(1.0 / 64.0);
+        let mut world = World::new(2, 956);
+        world.sandbox = true;
+        world.obstacles.clear();
+        world.ice.clear();
+        world.players[0].pos = Vec2::new(Fix64::ZERO, Fix64::from_num(500));
+        world.players[1].pos = Vec2::ZERO;
+        let mut replica = world.clone();
+
+        let mut tick = |world: &mut World, input: Option<PlayerInput>| {
+            if let Some(input) = input {
+                client.send_room_state(true, false, &encode_player_input(&input)).unwrap();
+            }
+            host.poll(&mut buf);
+            let (_, frame) = host.try_emit().unwrap();
+            let received = client.step_frame(&mut buf).unwrap().unwrap();
+            assert_eq!(frame, received);
+            for (world, entries) in [(world, frame), (&mut replica, received)] {
+                let mut inputs = vec![PlayerInput::default(); 2];
+                for (slot, bytes) in entries {
+                    inputs[usize::from(slot)] = decode_player_input(&bytes).unwrap();
+                }
+                world.step(inputs, dt);
+            }
+        };
+
+        tick(&mut world, Some(PlayerInput { cast: Some((SkillId::S006, None)), ..Default::default() }));
+        let anchor = world.players[1].rewind.expect("client cast must arm TimeShift").pos;
+        for _ in 0..30 {
+            tick(&mut world, None);
+        }
+        let target = Vec2::new(Fix64::from_num(2500), Fix64::ZERO);
+        let click = PlayerInput { set_target: Some(target), phoenix_order: true, ..Default::default() };
+        tick(&mut world, Some(click.clone()));
+        assert_eq!(world.players[1].move_target, Some(target));
+        for _ in 0..240 {
+            if world.players[1].rewind.is_none() {
+                break;
+            }
+            tick(&mut world, None);
+        }
+        assert!(world.players[1].rewind.is_none());
+        for _ in 0..6 {
+            tick(&mut world, None);
+        }
+        assert_eq!(world.players[1].pos, anchor);
+        assert!(world.players[1].move_target.is_none());
+
+        tick(&mut world, Some(click));
+        assert_eq!(world.players[1].move_target, Some(target));
+        assert!(world.players[1].pos.x > anchor.x);
+        assert_eq!(world_to_bytes(&world), world_to_bytes(&replica));
     }
 
     #[test]

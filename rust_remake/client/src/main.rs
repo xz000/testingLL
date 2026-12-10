@@ -773,6 +773,13 @@ struct MatchMenuKeys {
     enter: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum MatchInput {
+    Gameplay,
+    Overlay,
+    LeftMatch,
+}
+
 impl MatchMenuKeys {
     fn press(&mut self, key: &winit::keyboard::Key) {
         use winit::keyboard::{Key, NamedKey};
@@ -1719,6 +1726,7 @@ struct Game {
     #[cfg(feature = "steam")]
     match_regen: f64,
     /// 队伍数（B2）：1=FFA；国王模式强制 2。
+    #[cfg(feature = "steam")]
     match_teams: u8,
     /// Steam：房间界面是否展开「邀请好友」面板（I 开关；不是模态，房间网络逻辑照常每帧跑）。
     #[cfg(feature = "steam")]
@@ -1885,6 +1893,14 @@ fn load_cjk_font(ctx: &mut Context) -> GameResult<()> {
 #[inline]
 fn ime_commit_suppresses_ascii(frame: u64, last_ime_commit_frame: u64) -> bool {
     last_ime_commit_frame == frame
+}
+
+fn sample_pending_cast(pending: &mut Option<(SkillId, Option<Vec2>)>) -> Option<(SkillId, Option<Vec2>)> {
+    if matches!(pending, Some((SkillId::S031, _))) {
+        pending.take()
+    } else {
+        *pending
+    }
 }
 
 impl Game {
@@ -2432,6 +2448,7 @@ impl Game {
             create_confirm_pending: false,
             #[cfg(feature = "steam")]
             match_regen: init_regen,
+            #[cfg(feature = "steam")]
             match_teams: 1,
             #[cfg(feature = "steam")]
             match_rounds: init_rounds,
@@ -3249,10 +3266,11 @@ impl Game {
     /// 该技能当前是否「可施法」（按键门控用）：未在施法/后摇，且冷却剩余 <= 预输入余量。
     /// 帧同步有固有延迟（本地世界可能落后权威若干帧），故留一小撮 lead，而非严格 == 0。
     fn skill_cast_ready(&self, skill: SkillId) -> bool {
-        let me = self.self_index();
+        let me = self.self_index() as usize;
+        let skill = skill.with_role_override(self.world.f_override.get(me).copied().flatten());
         self.world
             .players
-            .get(me as usize)
+            .get(me)
             .map(|p| {
                 !p.caster.is_busy()
                     && p.caster.cooldown_remaining(skill) <= Fix64::from_num(CAST_READY_LEAD_SECS)
@@ -3477,11 +3495,12 @@ impl Game {
             return PlayerInput::default();
         }
         let set_target = self.player_target;
-        // 施法与移动都是**持续电平量**：在「施法被世界接受」（自己角色进入 is_busy）前持续重发，
+        // 锁链附加（S031）不会进入 is_busy，只采样一次，由房主的离散动作缓冲保留。
+        // 其他施法与移动都是**持续电平量**：在「施法被世界接受」（自己角色进入 is_busy）前持续重发，
         // 由 `note_self_cast` 在接受的那一帧清除。这样：
         //   - 帧同步下不会因 host 输入缓存覆盖而丢失施法指令（否则要点多次/迟滞，同移动 take 的回归）；
         //   - 施法一旦被接受立即清，冷却归零不会自动重放（问题 2）。
-        let cast = self.pending_cast;
+        let cast = sample_pending_cast(&mut self.pending_cast);
         let queued = self.queued_cmds.drain(..).collect();
         let clear_queue = self.pending_clear_signal;
         let stop_move = self.pending_stop_signal;
@@ -5393,6 +5412,42 @@ impl Game {
             }
         }
         false
+    }
+
+    fn route_match_input(&mut self, ctx: &mut Context, keys: &MatchMenuKeys) -> MatchInput {
+        #[cfg(feature = "steam")]
+        {
+            // Always drain chat messages; an open overlay already prevents chat from taking input.
+            let chat_used = self.combat_chat_update(ctx);
+            if self.pause_confirm {
+                self.pause_confirm_update(ctx, keys);
+                return MatchInput::Overlay;
+            }
+            if chat_used {
+                return MatchInput::Overlay;
+            }
+        }
+
+        let menu_was_open = self.escape_menu;
+        if self.escape_menu_update(ctx, keys) {
+            return MatchInput::LeftMatch;
+        }
+        if menu_was_open || self.escape_menu {
+            return MatchInput::Overlay;
+        }
+
+        #[cfg(feature = "steam")]
+        if self.steam_active()
+            && matches!(self.meta.phase, MatchPhase::Learning | MatchPhase::Fighting)
+            && !self.steam_rejoin_handshaking
+            && !self.steam_migrating
+        {
+            self.steam_pause_try_open(ctx);
+            if self.pause_confirm {
+                return MatchInput::Overlay;
+            }
+        }
+        MatchInput::Gameplay
     }
 
     /// 窗口化时要用的窗口尺寸（固定档；自适应则按当前显示器物理尺寸算）。
@@ -7923,55 +7978,16 @@ impl event::EventHandler for Game {
             return Ok(());
         }
 
-        #[cfg(feature = "steam")]
-        let combat_chat_used = self.combat_chat_update(ctx);
-        #[cfg(not(feature = "steam"))]
-        let combat_chat_used = false;
-        // 对局内 Esc 菜单（EXIT_MENU_RECONNECT_PLAN.md E1）：本地 UI 覆盖，不暂停多人世界，仅门控本地输入。
-        let escape_menu_was_open = self.escape_menu;
-        #[cfg(feature = "steam")]
-        let pause_modal = self.pause_confirm;
-        #[cfg(not(feature = "steam"))]
-        let pause_modal = false;
-        if is_in_match(self.app) {
-            // R7：暂停确认框优先于 Esc 菜单消费按键（Esc/再次按暂停键=取消），否则按一次 Esc 会
-            // 既取消确认框又打开退出菜单。确认框**不**本帧 return（网络 tick 照常跑）。
-            #[cfg(feature = "steam")]
-            {
-                if pause_modal {
-                    self.pause_confirm_update(ctx, &match_menu_keys);
-                }
-                // 关键：用**帧初**的 `pause_modal` 判定，而非更新后的 `pause_confirm`。
-                // 否则「确认框打开→本帧按 Esc 取消」会把 pause_confirm 置回 false，紧接着同一帧的
-                // escape_menu_update 又用**同一个 Esc** 打开退出菜单（这正是实测到的 bug）。
-                if !combat_chat_used && !pause_modal && self.escape_menu_update(ctx, &match_menu_keys) {
-                    return Ok(()); // 已「返回主菜单」或「退出游戏」
-                }
-                // 按暂停键弹确认框（未开菜单、非确认框处理帧）；实际发送由 host/client 分支完成。
-                if !combat_chat_used
-                    && !pause_modal
-                    && !self.pause_confirm
-                    && self.steam_active()
-                    && !self.escape_menu
-                    && self.meta.phase == MatchPhase::Fighting
-                    && !self.steam_rejoin_handshaking
-                    && !self.steam_migrating
-                {
-                    self.steam_pause_try_open(ctx);
-                }
-            }
-            #[cfg(not(feature = "steam"))]
-            {
-                if self.escape_menu_update(ctx, &match_menu_keys) {
-                    return Ok(()); // 已「返回主菜单」或「退出游戏」
-                }
-            }
-            // 单机/训练场：本地是唯一权威，可真暂停（跳过本帧模拟）。
-            if self.escape_menu && self.app == AppState::Solo {
-                self.accumulator = 0.0;
-                return Ok(());
-            }
+        let match_input = self.route_match_input(ctx, &match_menu_keys);
+        if match_input == MatchInput::LeftMatch {
+            return Ok(());
         }
+        // 单机/训练场的 Esc 菜单仍暂停模拟。联机只让界面接管本次输入，网络与时钟继续推进。
+        if self.escape_menu && self.app == AppState::Solo {
+            self.accumulator = 0.0;
+            return Ok(());
+        }
+        let gameplay_input = match_input == MatchInput::Gameplay;
 
         // 全局帧计数（用于 Steam 周期性自检的节流：自栅栏 / 孤岛检测等）+ 重连后刷新大厅状态。
         #[cfg(feature = "steam")]
@@ -8005,7 +8021,7 @@ impl event::EventHandler for Game {
                 use ggez::input::keyboard::Key;
                 let q = ctx.keyboard.is_logical_key_just_pressed(&Key::Character("q".into()))
                     || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("Q".into()));
-                if q && !self.escape_menu {
+                if q && gameplay_input {
                     eprintln!("[meta] finished -> back to main menu");
                     // 098c `yx`（Rescue）是终局过场的第二音；我们在离开结算画面时播一次。
                     self.audio.play(audio::AudioCue::AnnFinish);
@@ -8026,7 +8042,7 @@ impl event::EventHandler for Game {
                         false
                     }
                 };
-                if !self.escape_menu && !escape_menu_was_open && !pause_modal && !paused {
+                if gameplay_input && !paused {
                     self.poll_learning(ctx);
                     self.poll_growth_buy(ctx);
                     self.poll_shop(ctx);
@@ -8034,11 +8050,6 @@ impl event::EventHandler for Game {
                     if ctx.mouse.button_just_pressed(ggez::input::mouse::MouseButton::Left) {
                         self.learn_dispatch_click(ctx);
                     }
-                }
-                // R7e：学习期也支持按暂停键（弹确认框 → 确认后置 `pause_pending`）。
-                #[cfg(feature = "steam")]
-                if self.steam_active() && !self.escape_menu {
-                    self.steam_pause_try_open(ctx);
                 }
                 // Steam 联机：学习期轻量网络节拍（心跳 + 静态快照 + 掉线判定 + 归队握手）。
                 #[cfg(feature = "steam")]
@@ -8070,7 +8081,7 @@ impl event::EventHandler for Game {
                     let done = space_just(ctx)
                         || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("p".into()))
                         || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("P".into()));
-                    if done && !self.escape_menu && !escape_menu_was_open {
+                    if done && gameplay_input {
                         eprintln!("[solo] config done -> manual start");
                         if self.meta.is_first_config() {
                             self.meta.finish_first_round_config();
@@ -8160,10 +8171,7 @@ impl event::EventHandler for Game {
                 Ok(())
             }
             MatchPhase::Fighting => {
-                // 退出对局统一走「对局内 Esc 菜单」（`escape_menu_update`，见 EXIT_MENU_RECONNECT_PLAN.md E1）：
-                // 这里不再直接读 Esc，否则会与菜单同帧冲突、立即退回主菜单。
-                // 每帧轮询输入（技能键 / 鼠标）；菜单打开时 `poll_input` 自行早退。
-                if !combat_chat_used && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle) {
+                if gameplay_input && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle) {
                     self.poll_input(ctx);
                 }
                 self.accumulator = accumulate_tick(self.accumulator, dt);
@@ -9022,8 +9030,6 @@ impl event::EventHandler for Game {
                     }
                 }
                 } // end 非 Steam 分支
-                // 注：施法命令 `pending_cast` 已在 `local_player_input()` 里随编码消费（take），
-                // 不需要这里按 `is_windup()` 反推清除（那段逻辑对零前摇技能永不成立，且查的是硬编码 PLAYER_ID）。
                 // 本局结束 → 结算并进入学习/技能配置阶段。
                 // 训练场（Solo）额外规则：**玩家阵亡也算本轮结束**（否则靶子互不打，会卡着干等）。
                 let is_solo = self.app == AppState::Solo;
@@ -14569,13 +14575,30 @@ struct GameApp {
     ime_allowed: bool,
 }
 
+impl GameApp {
+    fn sync_ime_allowed(&mut self) {
+        let window = self.ctx.gfx.window();
+        let allowed = window.has_focus() && self.game.editing_text();
+        if allowed != self.ime_allowed {
+            self.ime_allowed = allowed;
+            if !allowed {
+                self.game.ime_composing = false;
+                // Keys held during composition must be pressed again to control the game.
+                self.ctx.keyboard.pressed_logical_keys.clear();
+                self.ctx.keyboard.pressed_physical_keys.clear();
+                self.ctx.keyboard.save_keyboard_state();
+                self.game.ime_shortcuts = ImeShortcutInput::default();
+                self.game.match_menu_keys = MatchMenuKeys::default();
+            }
+            // This controls the window's text input context, leaving the player's input mode alone.
+            window.set_ime_allowed(allowed);
+        }
+    }
+}
+
 impl winit::application::ApplicationHandler for GameApp {
     fn resumed(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
-        // 启用 IME（中文输入法）。窗口在 ContextBuilder::build 时已创建，此处仅打开 IME 能力。
-        if !self.ime_allowed {
-            self.ctx.gfx.window().set_ime_allowed(true);
-            self.ime_allowed = true;
-        }
+        self.sync_ime_allowed();
     }
 
     fn new_events(
@@ -14616,16 +14639,21 @@ impl winit::application::ApplicationHandler for GameApp {
         mut event: winit::event::WindowEvent,
     ) {
         use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
+        if let WindowEvent::KeyboardInput { event, is_synthetic, .. } = &event {
+            let repeats_cleared_key = event.repeat
+                && !self.game.editing_text()
+                && !self.ctx.keyboard.is_physical_key_pressed(&event.physical_key);
+            if event.state == ElementState::Pressed && (*is_synthetic || repeats_cleared_key) {
+                return;
+            }
+        }
         ggez::event::process_window_event(&mut self.ctx, &mut window_id, &mut event);
         match event {
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                // winit 0.30 统一用 IME 事件报告文本输入：
-                // - 普通键盘字符（英文/数字/标点）与中文输入法组合提交都走 `Ime::Commit`；
-                //   （本机 IME 已在 `resumed` 里 set_ime_allowed(true)）
+            WindowEvent::Ime(Ime::Commit(text)) if self.ime_allowed && self.game.editing_text() => {
                 self.game.ime_composing = false;
                 self.game.on_text_input(&text);
             }
-            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+            WindowEvent::Ime(Ime::Preedit(text, _)) if self.ime_allowed && self.game.editing_text() => {
                 // 拼音组合中：非空 = 正在预编辑。期间屏蔽手工 ASCII 插入（见 `ime_composing`）。
                 #[cfg(feature = "steam")]
                 if self.game.text_focus() == Some(TextField::Chat)
@@ -14663,9 +14691,10 @@ impl winit::application::ApplicationHandler for GameApp {
             }
             WindowEvent::Focused(gained) => {
                 let _ = self.game.focus_event(&mut self.ctx, gained);
+                self.sync_ime_allowed();
             }
-            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-                if event.state == ElementState::Pressed && !event.repeat && !is_synthetic
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && !event.repeat
                     && is_in_match(self.game.app) && !self.game.editing_text()
                 {
                     self.game.match_menu_keys.press(&event.logical_key);
@@ -14760,6 +14789,7 @@ impl winit::application::ApplicationHandler for GameApp {
             event_loop.exit();
             return;
         }
+        self.sync_ime_allowed();
         if let Err(e) = self.ctx.gfx.begin_frame() {
             eprintln!("Error on begin_frame: {e:?}");
             event_loop.exit();
@@ -14904,6 +14934,42 @@ fn main() -> GameResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn red_chain_one_press_only_induces_once() {
+        use super::{sample_pending_cast, Fix64, PlayerInput, SkillId, Vec2, World};
+        let mut world = World::new(2, 7202);
+        world.obstacles.clear();
+        world.sandbox = true;
+        world.configure_regen(0.0);
+        world.players[0].pos = Vec2::ZERO;
+        world.players[0].forms[SkillId::S019.as_u32() as usize] = true;
+        let ally = Vec2::new(Fix64::from_num(360), Fix64::ZERO);
+        world.players[1].pos = ally;
+        world.players[1].team = world.players[0].team;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        world.step(vec![PlayerInput {
+            cast: Some((SkillId::S019, Some(ally))), ..Default::default()
+        }, PlayerInput::default()], dt);
+        for _ in 0..60 { world.step(vec![PlayerInput::default(); 2], dt); }
+        assert!(world.projectiles.iter().any(|p| matches!(p.kind, game_core::world::ProjectileKind::Tether { beam: true, .. })));
+        assert!(!world.players[0].caster.is_busy());
+
+        let hp = world.players[0].hp;
+        let mut pending = Some((SkillId::S031, None));
+        for _ in 0..90 {
+            world.step(vec![PlayerInput {
+                cast: sample_pending_cast(&mut pending), ..Default::default()
+            }, PlayerInput::default()], dt);
+        }
+        assert_eq!(world.players[0].hp, hp - Fix64::from_num(4));
+
+        pending = Some((SkillId::S031, None));
+        world.step(vec![PlayerInput {
+            cast: sample_pending_cast(&mut pending), ..Default::default()
+        }, PlayerInput::default()], dt);
+        assert_eq!(world.players[0].hp, hp - Fix64::from_num(8));
+    }
+
     #[cfg(feature = "steam")]
     #[test]
     fn an_evicted_learning_config_is_resent_until_the_transport_accepts_it() {
@@ -15062,6 +15128,89 @@ mod tests {
         assert_eq!((posthumous.total_kills, posthumous.score), (1, 1));
         assert_eq!(posthumous.current_streak, 0);
         assert_eq!(meta.profiles[0].current_streak, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "steam")]
+    fn steam_ffa_next_round_clears_live_combat_effects() {
+        use super::{
+            authority_inputs, prepare_battle_world, settle_steam_round_frame, Fix64, MatchConfig,
+            MatchPhase, MatchState, PlayerInput, Vec2, World,
+        };
+        use game_core::{netcode::encode_player_input, skill::SkillId};
+
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let fireball = SkillId::S000;
+        let twins = SkillId::S017;
+        let mut world = World::new(3, 1005);
+        world.configure_shrink(1000.0, 90.0);
+        world.obstacles.clear();
+        world.ice.clear();
+        let victim = Vec2::new(Fix64::from_num(180), Fix64::ZERO);
+        world.players[0].pos = victim;
+        world.players[1].pos = Vec2::ZERO;
+        world.players[2].pos = Vec2::new(Fix64::ZERO, Fix64::from_num(300));
+        world.players[1].forms[twins.as_u32() as usize] = true;
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1, 2], game_core::MAX_SKILL_SLOTS);
+        meta.enter_first_round();
+
+        let step = |world: &mut World, inputs: [PlayerInput; 3]| {
+            let frame = inputs
+                .iter()
+                .enumerate()
+                .map(|(slot, input)| (slot as u8, encode_player_input(input)))
+                .collect();
+            world.step(authority_inputs(3, frame), dt);
+        };
+        let cast = |world: &mut World, slot: usize, skill, target| {
+            let mut inputs = std::array::from_fn(|_| PlayerInput::default());
+            inputs[slot].cast = Some((skill, Some(target)));
+            step(world, inputs);
+        };
+        let idle = |world: &mut World| step(world, std::array::from_fn(|_| PlayerInput::default()));
+
+        cast(&mut world, 1, twins, victim);
+        for _ in 0..60 {
+            if world.players[0].tree_silenced(fireball.tree()) {
+                break;
+            }
+            idle(&mut world);
+        }
+        assert!(world.players[0].tree_silenced(fireball.tree()), "twins must hit the surviving player");
+        cast(&mut world, 0, fireball, Vec2::ZERO);
+        assert!(!world.players[0].caster.is_busy(), "silence must block the fireball in round one");
+
+        let aim = world.players[0].pos;
+        cast(&mut world, 2, fireball, aim);
+        for _ in 0..60 {
+            if world.players[0].kb_vel != Vec2::ZERO {
+                break;
+            }
+            idle(&mut world);
+        }
+        assert_ne!(world.players[0].kb_vel, Vec2::ZERO, "the fireball must knock back the survivor");
+
+        // End the round through environmental damage while both effects are active.
+        for player in &mut world.players[1..] {
+            player.pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+            player.hp = Fix64::from_num(0.1);
+        }
+        idle(&mut world);
+        assert!(world.players[0].alive && world.players[0].tree_silenced(fireball.tree()));
+        assert_ne!(world.players[0].kb_vel, Vec2::ZERO);
+        assert!(settle_steam_round_frame(&mut world, &mut meta, 200));
+        assert_eq!(meta.phase, MatchPhase::Learning);
+
+        assert!(meta.tick_learning(meta.learn_remaining));
+        prepare_battle_world(&mut world, &meta);
+        assert_eq!(meta.round, 2);
+        let spawn = world.players[0].pos;
+        idle(&mut world);
+        assert_eq!(world.players[0].pos, spawn, "the first idle frame must keep the spawn position");
+        assert_eq!(world.players[0].kb_vel, Vec2::ZERO);
+        assert!(!world.players[0].tree_silenced(fireball.tree()));
+        cast(&mut world, 0, fireball, Vec2::ZERO);
+        assert!(world.players[0].caster.is_busy(), "the new round must allow a fresh fireball");
     }
 
     #[test]
