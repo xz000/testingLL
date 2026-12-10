@@ -168,4 +168,5 @@ pub fn version() -> &'static str {
 // v111 preserves the source of a pending contact hit in World snapshots.
 // v112 preserves TimeShift's cancellation of a held movement order across snapshots.
 // v113 resolves lethal contact damage through TimeShift before later combat phases.
-pub const PROTOCOL_VERSION: u32 = 113;
+// v114 lets stop and direct move orders interrupt a cast before its release.
+pub const PROTOCOL_VERSION: u32 = 114;

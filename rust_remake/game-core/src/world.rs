@@ -1009,7 +1009,13 @@ impl World {
             }
             // The right-click edge survives lockstep buffering. A held target alone
             // is not a new order, even if it arrives after the rewind frame.
-            if pi.phoenix_order && pi.set_target.is_some() {
+            let direct_move = pi.phoenix_order && pi.set_target.is_some();
+            if (pi.stop_move || direct_move)
+                && matches!(p.caster.phase(), crate::skill::CastPhase::Windup { .. })
+            {
+                p.caster.interrupt();
+            }
+            if direct_move {
                 p.awaiting_move_order_after_rewind = false;
             }
             for c in pi.queued.iter().copied() {
@@ -14438,6 +14444,61 @@ mod tests {
             "clear_queue 应阻止第二条移动执行，实际 x={:?}",
             world.players[0].pos
         );
+    }
+
+    #[test]
+    fn stop_and_direct_move_cancel_smiting_on_its_release_frame() {
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let target = Vec2::new(Fix64::from_num(200), Fix64::ZERO);
+        for move_order in [false, true] {
+            let mut world = World::new(1, 104);
+            world.players[0].pos = Vec2::ZERO;
+            world.step(vec![PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() }], dt);
+            loop {
+                match world.players[0].caster.phase() {
+                    crate::skill::CastPhase::Windup { remaining, .. } if remaining > dt => {
+                        world.step(vec![PlayerInput::default()], dt);
+                    }
+                    crate::skill::CastPhase::Windup { .. } => break,
+                    phase => panic!("expected S001 windup, got {phase:?}"),
+                }
+            }
+            world.step(vec![PlayerInput {
+                clear_queue: true,
+                stop_move: !move_order,
+                phoenix_order: move_order,
+                set_target: move_order.then_some(target),
+                ..Default::default()
+            }], dt);
+            let p = &world.players[0];
+            assert_eq!(p.caster.phase(), crate::skill::CastPhase::Idle);
+            assert_eq!(p.caster.cooldown_remaining(SkillId::S001), Fix64::ZERO);
+            assert_eq!(p.move_target, move_order.then_some(target));
+        }
+    }
+
+    #[test]
+    fn held_target_and_queued_move_preserve_windup_and_stop_after_release_keeps_cooldown() {
+        let mut world = World::new(1, 104);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let target = Vec2::new(Fix64::from_num(200), Fix64::ZERO);
+        world.step(vec![PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() }], dt);
+        for input in [
+            PlayerInput { set_target: Some(target), ..Default::default() },
+            PlayerInput { queued: vec![Cmd::Move(target)], phoenix_order: true, ..Default::default() },
+        ] {
+            world.step(vec![input], dt);
+            assert!(matches!(world.players[0].caster.phase(), crate::skill::CastPhase::Windup { .. }));
+        }
+        for _ in 0..60 {
+            if world.players[0].caster.cooldown_remaining(SkillId::S001) > Fix64::ZERO { break; }
+            world.step(vec![PlayerInput::default()], dt);
+        }
+        let cooldown = world.players[0].caster.cooldown_remaining(SkillId::S001);
+        assert!(cooldown > dt);
+        world.step(vec![PlayerInput { stop_move: true, clear_queue: true, ..Default::default() }], dt);
+        assert_eq!(world.players[0].caster.cooldown_remaining(SkillId::S001), cooldown - dt);
+        assert!(matches!(world.players[0].caster.phase(), crate::skill::CastPhase::Recovery { .. }));
     }
 
     #[test]
