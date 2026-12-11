@@ -325,15 +325,11 @@ impl<T: Transport> HostLockstep<T> {
         self.snapshot = Some((world_bytes, seq));
     }
 
-    /// Switch the recovery layout together with its snapshot, after the first
-    /// shop has been verified. The old snapshot may still use room slots.
-    pub fn commit_world_slot_layout(&mut self, snapshot: impl FnOnce() -> Vec<u8>) {
-        if !self.recovery_uses_world_slots
-            && self.participants_orig.iter().enumerate().any(|(i, &slot)| i != usize::from(slot))
-        {
-            self.set_snapshot(snapshot(), self.next_seq);
-            self.recovery_uses_world_slots = true;
-        }
+    /// Commit the verified shop state at the next combat frame. The learning
+    /// snapshot can have the same sequence even when its phase or roster differs.
+    pub fn commit_combat_snapshot(&mut self, world_bytes: Vec<u8>) {
+        self.set_snapshot(world_bytes, self.next_seq);
+        self.recovery_uses_world_slots = true;
     }
 
     /// 读当前快照（若有）。用于测试/断言。
@@ -3276,6 +3272,58 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_at_shop_commit_uses_combat_snapshot_at_the_same_sequence() {
+        use game_core::item::ItemId;
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
+        let (ht, ct) = pair();
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut host = HostLockstep::new(ht, 2, true);
+        host.set_client_identities(&[Some(2000)]);
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let mut rcv = vec![0; 256 * 1024];
+        let mut shop = MatchState::new(MatchConfig::default(), &[0, 1], 42);
+        shop.begin_first_round_config();
+        let world = world_to_bytes(&World::new(2, 42));
+
+        for first_round in [true, false] {
+            let seq = host.next_seq();
+            assert_eq!(shop.phase, MatchPhase::Learning);
+            host.set_snapshot(pack_snapshot(&world, &shop), seq);
+
+            assert!(shop.profiles[1].buy_item(ItemId::Boots1));
+            if first_round {
+                shop.finish_first_round_config();
+            } else {
+                shop.start_next_round();
+            }
+            let combat = pack_snapshot(&world, &shop);
+            host.reset_cfgs();
+            host.reset_round_inputs();
+            host.commit_combat_snapshot(combat.clone());
+            client.send_room_state(true, false, &default_input_bytes()).unwrap();
+            client.send_reconnect_req(2000).unwrap();
+            host.poll_with_recovery_snapshot(&mut rcv, || combat.clone());
+
+            let restored = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("recovery reply");
+            assert_eq!((restored.seq, restored.meta.phase), (seq, MatchPhase::Fighting));
+            assert_eq!(restored.index, 1);
+            assert_eq!(restored.meta.profiles[1].gold, shop.profiles[1].gold);
+            assert_eq!(restored.meta.profiles[1].items, vec![ItemId::Boots1]);
+            if first_round {
+                assert!(shop.profiles[1].sell_item(ItemId::Boots1));
+                shop.finish_round(vec![0, 1]);
+                host.try_emit().unwrap();
+                for _ in 0..RECONNECT_RESP_INTERVAL {
+                    host.poll(&mut rcv);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn audit_sparse_reconnect_snapshot_uses_world_index() {
         use game_core::meta::{MatchConfig, MatchState};
         use game_core::world::World;
@@ -3312,7 +3360,7 @@ mod tests {
         assert!(first_shop.meta.is_first_config());
         assert_eq!(first_shop.index, 2, "first shop uses room slots");
 
-        host.commit_world_slot_layout(|| snapshot(&[0, 1], false));
+        host.commit_combat_snapshot(snapshot(&[0, 1], false));
         host.reconnect_cooldown.fill(0);
         // A restarted client has no trustworthy copy of either slot.
         let mut client = ClientLockstep::new(client.into_transport(), 0, host_peer);

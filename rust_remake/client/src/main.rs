@@ -8387,10 +8387,8 @@ impl event::EventHandler for Game {
                             {
                                 host.reset_cfgs();
                                 host.reset_round_inputs();
-                                host.commit_world_slot_layout(|| {
-                                    let world = game_core::world_ser::world_to_bytes(&self.world);
-                                    game_core::world_ser::pack_snapshot(&world, &self.meta)
-                                });
+                                let world = game_core::world_ser::world_to_bytes(&self.world);
+                                host.commit_combat_snapshot(game_core::world_ser::pack_snapshot(&world, &self.meta));
                                 self.net_cfg = NetCfgSync::Idle;
                                 self.steam_cfg_wait_since = 0.0;
                                 self.log_steam_shop_verified();
