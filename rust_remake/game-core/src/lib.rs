@@ -169,4 +169,5 @@ pub fn version() -> &'static str {
 // v112 preserves TimeShift's cancellation of a held movement order across snapshots.
 // v113 resolves lethal contact damage through TimeShift before later combat phases.
 // v114 lets stop and direct move orders interrupt a cast before its release.
-pub const PROTOCOL_VERSION: u32 = 114;
+// v115 allows a different valid direct cast to replace an unreleased cast.
+pub const PROTOCOL_VERSION: u32 = 115;

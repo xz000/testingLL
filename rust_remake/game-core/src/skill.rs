@@ -1125,7 +1125,7 @@ impl Caster {
         self.cooldowns = cooldowns;
     }
 
-    /// 是否正处于施法/后摇中（不能再次施放）。
+    /// 是否正处于施法或后摇中。
     pub fn is_busy(&self) -> bool {
         !matches!(self.phase, CastPhase::Idle)
     }
@@ -1133,6 +1133,16 @@ impl Caster {
     /// 是否正处于前摇（施法准备）中。前摇期间不能移动。
     pub fn is_windup(&self) -> bool {
         matches!(self.phase, CastPhase::Windup { .. })
+    }
+
+    /// A different cast can replace windup. Repeated input for the same cast
+    /// must leave its timer running.
+    pub fn can_start_cast(&self, skill: SkillId) -> bool {
+        match self.phase {
+            CastPhase::Idle => true,
+            CastPhase::Windup { id, .. } => id != skill,
+            CastPhase::Recovery { .. } => false,
+        }
     }
 
     /// 尝试开始施法。校验冷却、前/后摇与目标有效性。
@@ -1144,7 +1154,7 @@ impl Caster {
         self_pos: Vec2,
         self_radius: Fix64,
     ) -> Result<(), CastError> {
-        if self.is_busy() {
+        if !self.can_start_cast(def.id) {
             return Err(CastError::Busy);
         }
         let cd = self.cooldowns[def.id.as_u32() as usize];

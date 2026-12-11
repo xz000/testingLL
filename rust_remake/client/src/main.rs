@@ -3263,16 +3263,18 @@ impl Game {
         eprintln!("[steam] staged world for {p} participant player(s)");
     }
 
-    /// 该技能当前是否「可施法」（按键门控用）：未在施法/后摇，且冷却剩余 <= 预输入余量。
+    /// 该技能当前是否可直接施法或排队，以及冷却是否在预输入余量内。
     /// 帧同步有固有延迟（本地世界可能落后权威若干帧），故留一小撮 lead，而非严格 == 0。
-    fn skill_cast_ready(&self, skill: SkillId) -> bool {
+    fn skill_cast_ready(&self, skill: SkillId, queued: bool) -> bool {
         let me = self.self_index() as usize;
         let skill = skill.with_role_override(self.world.f_override.get(me).copied().flatten());
         self.world
             .players
             .get(me)
             .map(|p| {
-                !p.caster.is_busy()
+                let followup = (skill == SkillId::Shadow && p.shadow_anchor.is_some())
+                    || (skill == SkillId::Blink2 && p.blink2_window.is_some());
+                (queued || if followup { !p.caster.is_busy() } else { p.caster.can_start_cast(skill) })
                     && p.caster.cooldown_remaining(skill) <= Fix64::from_num(CAST_READY_LEAD_SECS)
             })
             .unwrap_or(false)
@@ -3351,7 +3353,7 @@ impl Game {
                         continue;
                     }
                     // 冷却门控：CD 剩余 > 预输入余量时不响应（不显示瞄准/不施法），避免 CD 中按字母出现瞄准线误导。
-                    if !self.skill_cast_ready(skill) {
+                    if !self.skill_cast_ready(skill, shift) {
                         continue;
                     }
                     if game_core::skill::DefTable::def(skill).needs_point {
@@ -3586,6 +3588,13 @@ impl Game {
         if busy && !self.self_was_busy {
             self.player_target = None;
             self.pending_cast = None;
+        } else if let (Some(player), Some((skill, _))) = (player, self.pending_cast) {
+            let skill = skill.with_role_override(self.world.f_override.get(me as usize).copied().flatten());
+            use game_core::skill::CastPhase;
+            if matches!(player.caster.phase(), CastPhase::Windup { id, .. } | CastPhase::Recovery { id, .. } if id == skill) {
+                self.player_target = None;
+                self.pending_cast = None;
+            }
         }
         self.self_was_busy = busy;
         // 到达清除（回归修复）：`player_target` 是电平量（每帧重发，防帧同步输入缓存丢指令），

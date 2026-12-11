@@ -14447,6 +14447,57 @@ mod tests {
     }
 
     #[test]
+    fn direct_cast_replaces_windup_only_after_validation() {
+        use crate::skill::CastPhase;
+
+        let mut world = World::new(2, 104);
+        world.players[0].pos = Vec2::ZERO;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let target = Vec2::new(Fix64::from_num(200), Fix64::ZERO);
+        let step = |world: &mut World, cast| {
+            world.step(vec![PlayerInput { cast, ..Default::default() }, PlayerInput::default()], dt);
+        };
+
+        step(&mut world, Some((SkillId::S001, None)));
+        step(&mut world, Some((SkillId::S000, None)));
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Windup { id: SkillId::S001, .. }));
+        step(&mut world, Some((SkillId::S000, Some(target))));
+        let caster = &world.players[0].caster;
+        assert!(matches!(caster.phase(), CastPhase::Recovery { id: SkillId::S000, .. }));
+        assert!(caster.cooldown_remaining(SkillId::S000) > Fix64::ZERO);
+        assert_eq!(caster.cooldown_remaining(SkillId::S001), Fix64::ZERO);
+        assert_eq!(world.projectiles.len(), 1);
+
+        step(&mut world, Some((SkillId::S001, None)));
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Recovery { id: SkillId::S000, .. }));
+    }
+
+    #[test]
+    fn queued_skill_waits_for_existing_cast() {
+        use crate::skill::CastPhase;
+
+        let mut world = World::new(2, 104);
+        world.players[0].pos = Vec2::ZERO;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let target = Vec2::new(Fix64::from_num(200), Fix64::ZERO);
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        world.step(vec![
+            PlayerInput { queued: vec![Cmd::Cast(SkillId::S000, Some(target))], ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Windup { id: SkillId::S001, .. }));
+        for _ in 0..60 {
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        let caster = &world.players[0].caster;
+        assert!(caster.cooldown_remaining(SkillId::S001) > Fix64::ZERO);
+        assert!(caster.cooldown_remaining(SkillId::S000) > Fix64::ZERO);
+    }
+
+    #[test]
     fn stop_and_direct_move_cancel_smiting_on_its_release_frame() {
         let dt = Fix64::from_num(1.0 / 60.0);
         let target = Vec2::new(Fix64::from_num(200), Fix64::ZERO);
