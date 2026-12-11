@@ -217,7 +217,11 @@ const RECONNECT_REQ_EVERY: u64 = 15;
 const MIGRATE_NO_OWNER_BAIL_TICKS: u64 = 7200;
 /// R5c：归队握手超时（帧，约 15s）→ 放弃并回主菜单。仅 Steam。
 #[cfg(feature = "steam")]
-const REJOIN_TIMEOUT_TICKS: u32 = 900;
+/// Wall-clock budget for the recovery handshake. The old value was counted in
+/// update ticks (900), which expired after ~6.25s on a 144 Hz client while the
+/// host could legitimately wait for a shop commit. 25s covers the worst normal
+/// HostGather+transition window while still returning to the menu eventually.
+const STEAM_REJOIN_TIMEOUT_SECS: f64 = 25.0;
 /// R8：client backlog 超过该帧数才触发追赶加速（避开平时抖动）。仅 Steam。
 #[cfg(feature = "steam")]
 const CATCHUP_BACKLOG_THRESHOLD: usize = 6;
@@ -1773,6 +1777,9 @@ struct Game {
     /// R5c：归队握手已进行的帧数（节流重发 + 超时判定）。
     #[cfg(feature = "steam")]
     steam_rejoin_ticks: u32,
+    /// Wall-clock start of the current recovery handshake (0.0 = not active).
+    #[cfg(feature = "steam")]
+    steam_rejoin_started_at: f64,
     /// R7：暂停确认框是否打开（避免一键误触）。
     #[cfg(feature = "steam")]
     pause_confirm: bool,
@@ -2376,6 +2383,8 @@ impl Game {
             steam_rejoin_handshaking: false,
             #[cfg(feature = "steam")]
             steam_rejoin_ticks: 0,
+            #[cfg(feature = "steam")]
+            steam_rejoin_started_at: 0.0,
             #[cfg(feature = "steam")]
             pause_confirm: false,
             #[cfg(feature = "steam")]
@@ -5754,6 +5763,9 @@ impl Game {
             // 归队握手：学习期也要能完成（等 host 的静态快照重建 world+meta）。
             if self.steam_rejoin_handshaking {
                 self.jit_stall_reason = "rejoin";
+                if self.steam_rejoin_started_at <= 0.0 {
+                    self.steam_rejoin_started_at = now;
+                }
                 let got = cli
                     .rejoin_world_step(&mut c_rcv, self.steam_my_id, self.steam_rejoin_ticks, RECONNECT_REQ_EVERY as u32)
                     .ok()
@@ -5763,16 +5775,23 @@ impl Game {
                     self.install_rejoined_world(rejoin);
                     self.steam_rejoin_handshaking = false;
                     self.steam_rejoin_ticks = 0;
+                    self.steam_rejoin_started_at = 0.0;
                     self.steam_note_host_alive(now);
                     self.steam_rebuild_roster(cli.transport_ref()); // S6：归队后按参与顺序重建名单（恢复角色头像）
                     eprintln!("[steam-rejoin] resumed in learning (phase={:?}, first={})", self.meta.phase, self.pre_game_config);
                     self.steam_cli_ls = Some(cli);
                     self.persist_rejoin_session();
                     return Ok(());
-                } else if self.steam_rejoin_ticks >= REJOIN_TIMEOUT_TICKS {
-                    eprintln!("[steam-rejoin] learning handshake timeout -> return to menu");
+                } else if self.steam_rejoin_started_at > 0.0
+                    && now - self.steam_rejoin_started_at >= STEAM_REJOIN_TIMEOUT_SECS
+                {
+                    eprintln!(
+                        "[steam-rejoin] learning handshake timeout after {:.1}s -> return to menu",
+                        now - self.steam_rejoin_started_at
+                    );
                     self.steam_rejoin_handshaking = false;
                     self.steam_rejoin_ticks = 0;
+                    self.steam_rejoin_started_at = 0.0;
                     self.steam_cli_ls = Some(cli);
                     self.reset_to_main_menu(true);
                     self.menu_hint = i18n::t("无法重新加入上一局，已返回主菜单").to_string();
@@ -8670,6 +8689,9 @@ impl event::EventHandler for Game {
                         // R5c：归队握手——等 host 快照重建 world+meta 后再进入正常推进；超时回菜单。
                         if self.steam_rejoin_handshaking {
                             self.jit_stall_reason = "rejoin";
+                            if self.steam_rejoin_started_at <= 0.0 {
+                                self.steam_rejoin_started_at = now;
+                            }
                             let got = cli
                                 .rejoin_world_step(&mut c_rcv, self.steam_my_id, self.steam_rejoin_ticks, RECONNECT_REQ_EVERY as u32)
                                 .ok()
@@ -8680,6 +8702,7 @@ impl event::EventHandler for Game {
                                 self.install_rejoined_world(rejoin);
                                 self.steam_rejoin_handshaking = false;
                                 self.steam_rejoin_ticks = 0;
+                                self.steam_rejoin_started_at = 0.0;
                                 self.steam_new_host_id = 0;
                                 self.steam_note_host_alive(now);
                                 self.steam_rebuild_roster(cli.transport_ref()); // S6：归队后按参与顺序重建名单（恢复角色头像）
@@ -8688,11 +8711,17 @@ impl event::EventHandler for Game {
                                 self.persist_rejoin_session();
                                 self.accumulator = 0.0;
                                 return Ok(());
-                            } else if self.steam_rejoin_ticks >= REJOIN_TIMEOUT_TICKS {
-                                eprintln!("[steam-rejoin] handshake timeout -> return to menu");
+                            } else if self.steam_rejoin_started_at > 0.0
+                                && now - self.steam_rejoin_started_at >= STEAM_REJOIN_TIMEOUT_SECS
+                            {
+                                eprintln!(
+                                    "[steam-rejoin] handshake timeout after {:.1}s -> return to menu",
+                                    now - self.steam_rejoin_started_at
+                                );
                                 self.steam_cli_ls = Some(cli);
                                 self.steam_rejoin_handshaking = false;
                                 self.steam_rejoin_ticks = 0;
+                                self.steam_rejoin_started_at = 0.0;
                                 self.steam_new_host_id = 0;
                                 // 归队握手超时：保留会话（可重试），仅回菜单。
                                 self.reset_to_main_menu(true);
@@ -9459,6 +9488,10 @@ impl Game {
             self.steam_rejoin_target = None;
             self.steam_rejoin_handshaking = false;
             self.steam_rejoin_ticks = 0;
+            #[cfg(feature = "steam")]
+            {
+                self.steam_rejoin_started_at = 0.0;
+            }
             // H1/H2：历史记录——离场/回菜单**保留**（不删）；只有“对局正常结束”（`keep_rejoin=false`）才把当前局标 ended。
             if !keep_rejoin {
                 if let Some(lid) = departing_lobby {
