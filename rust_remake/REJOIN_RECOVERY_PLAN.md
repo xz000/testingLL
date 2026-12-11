@@ -397,6 +397,11 @@ baseline_epoch
   - 墙钟 host 静默修复后的复测也通过：`target/gui-v120-shop-rejoin-hostdeath-live/steam-v116-shop-rejoin-hostdeath-20261211T161338-1d73387-1/report.json`（终局 seq=1182，哈希 `66ce2beb515806a0`，A `-1`，B/C 0）。
 - `rejoin_pending` 重构后第一轮 `HostGather` 三机复测通过：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T154150-d0a6836-1/report.json`
   - B 恢复 `Fighting`、`seq=6`、槽 2、15 金、`Boots1`；首共享帧 seq=60 哈希 `96fe9bbe433cc0db`；终局 seq=1305；三端退出 0。
+- 双客户端同时归队通过：`target/gui-v120-shop-gather-double-rejoin-live/steam-v116-shop-gather-double-rejoin-20261211T162811-603cd81-1/report.json`
+  - B/C 在 `HostGather` 期间同时离开并重启归队；host 不提前发快照，store 屏障在两者 pending 时仍能提交。
+  - B 恢复 `Fighting`、`seq=1`、槽 2、15 金、`Boots1`；C 恢复 `Fighting`、`seq=44`、槽 1、20 金、空背包。两者快照 seq 不同是正常的，因为 host 在两次请求之间已推进。
+  - 首个三端共有的 round-1 帧 seq=60，哈希一致 `96fe9bbe433cc0db`。
+  - 终局 seq=1305 哈希一致 `1270182d2682946e`，比分/名次一致；三端退出 0。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
 - 普通 host 静默判活也改为**纯墙钟**：去掉 `CLIENT_STALE_TICKS` 的 OR 条件，避免 120/144 Hz 下在 ~1.25–1.5s 提前触发迁移。新增回归 `host_silence_timeout_is_wall_clock_not_high_refresh_ticks`；`steam_cli_stale_ticks` 仍保留仅作 UI/诊断。
 
