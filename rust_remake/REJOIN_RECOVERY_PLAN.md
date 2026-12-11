@@ -43,7 +43,29 @@
    - `reconnect_during_shop_verification_waits_for_commit_without_blocking_it`
    - `reconnect_at_shop_commit_uses_combat_snapshot_at_the_same_sequence`
 
-### 1.2 当前判断
+### 1.2 离开前的三机实测证据
+
+最后两个提交前，原接手工作已经留下三组三机 Steam GUI 实测（均在 `target/`）：
+
+| 证据 | 场景 | 结果 |
+|---|---|---|
+| `target/gui-v116-shop-verify-live/.../report.json` | `HostVerify` 期间重启归队 | **FAIL**：归队快照为 `phase=Learning`、`seq=0`，仍是旧商店状态 |
+| `target/gui-v116-shop-commit-live/.../report.json` | 商店提交附近归队 | PASS：恢复为 `Fighting`、槽 2、15 金、`Boots1`；终局一致，三端退出 0 |
+| `target/gui-v116-shop-verify-fix-live/.../report.json` | 加诊断 gate 后 `HostVerify` 期间归队 | PASS：归队被延迟，提交后恢复 `Fighting`、`seq=2`、槽 2、15 金、`Boots1`；首共享帧 seq=60 三端哈希一致，终局一致，三端退出 0 |
+
+修复后那轮使用 `diagnostic-only.patch` 人工保持第一帧未提交，以扩大验证窗口；它不是正式构建。
+
+另有 `target/v116-shop-rejoin-audit/` 两个独立探针：
+
+- `result.txt`：同一 seq 下，提交前快照恢复为 `Learning/20 金/无靴`，提交后恢复为 `Fighting/15 金/有靴`。
+- `verify-rejoin-clock.txt`：
+  - 60 updates/s：客户端预算 15.00s，host 在 12s 提交，12.02s 接受快照；
+  - 120 updates/s：预算 7.50s，12s 前客户端已过期；
+  - 144 updates/s：预算 6.25s，同样过期。
+
+这证实了一个**尚未修复的真实边界**：`REJOIN_TIMEOUT_TICKS = 900` 按 update 次数计数，而不是墙钟；高刷新率下等待商店提交会提前超时。
+
+### 1.3 当前判断
 
 方向正确，但仍是**点修**：判断条件只覆盖 `HostVerify`，没有覆盖更早的 `HostGather`，也没有把“待归队”和“已掉线/已离开”真正分开。
 
@@ -297,6 +319,8 @@ baseline_epoch
    当前实现接近 A，需确认产品意图。
 2. 过渡期归队在 UI 上显示“等待商店提交”还是“已离开”？
 3. 客户端归队超时是否应覆盖 `HostGather` 最坏 15s + 3s？
+   - **已有证据是必须覆盖**：当前 900 update 在 120/144 Hz 下只有 7.5/6.25s，早于 12s 的测试提交点。
+   - 候选：改为墙钟预算，或在收到延迟归队确认/`PauseState` 时重置预算。
 4. `rejoin_pending` 是否参与结算/迁移资格？
 5. 是否现在就引入 epoch，还是先靠 gate + 测试观察。
 
@@ -318,6 +342,13 @@ baseline_epoch
 - 执行 `cargo clean -p game-core -p net` 后重新构建通过。
 - 这是构建缓存问题，不是当前代码失败。
 - **未运行**：完整 `check.ps1`、clippy `-D warnings`、三机 Steam GUI 实测。
+
+### 2026-12-11 补充
+
+- 执行完整 `check.ps1`：build / workspace test / clippy / Steam+GUI build / Steam+GUI test / Steam+GUI clippy 全通过。
+- 文档提交：`0cfc500 docs(rejoin): record recovery-state plan and last rejoin work`。
+- 已确认三机通道可用：`ssh PC-B`、`ssh PC-C` 均可在交互桌面会话中启动测试 Worker；PC-A 为本机。
+- 已有可复用的 GUI 三机控制器位于 `target/gui-v116-shop-*-live/run.py`、`return-node.ps1` 和 `package/`，可以作为后续 HostGather 场景的基础。
 
 ---
 
