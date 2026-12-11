@@ -393,6 +393,7 @@ baseline_epoch
   - B 日志出现 `host lost during handshake -> migration`，随后迁移到 C 并恢复（`seq=0`、`Learning`、槽 2、15 金、`Boots1`）。
   - 解除接管系统暂停后，B/C 同步进入战斗；首共享帧 seq=0 哈希一致 `8ce1c88599f5dd44`。
   - 终局 seq=1210 哈希一致 `a3cc481210bb7eb7`，比分/名次一致；A 注入退出 `-1`，B/C 为 0。
+  - `rejoin_pending` 重构后的最新构建复测再次通过：`target/gui-v120-shop-rejoin-hostdeath-live/steam-v116-shop-rejoin-hostdeath-20261211T154602-bb677f1-1/report.json`（终局 seq=1245，哈希 `f82114e7be3f4b19`，A `-1`，B/C 0）。
 - `rejoin_pending` 重构后第一轮 `HostGather` 三机复测通过：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T154150-d0a6836-1/report.json`
   - B 恢复 `Fighting`、`seq=6`、槽 2、15 金、`Boots1`；首共享帧 seq=60 哈希 `96fe9bbe433cc0db`；终局 seq=1305；三端退出 0。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
