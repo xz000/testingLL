@@ -363,6 +363,12 @@ baseline_epoch
     - 终局 seq=1305 三端哈希一致：`067ecabc0c34e306`，比分与名次一致。
     - **gameplay PASS，三端退出码均为 0**。
   - 结论：`HostGather` 延迟归队在最新构建上可重复通过；首轮 A 退出 1 未在复测重现，暂归类为间歇性赛后接管收尾。
+- 第二轮商店同场景通过：`target/gui-v120-shop-gather-round2-live/steam-v116-shop-gather-round2-20261211T151303-a1e5f56-1/report.json`
+  - 第一轮 B 在 `HostGather` 归队：`Fighting`、`seq=22`、槽 2、15 金、`Boots1`；第一轮结束 seq=1227，三端一致。
+  - 第二轮商店截止后再次保持 `HostGather`，B 再次离开并归队：提交后恢复 `Fighting`、`seq=1240`、槽 2、25 金、`Boots1`。
+  - 第二轮首共享帧 seq=1260 三端哈希一致：`78eaf836d97bbe59`。
+  - 终局 seq=2270 三端哈希一致：`935cc6b2bd0bda42`，比分与名次一致。
+  - **gameplay PASS，三端退出码均为 0**。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
 
 ---
