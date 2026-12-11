@@ -330,6 +330,9 @@ impl<T: Transport> HostLockstep<T> {
     pub fn commit_combat_snapshot(&mut self, world_bytes: Vec<u8>) {
         self.set_snapshot(world_bytes, self.next_seq);
         self.recovery_uses_world_slots = true;
+        // The first retry can now receive a snapshot even if the previous
+        // request only received pause status during verification.
+        self.reconnect_cooldown.fill(0);
     }
 
     /// 读当前快照（若有）。用于测试/断言。
@@ -1251,6 +1254,11 @@ impl<T: Transport> HostLockstep<T> {
                             }
                             Packet::RoomState { index, ready, build_done, input_bytes } => {
                                 if let Some(c) = self.slot_of(index) {
+                                    if self.dropped[c] && self.config_proof.is_some() {
+                                        // A heartbeat cannot complete recovery during shop verification.
+                                        self.client_addr[c] = Some(from);
+                                        continue;
+                                    }
                                     // F2：收到该槽位的**正常心跳**（`RoomState`）＝“他还活着” → 解除掉线。
                                     // 此前只有 `ReconnectReq` 能解除掉线，导致“被 drop 但仍在每帧上行的端”永久卡在
                                     // 「已离开（不在在线集）+ 输入被默认值替代」——真机表现为：能看到别人动、自己无法操作。
@@ -1324,29 +1332,27 @@ impl<T: Transport> HostLockstep<T> {
                                 }
                             }
                             Packet::ReconnectReq { identity, last_known_seq } => {
-                                // Steam 按经过验证的实际身份归队；UDP 要求已有端点绑定。
-                                // 找回后恢复为活跃、重记 peer，只给归队端发送恢复基线。
-                                let c = self.sender_slot(from, identity).filter(|&c| self.is_active(c));
-                                if let Some(c) = c {
-                                    let idx = self.client_indices[c];
-                                    // 恢复为活跃（清掉默认占位，重记 peer），等它重新上行输入。
-                                    self.unmark_dropped(idx);
-                                    self.client_peers[c] = Some(from);
-                                    self.client_addr[c] = Some(from);
-                                }
-                                // S5：每客户端对重连应答限速。仅冷却为 0 时才回整快照+Resync，
-                                // 否则这次只恢复槽位（已做），不再重复广播整快照，抑制 client 每帧 ReconnectReq 的刷屏。
-                                let may_respond = if let Some(c) = c {
-                                    if self.reconnect_cooldown[c] == 0 {
-                                        self.reconnect_cooldown[c] = RECONNECT_RESP_INTERVAL;
-                                        true
-                                    } else {
-                                        false
+                                let Some(c) = self.sender_slot(from, identity).filter(|&c| self.is_active(c)) else {
+                                    continue;
+                                };
+                                let idx = self.client_indices[c];
+                                let verifying_shop = self.config_proof.is_some();
+                                self.client_addr[c] = Some(from);
+                                if verifying_shop {
+                                    // The recovering client needs the commit before it can play.
+                                    // Do not count it as a shop verifier while it waits.
+                                    if !self.dropped[c] {
+                                        self.mark_dropped(idx);
                                     }
                                 } else {
-                                    false
-                                };
-                                if may_respond {
+                                    self.unmark_dropped(idx);
+                                    self.client_peers[c] = Some(from);
+                                }
+                                if self.reconnect_cooldown[c] != 0 {
+                                    continue;
+                                }
+                                self.reconnect_cooldown[c] = RECONNECT_RESP_INTERVAL;
+                                if !verifying_shop {
                                     // A fresh client may report zero. An older snapshot would force it
                                     // to request past frames individually while the host keeps advancing.
                                     if last_known_seq <= self.next_seq
@@ -1357,7 +1363,7 @@ impl<T: Transport> HostLockstep<T> {
                                         }
                                     }
                                     if let Some((wb, seq)) = self.snapshot.as_ref() {
-                                        let yi = c.map(|c| self.client_indices[c]).unwrap_or(0xFF);
+                                        let yi = idx;
                                         let world_slot = if self.recovery_uses_world_slots { self.orig_to_new(yi) } else { yi };
                                         let snap_pkt = if world_slot == yi {
                                             Packet::Snapshot { world_bytes: wb.clone(), seq: *seq, your_index: yi }
@@ -1371,18 +1377,18 @@ impl<T: Transport> HostLockstep<T> {
                                         let resync_pkt = Packet::Resync { seq };
                                         let _ = self.transport.send_to(&resync_pkt.encode(), &from);
                                     }
-                                    // R7d：重连/归队者即时获知当前暂停状态（否则暂停中归队者会误以为未暂停）。
-                                    let pv = self.pause_view();
-                                    let ps = Packet::PauseState {
-                                        paused: pv.paused,
-                                        by: pv.by,
-                                        resume_in: pv.resume_in,
-                                        present: pv.present,
-                                        total: pv.total,
-                                        remaining: pv.remaining,
-                                    };
-                                    let _ = self.transport.send_to(&ps.encode(), &from);
                                 }
+                                // Recovery still needs pause status while waiting for a baseline.
+                                let pv = self.pause_view();
+                                let ps = Packet::PauseState {
+                                    paused: pv.paused,
+                                    by: pv.by,
+                                    resume_in: pv.resume_in,
+                                    present: pv.present,
+                                    total: pv.total,
+                                    remaining: pv.remaining,
+                                };
+                                let _ = self.transport.send_to(&ps.encode(), &from);
                             }
                             Packet::Takeover { seq, participants } => {
                                 // Only the successor authorized by trusted session state can
@@ -3269,6 +3275,69 @@ mod tests {
         let applied = client.apply_resync(&mut rcv).unwrap();
         assert!(!applied, "non-host resync must not be applied");
         assert_eq!(client.expect_seq(), 0);
+    }
+
+    #[test]
+    fn reconnect_during_shop_verification_waits_for_commit_without_blocking_it() {
+        use game_core::item::ItemId;
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::progress::PlayerConfig;
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
+        for verified in [false, true] {
+            let (ht, ct) = pair();
+            let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+            let mut host = HostLockstep::new(ht, 2, true);
+            host.set_client_identities(&[Some(2000)]);
+            host.set_config_round(1);
+            let mut client = ClientLockstep::new(ct, 1, peer);
+            client.set_config_round(1);
+            let mut rcv = vec![0; 256 * 1024];
+            client.send_room_state(true, false, &default_input_bytes()).unwrap();
+            host.poll(&mut rcv);
+
+            let world = world_to_bytes(&World::new(2, 42));
+            let mut meta = MatchState::new(MatchConfig::default(), &[0, 1], 42);
+            meta.begin_first_round_config();
+            host.set_snapshot(pack_snapshot(&world, &meta), 0);
+            assert!(meta.profiles[1].buy_item(ItemId::Boots1));
+            meta.finish_first_round_config();
+            let entries: Vec<_> = meta.profiles.iter().map(|p| {
+                (p.player_id as u8, PlayerConfig::from_profile(p).encode())
+            }).collect();
+            host.broadcast_final_cfgs(&entries);
+            if verified {
+                let digest = host.config_proof.as_ref().unwrap().0;
+                client.send_cfg_verified(digest).unwrap();
+                host.poll(&mut rcv);
+            }
+            assert_eq!(host.all_cfgs_verified(), verified);
+
+            client.send_reconnect_req(2000).unwrap();
+            client.send_room_state(true, false, &default_input_bytes()).unwrap();
+            host.poll(&mut rcv);
+            assert!(host.all_clients_dropped(), "a heartbeat reopened the shop barrier");
+            assert!(host.all_cfgs_verified(), "the host must be free to commit");
+            assert!(client.pump_learning(&mut rcv).unwrap(), "pause status remains available");
+            assert!(client.inbox.resync.is_empty());
+            assert!(client.recv_snapshot(&mut rcv).unwrap().is_none(), "old shop snapshot was sent");
+
+            host.reset_cfgs();
+            host.reset_round_inputs();
+            host.commit_combat_snapshot(pack_snapshot(&world, &meta));
+            client.send_reconnect_req(2000).unwrap();
+            host.poll(&mut rcv);
+            let recovered = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("first retry after commit");
+            assert_eq!((recovered.seq, recovered.meta.phase, recovered.index), (0, MatchPhase::Fighting, 1));
+            assert_eq!(recovered.meta.profiles[1].items, vec![ItemId::Boots1]);
+            assert!(!host.all_clients_dropped());
+            let input = encode_input(37);
+            client.send_input(&input).unwrap();
+            host.poll(&mut rcv);
+            let (_, frame) = host.try_emit().unwrap();
+            assert_eq!(frame[1], (1, input));
+        }
     }
 
     #[test]
