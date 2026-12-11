@@ -369,6 +369,12 @@ baseline_epoch
   - 第二轮首共享帧 seq=1260 三端哈希一致：`78eaf836d97bbe59`。
   - 终局 seq=2270 三端哈希一致：`935cc6b2bd0bda42`，比分与名次一致。
   - **gameplay PASS，三端退出码均为 0**。
+- 暂停叠加通过：`target/gui-v120-shop-gather-pause-live/steam-v116-shop-gather-pause-20261211T152028-9a0cf21-1/report.json`
+  - 第一轮 `HostGather` 保持期间，host 主动暂停；B 在暂停中离开并归队。
+  - 归队请求被延迟；打开提交 gate 后 host 仍保持暂停，未提前提交。
+  - 恢复后 B 安装提交基线：`Fighting`、`seq=9`、槽 2、15 金、`Boots1`。
+  - 首共享帧 seq=60 三端哈希一致：`96fe9bbe433cc0db`；终局 seq=1276 三端哈希一致：`74f56403a398ef08`。
+  - **gameplay PASS，三端退出码均为 0**。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
 
 ---
