@@ -402,6 +402,19 @@ baseline_epoch
   - B 恢复 `Fighting`、`seq=1`、槽 2、15 金、`Boots1`；C 恢复 `Fighting`、`seq=44`、槽 1、20 金、空背包。两者快照 seq 不同是正常的，因为 host 在两次请求之间已推进。
   - 首个三端共有的 round-1 帧 seq=60，哈希一致 `96fe9bbe433cc0db`。
   - 终局 seq=1305 哈希一致 `1270182d2682946e`，比分/名次一致；三端退出 0。
+- 第二轮商店 + 双客户端归队通过：`target/gui-v120-shop-gather-round2-double-live/steam-v116-shop-gather-round2-20261211T163521-b0e5835-1/report.json`
+  - 第一轮商店 B 单客户端归队正常，第一轮终局 seq=1244 三端一致。
+  - 第二轮 `HostGather` 中 B/C 同时离开并归队，两者都进入 pending；host 正常提交。
+  - B 在第二轮恢复：`Fighting`、`seq=1255`、槽 2、25 金、`Boots1`；C 恢复：`Fighting`、`seq=1273`、槽 1、30 金、空背包。
+  - 首共享 round-2 帧 seq=1320，哈希一致 `3ead8a6c05c24372`；终局 seq=2321，哈希 `b075a6e1b0733a47`，三端退出 0。
+- 归队 + host 死亡 + 暂停叠加通过：`target/gui-v120-shop-rejoin-hostdeath-pause-live/steam-v116-shop-rejoin-hostdeath-20261211T164151-b4a4435-1/report.json`
+  - B 延迟归队时 host A 已处于玩家暂停；随后 A 被终止，C 接管并进入系统手操暂停。
+  - B 迁移并恢复；由于 C 原本仍处于暂停状态，C 不一定重新打印 `paused=true by=0`，控制器以 C 的 handover pause armed + B 的 `paused=true by=0` 作为恢复点。
+  - 恢复后正常战斗；终局 seq=1211 哈希 `e2f8777561e914f0`；A 注入退出 `-1`，B/C 0。
+- 归队后真实输入/技能槽位通过：`target/gui-v120-shop-rejoin-input-live/steam-v116-shop-rejoin-input-20261211T165019-09bb2b0-1/report.json`
+  - B 在归队后发送带技能的输入，诊断日志 `[input-trace] index=2 cast=Some` 证明上行槽位仍为 2。
+  - B 购买技能导致金币降至 3，快照同时保留 `Boots1`；首共享帧 seq=60 哈希 `96fe9bbe433cc0db`。
+  - 终局 seq=1524 哈希 `28ed3f2099f22298`，三端退出 0。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
 - 普通 host 静默判活也改为**纯墙钟**：去掉 `CLIENT_STALE_TICKS` 的 OR 条件，避免 120/144 Hz 下在 ~1.25–1.5s 提前触发迁移。新增回归 `host_silence_timeout_is_wall_clock_not_high_refresh_ticks`；`steam_cli_stale_ticks` 仍保留仅作 UI/诊断。
 
