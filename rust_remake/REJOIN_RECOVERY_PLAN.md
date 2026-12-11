@@ -397,6 +397,7 @@ baseline_epoch
 - `rejoin_pending` 重构后第一轮 `HostGather` 三机复测通过：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T154150-d0a6836-1/report.json`
   - B 恢复 `Fighting`、`seq=6`、槽 2、15 金、`Boots1`；首共享帧 seq=60 哈希 `96fe9bbe433cc0db`；终局 seq=1305；三端退出 0。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
+- 普通 host 静默判活也改为**纯墙钟**：去掉 `CLIENT_STALE_TICKS` 的 OR 条件，避免 120/144 Hz 下在 ~1.25–1.5s 提前触发迁移。新增回归 `host_silence_timeout_is_wall_clock_not_high_refresh_ticks`；`steam_cli_stale_ticks` 仍保留仅作 UI/诊断。
 
 ---
 
@@ -460,5 +461,6 @@ baseline_epoch
 
 - `dropped` 不再承担“等待归队”，但仍是“掉线/主动离开”的合并状态；若 UI 需要区分两者，需进一步拆分。
 - 25s 墙钟预算与理论最坏 `HostGather 15s + HostVerify 15s + 3s` 之间仍可能有张力。
+- 普通 host 静默检测已改为纯墙钟；真实高刷新率 GUI 仍待复测。
 - 赛后大厅所有权移交导致 A 退出 1 的首轮现象未在后续复现，暂不作为归队判据。
 - `steam_rejoin_ticks` 仍按 update 次数控制 `ReconnectReq` 重发频率；高刷新率下会更密，但 host 有回包限速。

@@ -182,6 +182,14 @@ const CLIENT_STALE_TICKS: u64 = 180;
 #[cfg(feature = "steam")]
 const STEAM_HOST_SILENT_SECS: f64 = 3.0;
 
+/// Host-silence timeout is wall-clock only. The old tick fallback fired at
+/// 180 updates, which is only ~1.25s on a 144 Hz client and could trigger
+/// migration while the host was still within the intended 3s window.
+#[cfg(feature = "steam")]
+fn host_silence_timed_out(elapsed: f64) -> bool {
+    elapsed >= STEAM_HOST_SILENT_SECS
+}
+
 #[cfg(feature = "steam")]
 fn send_learning_cfg_if_needed(
     cfg: Vec<u8>,
@@ -11452,18 +11460,18 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
-    fn steam_host_timeout(&mut self, now: f64, received: bool, local_online: bool, use_tick_fallback: bool) -> Option<f64> {
+    fn steam_host_timeout(&mut self, now: f64, received: bool, local_online: bool, track_stale_ticks: bool) -> Option<f64> {
         if received || !local_online || self.steam_last_host_pkt_at <= 0.0 {
             self.steam_note_host_alive(now);
             return None;
         }
-        if use_tick_fallback {
+        if track_stale_ticks {
             self.steam_cli_stale_ticks = self.steam_cli_stale_ticks.saturating_add(1);
         } else {
             self.steam_cli_stale_ticks = 0;
         }
         let elapsed = now - self.steam_last_host_pkt_at;
-        (elapsed >= STEAM_HOST_SILENT_SECS || self.steam_cli_stale_ticks >= CLIENT_STALE_TICKS).then_some(elapsed)
+        host_silence_timed_out(elapsed).then_some(elapsed)
     }
 
     /// #4 诊断：暂停状态发生变化时打一行日志（host 与 client 共用）。
@@ -15047,6 +15055,16 @@ fn main() -> GameResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "steam")]
+    #[test]
+    fn host_silence_timeout_is_wall_clock_not_high_refresh_ticks() {
+        use super::{host_silence_timed_out, CLIENT_STALE_TICKS, STEAM_HOST_SILENT_SECS};
+        // 180 updates at 120/144 Hz is far below the 3s wall-clock budget.
+        assert!(!host_silence_timed_out(CLIENT_STALE_TICKS as f64 / 120.0));
+        assert!(!host_silence_timed_out(CLIENT_STALE_TICKS as f64 / 144.0));
+        assert!(host_silence_timed_out(STEAM_HOST_SILENT_SECS));
+    }
+
     #[cfg(feature = "steam")]
     #[test]
     fn delayed_authority_cast_keeps_newer_intent_through_input_coalescing() {
