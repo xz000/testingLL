@@ -397,12 +397,47 @@ baseline_epoch
 
 ---
 
-## 10. 下一步
+## 10. 推进状态与下一步
 
-建议下一步只做 **Phase 0**：
+已完成：
 
-1. 为 `HostGather` 期间归队补一个最小失败回归；
-2. 确认当前实现是否真的会返回旧学习快照或让心跳破坏等待；
-3. 再决定 Phase 1 的最小 gate 改法。
+- Phase 0：`HostGather` 归队回归。
+- Phase 1：Steam `HostGather` / `HostVerify` 统一恢复 gate。
+- 墙钟归队超时。
+- 三机实测：第一轮 `HostGather`、第二轮 `HostGather`、暂停叠加。
 
-在 Phase 0 结果出来前，不直接改协议、不改 `dropped` 语义、不做大重构。
+下一步候选：
+
+1. `dropped` / `rejoin_pending` 语义拆分（Phase 2）。
+2. 归队 + host 迁移组合实测。
+3. 真实 120/144 Hz 客户端复测墙钟超时。
+4. 评估是否把同一 gate 扩展到 LAN 商店过渡。
+
+---
+
+## 11. 代码挖掘记录（2026-12-11）
+
+### 11.1 LAN 商店过渡仍未接入同一 gate
+
+- `begin_shop_transition()` 目前只在 Steam host 的 `HostGather` 分支调用。
+- LAN `HostGather` 分支没有 `shop_transition`，也没有对应的 `commit_combat_snapshot()`。
+- LAN 重连走 `NetLink::try_reconnect()` → `ClientLockstep::rejoin_step()` → `recv_snapshot()`；后者允许 broadcast snapshot 回退。
+- 因此 LAN 商店过渡期间的归队仍可能拿到旧快照。当前 Steam 主线不受影响；是否支持 LAN 商店归队需产品/范围决定。
+- 相关忽略回归：`audit_rejoin_waits_for_targeted_snapshot` 仍失败，但其覆盖的是旧 `rejoin_step` 路径，不是 Steam 的 `rejoin_world_step`。
+
+### 11.2 低层 ignored 审计回归仍有失败
+
+运行 `cargo test -p net -- --ignored`，11 项仍按预期失败。归队相关可分为：
+
+- `audit_rejoin_waits_for_targeted_snapshot`：LAN `rejoin_step` 仍接受 broadcast snapshot。
+- `audit_rejoin_snapshot_without_immediate_resync_stays_unaligned`：快照到达但 Resync 未到时，`rejoin_step` 不主动对齐 `expect_seq`。
+- `audit_learning_takeover_preserves_local_purchase_at_same_seq`、`audit_restored_client_config_does_not_undo_host_purchase`、`audit_learning_retarget_resends_unacknowledged_config`：低层配置/接管回滚模型仍失败；但客户端已有 `preserve_local_learning_config`、`preserve_local_shop_config`、`steam_last_sent_cfg.clear()` 等缓解，且对应 active 测试通过。
+
+这些 ignored 项不能简单当作当前 Steam 路径回归；若要修，应先决定修在 net 层还是继续由 client 层保证。
+
+### 11.3 仍需观察
+
+- `dropped` 同时表示“掉线/离开/等待归队”的语义仍存在。
+- 25s 墙钟预算与理论最坏 `HostGather 15s + HostVerify 15s + 3s` 之间仍可能有张力。
+- 赛后大厅所有权移交导致 A 退出 1 的首轮现象未在后续复现，暂不作为归队判据。
+- `steam_rejoin_ticks` 仍按 update 次数控制 `ReconnectReq` 重发频率；高刷新率下会更密，但 host 有回包限速。
