@@ -1903,6 +1903,29 @@ fn sample_pending_cast(pending: &mut Option<(SkillId, Option<Vec2>)>) -> Option<
     }
 }
 
+fn cast_control_blocks(player: &game_core::player::Player, skill: SkillId) -> bool {
+    player.tied() || player.silenced()
+        || (skill != SkillId::S031 && player.tree_silenced(skill.tree()))
+}
+
+/// Release a pending input once the authority starts that skill or we observe
+/// a control effect blocking it. An earlier, different cast can still be acknowledged.
+fn settle_pending_cast(
+    pending: &mut Option<(SkillId, Option<Vec2>)>,
+    player: &game_core::player::Player,
+    role_override: Option<SkillId>,
+) -> bool {
+    use game_core::skill::CastPhase;
+    let Some((skill, _)) = *pending else { return false };
+    let skill = skill.with_role_override(role_override);
+    let started = matches!(player.caster.phase(),
+        CastPhase::Windup { id, .. } | CastPhase::Recovery { id, .. } if id == skill);
+    if started || cast_control_blocks(player, skill) {
+        *pending = None;
+    }
+    started
+}
+
 impl Game {
     fn new(ctx: &mut Context, app: AppState, audio_enabled: bool) -> GameResult<Self> {
         // 注册中文字体：外置加载（LXGW 文楷，不内联进二进制）。
@@ -3274,7 +3297,8 @@ impl Game {
             .map(|p| {
                 let followup = (skill == SkillId::Shadow && p.shadow_anchor.is_some())
                     || (skill == SkillId::Blink2 && p.blink2_window.is_some());
-                (queued || if followup { !p.caster.is_busy() } else { p.caster.can_start_cast(skill) })
+                (queued || (!cast_control_blocks(p, skill)
+                    && if followup { !p.caster.is_busy() } else { p.caster.can_start_cast(skill) }))
                     && p.caster.cooldown_remaining(skill) <= Fix64::from_num(CAST_READY_LEAD_SECS)
             })
             .unwrap_or(false)
@@ -3349,7 +3373,6 @@ impl Game {
                     // 链激活：Y 槽切到 S031（L1 Release / L2 Induce）——098c 隐藏 S019、显示 S031。
                     if skill == SkillId::S019 && self.chain_active_for_me() {
                         self.pending_cast = Some((SkillId::S031, None));
-                        self.pending_clear_signal = true;
                         continue;
                     }
                     // 冷却门控：CD 剩余 > 预输入余量时不响应（不显示瞄准/不施法），避免 CD 中按字母出现瞄准线误导。
@@ -3366,7 +3389,6 @@ impl Game {
                         self.queued_cmds.push_back(game_core::player::Cmd::Cast(skill, None));
                     } else {
                         self.pending_cast = Some((skill, None)); // 无需目标，直接施放
-                        self.pending_clear_signal = true; // 普通施法打断已排的队列
                     }
                 }
             }
@@ -3391,7 +3413,6 @@ impl Game {
                 match mode {
                     AimMode::Immediate => {
                         self.pending_cast = Some((skill, Some(world)));
-                        self.pending_clear_signal = true;
                     }
                     AimMode::Queued => self.queued_cmds.push_back(game_core::player::Cmd::Cast(skill, Some(world))),
                 }
@@ -3488,13 +3509,21 @@ impl Game {
     /// 生成本（本机玩家）这一帧要下达的命令（移动 / 施法 / shift 队列 / 清队 / 停止）。
     /// 单机模式把它放到 `PLAYER_ID`；联网模式由 `NetLink` 上行给 host、按我的序号归位。
     fn local_player_input(&mut self) -> PlayerInput {
-        if self.world.players.get(self.self_index() as usize).is_some_and(|p| !p.alive) {
+        let me = self.self_index() as usize;
+        let player = self.world.players.get(me);
+        if player.is_some_and(|p| !p.alive) {
             self.clear_match_transient_input();
             return PlayerInput::default();
         }
         // 退出菜单打开：本地不上行任何输入（改用默认占位），避免菜单期间误施法/误移动（仅多人；单机已整帧暂停）。
         if self.escape_menu {
             return PlayerInput::default();
+        }
+        if let (Some(player), Some((skill, _))) = (player, self.pending_cast) {
+            let skill = skill.with_role_override(self.world.f_override.get(me).copied().flatten());
+            if cast_control_blocks(player, skill) {
+                self.pending_cast = None;
+            }
         }
         let set_target = self.player_target;
         // 锁链附加（S031）不会进入 is_busy，只采样一次，由房主的离散动作缓冲保留。
@@ -3587,14 +3616,10 @@ impl Game {
         let busy = player.is_some_and(|p| p.caster.is_busy());
         if busy && !self.self_was_busy {
             self.player_target = None;
-            self.pending_cast = None;
-        } else if let (Some(player), Some((skill, _))) = (player, self.pending_cast) {
-            let skill = skill.with_role_override(self.world.f_override.get(me as usize).copied().flatten());
-            use game_core::skill::CastPhase;
-            if matches!(player.caster.phase(), CastPhase::Windup { id, .. } | CastPhase::Recovery { id, .. } if id == skill) {
-                self.player_target = None;
-                self.pending_cast = None;
-            }
+        }
+        let role_override = self.world.f_override.get(me as usize).copied().flatten();
+        if player.is_some_and(|player| settle_pending_cast(&mut self.pending_cast, player, role_override)) {
+            self.player_target = None;
         }
         self.self_was_busy = busy;
         // 到达清除（回归修复）：`player_target` 是电平量（每帧重发，防帧同步输入缓存丢指令），
@@ -14943,6 +14968,124 @@ fn main() -> GameResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "steam")]
+    #[test]
+    fn delayed_authority_cast_keeps_newer_intent_through_input_coalescing() {
+        use super::{authority_inputs, sample_pending_cast, settle_pending_cast, Fix64, PlayerInput, SkillId, Vec2, World};
+        use game_core::netcode::encode_player_input;
+        use net::{ClientLockstep, HostLockstep, Peer, StdUdpTransport};
+
+        let (host_transport, address) = StdUdpTransport::bind_loopback().unwrap();
+        let (client_transport, _) = StdUdpTransport::bind_loopback().unwrap();
+        let mut host = HostLockstep::new(host_transport, 2, true);
+        let mut client = ClientLockstep::new(client_transport, 1, Peer::Udp(address));
+        let mut world = World::new(2, 160);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut rx = [0; 4096];
+        let first = PlayerInput { cast: Some((SkillId::S001, None)), ..Default::default() };
+        client.send_room_state(true, false, &encode_player_input(&first)).unwrap();
+        host.poll(&mut rx);
+        let (_, first_frame) = host.try_emit().unwrap();
+
+        let replacement = Some((SkillId::S000, Some(Vec2::ZERO)));
+        let mut pending = replacement;
+        let newer = PlayerInput { cast: sample_pending_cast(&mut pending), ..Default::default() };
+        client.send_room_state(true, false, &encode_player_input(&newer)).unwrap();
+        world.step(authority_inputs(2, first_frame), dt);
+        assert!(!settle_pending_cast(&mut pending, &world.players[1], None));
+        assert_eq!(pending, replacement);
+        let resend = PlayerInput { cast: sample_pending_cast(&mut pending), ..Default::default() };
+        client.send_room_state(true, false, &encode_player_input(&resend)).unwrap();
+        host.poll(&mut rx);
+        let (_, next_frame) = host.try_emit().unwrap();
+        world.step(authority_inputs(2, next_frame), dt);
+        assert!(settle_pending_cast(&mut pending, &world.players[1], None));
+        assert_eq!(pending, None);
+        assert_eq!(world.players[1].caster.cooldown_remaining(SkillId::S001), Fix64::ZERO);
+    }
+
+    #[test]
+    fn twin_projectile_silence_rejects_replacement_but_keeps_queued_move() {
+        use super::{sample_pending_cast, settle_pending_cast, Fix64, PlayerInput, SkillId, Vec2, World};
+        use game_core::{player::Cmd, skill::CastPhase};
+
+        let mut world = World::new(2, 1005);
+        world.obstacles.clear();
+        world.sandbox = true;
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let victim = Vec2::new(Fix64::from_num(180), Fix64::ZERO);
+        let destination = Vec2::new(victim.x, Fix64::from_num(200));
+        world.players[0].pos = victim;
+        world.players[0].team = 1;
+        world.players[1].pos = Vec2::ZERO;
+        world.players[1].team = 0;
+        world.players[1].forms[SkillId::S017.as_u32() as usize] = true;
+        world.step(vec![
+            PlayerInput { cast: Some((SkillId::S001, None)), queued: vec![Cmd::Move(destination)], ..Default::default() },
+            PlayerInput { cast: Some((SkillId::S017, Some(victim))), ..Default::default() },
+        ], dt);
+
+        let skill = SkillId::S000;
+        for _ in 0..35 {
+            if world.players[0].tree_silenced(skill.tree()) {
+                break;
+            }
+            world.step(vec![PlayerInput::default(); 2], dt);
+        }
+        assert!(world.players[0].tree_silenced(skill.tree()));
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Windup { id: SkillId::S001, .. }));
+
+        // The client may already have sent the click before observing the hit.
+        let mut pending = Some((skill, Some(Vec2::ZERO)));
+        world.step(vec![
+            PlayerInput { cast: sample_pending_cast(&mut pending), ..Default::default() },
+            PlayerInput::default(),
+        ], dt);
+        assert_eq!(world.players[0].cmd_peek(), Some(Cmd::Move(destination)));
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Windup { id: SkillId::S001, .. }));
+        assert!(!settle_pending_cast(&mut pending, &world.players[0], None));
+        assert_eq!(pending, None);
+
+        let mut started_moving = false;
+        let mut smiting_released = false;
+        for _ in 0..400 {
+            world.step(vec![
+                PlayerInput { cast: sample_pending_cast(&mut pending), ..Default::default() },
+                PlayerInput::default(),
+            ], dt);
+            let player = &world.players[0];
+            started_moving |= player.move_target == Some(destination);
+            smiting_released |= player.caster.cooldown_remaining(SkillId::S001) > Fix64::ZERO;
+            assert_eq!(player.caster.cooldown_remaining(skill), Fix64::ZERO);
+        }
+        assert!(started_moving && smiting_released);
+        assert!(!world.players[0].tree_silenced(skill.tree()));
+    }
+
+    #[test]
+    fn short_cooldown_preinput_waits_and_is_cleared_on_acceptance() {
+        use super::{sample_pending_cast, settle_pending_cast, Fix64, PlayerInput, SkillId, Vec2, World};
+
+        let mut world = World::new(1, 161);
+        let skill = SkillId::S000;
+        let mut pending = Some((skill, Some(Vec2::ZERO)));
+        world.players[0].caster.begin_cooldown(skill, 1, false);
+        world.players[0].caster.advance(Fix64::from_num(4.7));
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let mut accepted = None;
+        for tick in 1..=12 {
+            world.step(vec![PlayerInput { cast: sample_pending_cast(&mut pending), ..Default::default() }], dt);
+            if settle_pending_cast(&mut pending, &world.players[0], None) {
+                accepted = Some(tick);
+                break;
+            }
+            assert!(pending.is_some());
+        }
+        assert!(matches!(accepted, Some(6..=8)));
+        assert!(pending.is_none());
+        assert!(world.players[0].caster.cooldown_remaining(skill) > Fix64::ONE);
+    }
+
     #[test]
     fn red_chain_one_press_only_induces_once() {
         use super::{sample_pending_cast, Fix64, PlayerInput, SkillId, Vec2, World};

@@ -996,7 +996,7 @@ impl World {
             self.lightning_visual.retain(|(_, _, rem)| *rem > Fix64::ZERO);
         }
 
-        // 0) 先按 clear_queue 清空各玩家队列、按 stop_move 清移动目标，再入队新 shift 指令
+        // 0) 先应用明确的停止、移动和清队指令。
         for (p, pi) in self.players.iter_mut().zip(input.iter()) {
             if !p.alive {
                 continue;
@@ -1017,9 +1017,6 @@ impl World {
             }
             if direct_move {
                 p.awaiting_move_order_after_rewind = false;
-            }
-            for c in pi.queued.iter().copied() {
-                p.cmd_push(c);
             }
         }
 
@@ -1570,6 +1567,20 @@ impl World {
                     }
                 }
                 just_cast[idx as usize] = true;
+            }
+        }
+
+        // An accepted direct cast supersedes older queued orders. Shift orders
+        // supplied in this frame still join the queue after the direct cast.
+        for (idx, (p, pi)) in self.players.iter_mut().zip(input.iter()).enumerate() {
+            if !p.alive {
+                continue;
+            }
+            if just_cast[idx] {
+                p.cmd_clear();
+            }
+            for cmd in pi.queued.iter().copied() {
+                p.cmd_push(cmd);
             }
         }
 
@@ -14470,6 +14481,32 @@ mod tests {
 
         step(&mut world, Some((SkillId::S001, None)));
         assert!(matches!(world.players[0].caster.phase(), CastPhase::Recovery { id: SkillId::S000, .. }));
+    }
+
+    #[test]
+    fn rejected_cast_preserves_queue_and_accepted_cast_replaces_old_orders() {
+        use crate::skill::CastPhase;
+
+        let mut world = World::new(2, 104);
+        let dt = Fix64::from_num(1.0 / 60.0);
+        let old_move = Cmd::Move(Vec2::new(Fix64::from_num(200), Fix64::ZERO));
+        let new_move = Cmd::Move(Vec2::new(Fix64::ZERO, Fix64::from_num(220)));
+        world.players[0].cmd_push(old_move);
+        let input = |cast, queued| vec![PlayerInput { cast, queued, ..Default::default() }, PlayerInput::default()];
+        world.step(input(Some((SkillId::S001, None)), vec![old_move]), dt);
+        assert_eq!(world.players[0].cmd_len, 1);
+        let fireball = SkillId::S000;
+        let target = Some(Vec2::new(Fix64::from_num(200), Fix64::ZERO));
+        world.players[0].silenced_trees[fireball.tree().index()] = Fix64::ONE;
+        world.step(input(Some((fireball, target)), vec![]), dt);
+        assert_eq!(world.players[0].cmd_peek(), Some(old_move));
+        assert!(matches!(world.players[0].caster.phase(), CastPhase::Windup { id: SkillId::S001, .. }));
+
+        world.players[0].silenced_trees[fireball.tree().index()] = Fix64::ZERO;
+        world.step(input(Some((fireball, target)), vec![new_move]), dt);
+        assert_eq!(world.players[0].cmd_len, 1);
+        assert_eq!(world.players[0].cmd_peek(), Some(new_move));
+        assert_eq!(world.players[0].caster.cooldown_remaining(SkillId::S001), Fix64::ZERO);
     }
 
     #[test]

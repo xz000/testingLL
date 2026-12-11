@@ -170,4 +170,5 @@ pub fn version() -> &'static str {
 // v113 resolves lethal contact damage through TimeShift before later combat phases.
 // v114 lets stop and direct move orders interrupt a cast before its release.
 // v115 allows a different valid direct cast to replace an unreleased cast.
-pub const PROTOCOL_VERSION: u32 = 115;
+// v116 clears queued orders only when a direct cast is accepted.
+pub const PROTOCOL_VERSION: u32 = 116;
