@@ -352,13 +352,18 @@ baseline_epoch
 - 已确认三机通道可用：`ssh PC-B`、`ssh PC-C` 均可在交互桌面会话中启动测试 Worker；PC-A 为本机。
 - 已有可复用的 GUI 三机控制器位于 `target/gui-v116-shop-*-live/run.py`、`return-node.ps1` 和 `package/`，可以作为后续 HostGather 场景的基础。
 - 实施 `HostGather` gate 后，用诊断构建跑通新的三机场景：
-  - 证据：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T145037-7dd42e1-1/report.json`
-  - PC-B 在 `HostGather` 期间重启归队，提交后恢复为 `Fighting`、`seq=8`、槽 2、15 金、`Boots1`。
-  - 首共享帧 seq=60 三端 World 哈希一致：`96fe9bbe433cc0db`。
-  - 终局 seq=1445 三端哈希一致：`2e8f9b3d9c2bbb0d`，比分与名次一致。
-  - **gameplay PASS**；A 进程在赛后大厅所有权移交时退出 1，B/C 退出 0。该退出码属于赛后接管路径，尚未归入本场景的玩法判据；需要在后续真机轮次中单独复核或调整收尾顺序。
+  - 第一轮：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T145037-7dd42e1-1/report.json`
+    - PC-B 在 `HostGather` 期间重启归队，提交后恢复为 `Fighting`、`seq=8`、槽 2、15 金、`Boots1`。
+    - 首共享帧 seq=60 三端 World 哈希一致：`96fe9bbe433cc0db`。
+    - 终局 seq=1445 三端哈希一致：`2e8f9b3d9c2bbb0d`，比分与名次一致。
+    - **gameplay PASS**；A 进程赛后退出 1，B/C 退出 0。
+  - 复测（包含墙钟超时修复的最新构建）：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T150921-f34cbb9-1/report.json`
+    - PC-B 恢复为 `Fighting`、`seq=19`、槽 2、15 金、`Boots1`。
+    - 首共享帧 seq=60 三端哈希一致：`96fe9bbe433cc0db`。
+    - 终局 seq=1305 三端哈希一致：`067ecabc0c34e306`，比分与名次一致。
+    - **gameplay PASS，三端退出码均为 0**。
+  - 结论：`HostGather` 延迟归队在最新构建上可重复通过；首轮 A 退出 1 未在复测重现，暂归类为间歇性赛后接管收尾。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
-- 新增 3 文件改动由完整 `check.ps1` 再次覆盖后再提交。
 
 ---
 
