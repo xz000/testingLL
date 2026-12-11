@@ -199,6 +199,9 @@ pub struct HostLockstep<T: Transport> {
     config_round: u32,
     /// 各 client 是否已判定掉线（不再要求其输入；其帧用默认输入占位）。
     dropped: Vec<bool>,
+    /// 正在等待恢复基线的归队者。它们不阻塞商店屏障，但也不等同于
+    /// “已离开”：不清空输入/端点，成功后直接回到正常客户端状态。
+    rejoin_pending: Vec<bool>,
     /// 在线集自上次取用后是否变化（离开/掉线/重连）→ 上层据此重新广播。
     online_dirty: bool,
     /// 各 client 的稳定端点（掉线丢失 `client_peers` 后仍保留，用于把重连请求的 from 映射回槽位）。
@@ -291,6 +294,7 @@ impl<T: Transport> HostLockstep<T> {
             local_cfg: None,
             config_round: 0,
             dropped: vec![false; expected],
+            rejoin_pending: vec![false; expected],
             online_dirty: false,
             client_addr: vec![None; expected],
             client_identities: vec![None; expected],
@@ -523,7 +527,7 @@ impl<T: Transport> HostLockstep<T> {
                 continue;
             }
             total = total.saturating_add(1);
-            if !self.dropped[c] && self.client_peers[c].is_some() {
+            if !self.shop_inactive(c) && self.client_peers[c].is_some() {
                 ready = ready.saturating_add(1);
             }
         }
@@ -854,6 +858,7 @@ impl<T: Transport> HostLockstep<T> {
                 self.idle_ticks[i] = 0;
                 self.reconnect_cooldown[i] = 0;
                 self.dropped[i] = false;
+                self.rejoin_pending[i] = false;
                 self.online_dirty = true;
             }
             self.client_identities[i] = new;
@@ -896,6 +901,7 @@ impl<T: Transport> HostLockstep<T> {
     pub fn mark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
             self.dropped[c] = true;
+            self.rejoin_pending[c] = false;
             self.client_inputs[c] = InputBuffer::default();
             self.client_inputs[c].push(default_input_bytes());
             self.client_peers[c] = None; // 不再向它广播
@@ -904,9 +910,15 @@ impl<T: Transport> HostLockstep<T> {
     }
 
     /// 重连：把某 client 从掉线恢复为活跃，并清掉默认占位（下次它发输入时 host 会重新记 peer、继续推进）。
+    /// True while an authenticated client is waiting for a recovery baseline.
+    pub fn is_rejoin_pending(&self, client_seq: u8) -> bool {
+        self.slot_of(client_seq).is_some_and(|c| self.rejoin_pending[c])
+    }
+
     pub fn unmark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
             self.dropped[c] = false;
+            self.rejoin_pending[c] = false;
             self.idle_ticks[c] = 0;
             self.client_inputs[c] = InputBuffer::default(); // 等重连端重新上行
             self.online_dirty = true;
@@ -922,7 +934,7 @@ impl<T: Transport> HostLockstep<T> {
             pairs.push((self.host_index, host_id));
         }
         for c in 0..self.expected {
-            if self.is_active(c) && !self.dropped[c] {
+            if self.is_active(c) && !self.shop_inactive(c) {
                 let id = match &self.client_peers[c] {
                     Some(Peer::Steam { id, .. }) => *id,
                     _ => self.client_identities[c].unwrap_or(0),
@@ -991,7 +1003,7 @@ impl<T: Transport> HostLockstep<T> {
         }
         let mut out = Vec::new();
         for c in 0..self.expected {
-            if !self.dropped[c] && self.idle_ticks[c] >= threshold {
+            if !self.shop_inactive(c) && self.idle_ticks[c] >= threshold {
                 let idx = self.client_indices[c];
                 self.mark_dropped(idx);
                 out.push(idx);
@@ -1030,11 +1042,15 @@ impl<T: Transport> HostLockstep<T> {
     /// **掉线的 client 不要求 cfg**：其角色保持掉线前的技能配置，不会再来上报。
     /// 这在「主机迁移」后尤其关键——接管时旧 host 已掉线，若仍等它的 cfg，下一回合的
     /// `HostGather` 会永远卡住（2026-10-08 真机发现：迁移后 `settle_round` → `round 2 HostGather` 一直 waiting）。
+    fn shop_inactive(&self, c: usize) -> bool {
+        self.dropped[c] || self.rejoin_pending[c]
+    }
+
     pub fn all_cfgs(&self) -> bool {
         if self.local_base > 0 && self.local_cfg.is_none() {
             return false;
         }
-        (0..self.expected).all(|c| !self.is_active(c) || self.dropped[c] || self.cfgs[c].is_some())
+        (0..self.expected).all(|c| !self.is_active(c) || self.shop_inactive(c) || self.cfgs[c].is_some())
     }
 
     pub fn all_final_cfgs(&self) -> bool {
@@ -1046,14 +1062,14 @@ impl<T: Transport> HostLockstep<T> {
     }
 
     fn all_shop_peers(&self, completed: &[bool]) -> bool {
-        completed.iter().enumerate().all(|(c, done)| *done || !self.is_active(c) || self.dropped[c])
+        completed.iter().enumerate().all(|(c, done)| *done || !self.is_active(c) || self.shop_inactive(c))
     }
 
     /// At the bounded Steam cutoff, exclude peers which did not finish this barrier.
     pub fn drop_shop_waiters(&mut self, verifying: bool) -> Vec<u8> {
         let completed = if verifying { &self.verified_cfgs } else { &self.final_cfgs };
         let slots: Vec<_> = completed.iter().enumerate()
-            .filter(|(c, done)| !**done && self.is_active(*c) && !self.dropped[*c])
+            .filter(|(c, done)| !**done && self.is_active(*c) && !self.shop_inactive(*c))
             .map(|(c, _)| self.client_indices[c]).collect();
         for &slot in &slots {
             self.mark_dropped(slot);
@@ -1108,7 +1124,7 @@ impl<T: Transport> HostLockstep<T> {
     pub fn resend_unverified_cfgs(&mut self) {
         let Some((_, bytes)) = &self.config_proof else { return; };
         for (c, peer) in self.client_peers.iter().enumerate() {
-            if !self.verified_cfgs[c] && !self.dropped[c] && self.is_active(c) {
+            if !self.verified_cfgs[c] && !self.shop_inactive(c) && self.is_active(c) {
                 if let Some(peer) = peer {
                     let _ = self.transport.send_to(bytes, peer);
                 }
@@ -1137,7 +1153,7 @@ impl<T: Transport> HostLockstep<T> {
         // - 掉线端（如学习期离开者）**无法重发** → 必须保留最后一次 cfg，否则配置同步会把它当默认
         //   （这就是“学习期买过技能、退出再归队丢技能”的根因）。
         for c in 0..self.expected {
-            if !self.dropped[c] {
+            if !self.shop_inactive(c) {
                 self.cfgs[c] = None;
             }
         }
@@ -1214,7 +1230,7 @@ impl<T: Transport> HostLockstep<T> {
             if self.reconnect_cooldown[c] > 0 {
                 self.reconnect_cooldown[c] -= 1; // S5：重连应答限速冷却递减。
             }
-            if !self.dropped[c] && (player_paused || !self.client_inputs[c].has_pending()) {
+            if !self.shop_inactive(c) && (player_paused || !self.client_inputs[c].has_pending()) {
                 self.idle_ticks[c] += 1;
             }
         }
@@ -1269,7 +1285,7 @@ impl<T: Transport> HostLockstep<T> {
                             }
                             Packet::RoomState { index, ready, build_done, input_bytes } => {
                                 if let Some(c) = self.slot_of(index) {
-                                    if self.dropped[c] && self.recovery_deferred() {
+                                    if self.shop_inactive(c) && self.recovery_deferred() {
                                         // A heartbeat cannot complete recovery during the shop handoff.
                                         self.client_addr[c] = Some(from);
                                         continue;
@@ -1278,7 +1294,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 此前只有 `ReconnectReq` 能解除掉线，导致“被 drop 但仍在每帧上行的端”永久卡在
                                     // 「已离开（不在在线集）+ 输入被默认值替代」——真机表现为：能看到别人动、自己无法操作。
                                     // 恢复在线会先清空旧输入，再写入当前样本。
-                                    if self.dropped[c] {
+                                    if self.dropped[c] || self.rejoin_pending[c] {
                                         let idx = self.client_indices[c];
                                         self.unmark_dropped(idx);
                                     }
@@ -1355,11 +1371,14 @@ impl<T: Transport> HostLockstep<T> {
                                 self.client_addr[c] = Some(from);
                                 if deferred_recovery {
                                     // The recovering client needs the commit before it can play.
-                                    // Do not count it as a shop verifier while it waits.
-                                    if !self.dropped[c] {
-                                        self.mark_dropped(idx);
+                                    // Do not count it as a shop verifier while it waits, but
+                                    // do not erase its connection/input state as if it left.
+                                    if !self.rejoin_pending[c] {
+                                        self.rejoin_pending[c] = true;
+                                        self.online_dirty = true;
                                     }
                                 } else {
+                                    self.rejoin_pending[c] = false;
                                     self.unmark_dropped(idx);
                                     self.client_peers[c] = Some(from);
                                 }
@@ -1483,8 +1502,8 @@ impl<T: Transport> HostLockstep<T> {
             if !self.is_active(c) {
                 continue;
             }
-            let bytes = if self.dropped[c] {
-                // 掉线：持续用默认输入推进（原语义）。
+            let bytes = if self.shop_inactive(c) {
+                // 掉线或等待归队基线：持续用默认输入推进（原语义）。
                 default_input_bytes()
             } else {
                 self.client_inputs[c].take_for_frame()
@@ -3332,7 +3351,8 @@ mod tests {
             client.send_reconnect_req(2000).unwrap();
             client.send_room_state(true, false, &default_input_bytes()).unwrap();
             host.poll(&mut rcv);
-            assert!(host.all_clients_dropped(), "a heartbeat reopened the shop barrier");
+            assert!(host.is_rejoin_pending(1), "the rejoin wait must be explicit");
+            assert!(!host.all_clients_dropped(), "waiting to rejoin is not leaving");
             assert!(host.all_cfgs_verified(), "the host must be free to commit");
             assert!(client.pump_learning(&mut rcv).unwrap(), "pause status remains available");
             assert!(client.inbox.resync.is_empty());
@@ -3346,6 +3366,7 @@ mod tests {
             let recovered = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("first retry after commit");
             assert_eq!((recovered.seq, recovered.meta.phase, recovered.index), (0, MatchPhase::Fighting, 1));
             assert_eq!(recovered.meta.profiles[1].items, vec![ItemId::Boots1]);
+            assert!(!host.is_rejoin_pending(1));
             assert!(!host.all_clients_dropped());
             let input = encode_input(37);
             client.send_input(&input).unwrap();
@@ -3384,7 +3405,10 @@ mod tests {
         client.send_reconnect_req(2000).unwrap();
         client.send_room_state(true, false, &default_input_bytes()).unwrap();
         host.poll(&mut rcv);
-        assert!(host.all_clients_dropped(), "a heartbeat reopened the shop gather barrier");
+        assert!(host.is_rejoin_pending(1), "the rejoin wait must be explicit");
+        assert!(!host.all_clients_dropped(), "waiting to rejoin is not leaving");
+        assert!(host.client_peers[0].is_some(), "pending wait must keep the endpoint");
+        assert!(!host.online_ids(1000).contains(&2000), "pending is not an online participant");
         assert!(client.pump_learning(&mut rcv).unwrap(), "pause status remains available");
         assert!(client.inbox.resync.is_empty());
         assert!(client.recv_snapshot(&mut rcv).unwrap().is_none(), "old learning snapshot was sent during gather");
@@ -3397,7 +3421,9 @@ mod tests {
         let recovered = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("first retry after gather commit");
         assert_eq!((recovered.seq, recovered.meta.phase, recovered.index), (0, MatchPhase::Fighting, 1));
         assert_eq!(recovered.meta.profiles[1].items, vec![ItemId::Boots1]);
+        assert!(!host.is_rejoin_pending(1));
         assert!(!host.all_clients_dropped());
+        assert!(host.online_ids(1000).contains(&2000), "stable rejoin returns to the online set");
     }
 
     #[test]

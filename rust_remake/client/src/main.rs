@@ -5766,11 +5766,18 @@ impl Game {
                 if self.steam_rejoin_started_at <= 0.0 {
                     self.steam_rejoin_started_at = now;
                 }
+                // Liveness must still advance while waiting for a baseline. A paused
+                // or deferring host answers each ReconnectReq with status traffic.
+                let host_traffic = cli.pump_learning(&mut c_rcv).unwrap_or(false);
                 let got = cli
                     .rejoin_world_step(&mut c_rcv, self.steam_my_id, self.steam_rejoin_ticks, RECONNECT_REQ_EVERY as u32)
                     .ok()
                     .flatten();
                 self.steam_rejoin_ticks = self.steam_rejoin_ticks.saturating_add(1);
+                let host_left = cli.take_host_left().is_some();
+                if host_traffic {
+                    self.steam_note_host_alive(now);
+                }
                 if let Some(rejoin) = got {
                     self.install_rejoined_world(rejoin);
                     self.steam_rejoin_handshaking = false;
@@ -5781,6 +5788,22 @@ impl Game {
                     eprintln!("[steam-rejoin] resumed in learning (phase={:?}, first={})", self.meta.phase, self.pre_game_config);
                     self.steam_cli_ls = Some(cli);
                     self.persist_rejoin_session();
+                    return Ok(());
+                } else if host_left
+                    || self.steam_host_timeout(now, host_traffic, cli.transport_ref().servers_online(), false).is_some()
+                {
+                    eprintln!(
+                        "[steam-rejoin] host lost during learning handshake (left={host_left}) -> migration"
+                    );
+                    self.steam_migrating = true;
+                    self.steam_migrate_ticks = if host_left { MIGRATE_PROBE_TICKS } else { 0 };
+                    self.steam_new_host_id = 0;
+                    self.steam_cli_stale_ticks = 0;
+                    self.steam_last_host_pkt_at = 0.0;
+                    self.steam_rejoin_handshaking = false;
+                    self.steam_rejoin_ticks = 0;
+                    self.steam_rejoin_started_at = 0.0;
+                    self.steam_cli_ls = Some(cli);
                     return Ok(());
                 } else if self.steam_rejoin_started_at > 0.0
                     && now - self.steam_rejoin_started_at >= STEAM_REJOIN_TIMEOUT_SECS
@@ -8692,11 +8715,16 @@ impl event::EventHandler for Game {
                             if self.steam_rejoin_started_at <= 0.0 {
                                 self.steam_rejoin_started_at = now;
                             }
+                            let host_traffic = cli.pump_learning(&mut c_rcv).unwrap_or(false);
                             let got = cli
                                 .rejoin_world_step(&mut c_rcv, self.steam_my_id, self.steam_rejoin_ticks, RECONNECT_REQ_EVERY as u32)
                                 .ok()
                                 .flatten();
                             self.steam_rejoin_ticks = self.steam_rejoin_ticks.saturating_add(1);
+                            let host_left = cli.take_host_left().is_some();
+                            if host_traffic {
+                                self.steam_note_host_alive(now);
+                            }
                             if let Some(rejoin) = got {
                                 let seq = rejoin.seq;
                                 self.install_rejoined_world(rejoin);
@@ -8709,6 +8737,23 @@ impl event::EventHandler for Game {
                                 eprintln!("[steam-rejoin] resumed from snapshot seq={seq}");
                                 self.steam_cli_ls = Some(cli);
                                 self.persist_rejoin_session();
+                                self.accumulator = 0.0;
+                                return Ok(());
+                            } else if host_left
+                                || self.steam_host_timeout(now, host_traffic, cli.transport_ref().servers_online(), false).is_some()
+                            {
+                                eprintln!(
+                                    "[steam-rejoin] host lost during handshake (left={host_left}) -> migration"
+                                );
+                                self.steam_migrating = true;
+                                self.steam_migrate_ticks = if host_left { MIGRATE_PROBE_TICKS } else { 0 };
+                                self.steam_new_host_id = 0;
+                                self.steam_cli_stale_ticks = 0;
+                                self.steam_last_host_pkt_at = 0.0;
+                                self.steam_rejoin_handshaking = false;
+                                self.steam_rejoin_ticks = 0;
+                                self.steam_rejoin_started_at = 0.0;
+                                self.steam_cli_ls = Some(cli);
                                 self.accumulator = 0.0;
                                 return Ok(());
                             } else if self.steam_rejoin_started_at > 0.0

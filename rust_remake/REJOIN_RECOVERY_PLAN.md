@@ -261,19 +261,32 @@ baseline_epoch
 - 现有 net/client Steam 测试全绿；
 - `cargo clippy --workspace -- -D warnings` 通过。
 
-### Phase 2：拆出 `rejoin_pending`
+### Phase 2：拆出 `rejoin_pending`（已实施，保守版）
 
-1. host 增加 `rejoin_pending[c]`。
-2. 过渡期归队不再直接 `mark_dropped`，或只在商店校验语义上忽略它。
-3. 明确该状态下：
-   - 是否显示“已离开”；
-   - 是否参与结算/迁移；
-   - 是否保持掉线前配置。
-4. 更新在线集合广播与 UI 语义。
+已实现：
+
+1. `HostLockstep` 增加 `rejoin_pending[c]`。
+2. 过渡期归队不再 `mark_dropped`，因此不清空输入、不清空端点、不进入“已离开”状态。
+3. 商店屏障、配置收集、输入占位、空闲掉线、在线集合和接管就绪度均把 `rejoin_pending` 视为“非当前参与者”。
+4. 稳定后收到 `ReconnectReq` 会清除 pending、恢复 peer，并重新进入在线集合。
+5. 新增 `is_rejoin_pending()` 供测试和诊断；新增回归断言 pending 期间端点保留、在线集合排除、稳定后重新加入。
+
+当前仍保持的保守选择：
+
+- pending 仍不出现在 `online_ids`，避免被选为主机或参与迁移。
+- UI 是否要把 pending 显示为“重连中”而不是“已离开”，仍待产品决定。
 
 验收：
-- 归队等待不再污染“已离开”语义；
-- 三机 UI 中等待归队的显示符合预期。
+- 归队等待不再污染 `dropped`；
+- 第一轮 `HostGather` 三机实测在 pending 重构后仍通过。
+
+### Phase 2b：归队握手期间 host 丢失
+
+已实现：
+
+- 学习期/战斗期归队握手现在每 tick 先 pump 一次 host 包并更新存活时间。
+- 若旧 host 在归队握手期间静默或主动离开，客户端不再等满 25s 回菜单，而是转入 `steam_migrating`，交给现有迁移/接管状态机。
+- 新回归由三机场景覆盖：旧 host 在 B 延迟归队时被终止，C 接管，B 迁移到 C 并恢复。
 
 ### Phase 3：epoch / 明确等待状态（按需）
 
@@ -375,6 +388,13 @@ baseline_epoch
   - 恢复后 B 安装提交基线：`Fighting`、`seq=9`、槽 2、15 金、`Boots1`。
   - 首共享帧 seq=60 三端哈希一致：`96fe9bbe433cc0db`；终局 seq=1276 三端哈希一致：`74f56403a398ef08`。
   - **gameplay PASS，三端退出码均为 0**。
+- 归队 + host 死亡/迁移通过：`target/gui-v120-shop-rejoin-hostdeath-live/steam-v116-shop-rejoin-hostdeath-20261211T153542-e208fc9-1/report.json`
+  - A 在 B 延迟归队时被终止；C 成为新 host。
+  - B 日志出现 `host lost during handshake -> migration`，随后迁移到 C 并恢复（`seq=0`、`Learning`、槽 2、15 金、`Boots1`）。
+  - 解除接管系统暂停后，B/C 同步进入战斗；首共享帧 seq=0 哈希一致 `8ce1c88599f5dd44`。
+  - 终局 seq=1210 哈希一致 `a3cc481210bb7eb7`，比分/名次一致；A 注入退出 `-1`，B/C 为 0。
+- `rejoin_pending` 重构后第一轮 `HostGather` 三机复测通过：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T154150-d0a6836-1/report.json`
+  - B 恢复 `Fighting`、`seq=6`、槽 2、15 金、`Boots1`；首共享帧 seq=60 哈希 `96fe9bbe433cc0db`；终局 seq=1305；三端退出 0。
 - 高刷新率超时已改为墙钟预算（25s），见 §7.3；待真机高刷新率复测。
 
 ---
@@ -437,7 +457,7 @@ baseline_epoch
 
 ### 11.3 仍需观察
 
-- `dropped` 同时表示“掉线/离开/等待归队”的语义仍存在。
+- `dropped` 不再承担“等待归队”，但仍是“掉线/主动离开”的合并状态；若 UI 需要区分两者，需进一步拆分。
 - 25s 墙钟预算与理论最坏 `HostGather 15s + HostVerify 15s + 3s` 之间仍可能有张力。
 - 赛后大厅所有权移交导致 A 退出 1 的首轮现象未在后续复现，暂不作为归队判据。
 - `steam_rejoin_ticks` 仍按 update 次数控制 `ReconnectReq` 重发频率；高刷新率下会更密，但 host 有回包限速。
