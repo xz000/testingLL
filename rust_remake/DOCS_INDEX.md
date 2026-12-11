@@ -41,6 +41,7 @@
 | `ASPECT_RATIO_PLAN.md` | **宽高比 4:3–21:9 动态布局（方案 2）**：**Phase A/B 已实施（`c741c6e`/`2830498`）**；Phase C 比例预设可选 |
 | `S012B_PHOENIX_REWRITE_PLAN.md` | **S012B 凤凰冲刺重写（已实施 `651b208`，协议 67）**：098c `WB/UB/PB/tB` 对照、输入边沿/状态机/结束速度 |
 | `RECONNECT.md` | 掉线/重连机制设计 |
+| [REJOIN_RECOVERY_PLAN.md](REJOIN_RECOVERY_PLAN.md) | **归队恢复入口专项（2026-12-11，规划）**：商店 `HostGather/HostVerify` 过渡窗口、待归队状态、恢复基线与分阶段测试；最后两个归队提交尚未合入 `master` |
 | `STEAM_DEMO_PLAN.md` | Steam demo（AppID `1042120`）出包方案（已实现，待 4 项真机验证）|
 | `PRESENTATION_PLAN.md` | 表现层（P1–P5 + 击杀信息流已完成；P6 观战未启动）|
 | `TRAINING_PLAN.md` | 单机训练场分期（P0 ✅；**P1-lite ✅ 统计 HUD / F5 重置 / 岩浆·缩圈·障碍开关**；AI 反击远期）|
