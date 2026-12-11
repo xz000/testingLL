@@ -244,15 +244,17 @@ baseline_epoch
 
 验收：新测试在旧代码上至少有一项失败，且失败原因与上面的窗口一致。
 
-### Phase 1：最小 host gate
+### Phase 1：最小 host gate（已实施）
 
 不引入大协议变更：
 
-1. 在 `client/src/main.rs` 进入 `HostGather` 时设置 `host.begin_recovery_transition()`。
-2. `HostVerify` 保持现有 gate。
-3. 提交战斗快照时调用 `commit_recovery_baseline()`，清除 transition。
-4. `ReconnectReq` / `RoomState` 改用新的 `recovery_ready`，不再直接看 `config_proof`。
-5. 归队等待仍暂用 `dropped`，但集中封装，避免散落条件。
+1. 在 `client/src/main.rs` 进入 `HostGather` 时调用 `host.begin_shop_transition()`。
+2. `HostVerify` 由现有 `config_proof` 覆盖。
+3. 提交战斗快照时 `commit_combat_snapshot()` 清除 `shop_transition`。
+4. `ReconnectReq` / `RoomState` 改用 `recovery_deferred()`（`shop_transition || config_proof.is_some()`）。
+5. 归队等待仍暂用 `dropped`，但条件已集中到 `recovery_deferred()`。
+
+已补回归 `reconnect_during_shop_gather_waits_for_commit_without_blocking_it`。
 
 验收：
 - Phase 0 测试通过；
@@ -349,6 +351,13 @@ baseline_epoch
 - 文档提交：`0cfc500 docs(rejoin): record recovery-state plan and last rejoin work`。
 - 已确认三机通道可用：`ssh PC-B`、`ssh PC-C` 均可在交互桌面会话中启动测试 Worker；PC-A 为本机。
 - 已有可复用的 GUI 三机控制器位于 `target/gui-v116-shop-*-live/run.py`、`return-node.ps1` 和 `package/`，可以作为后续 HostGather 场景的基础。
+- 实施 `HostGather` gate 后，用诊断构建跑通新的三机场景：
+  - 证据：`target/gui-v120-shop-gather-live/steam-v116-shop-gather-20261211T145037-7dd42e1-1/report.json`
+  - PC-B 在 `HostGather` 期间重启归队，提交后恢复为 `Fighting`、`seq=8`、槽 2、15 金、`Boots1`。
+  - 首共享帧 seq=60 三端 World 哈希一致：`96fe9bbe433cc0db`。
+  - 终局 seq=1445 三端哈希一致：`2e8f9b3d9c2bbb0d`，比分与名次一致。
+  - **gameplay PASS**；A 进程在赛后大厅所有权移交时退出 1，B/C 退出 0。该退出码属于赛后接管路径，尚未归入本场景的玩法判据；需要在后续真机轮次中单独复核或调整收尾顺序。
+- 仍待处理：高刷新率下 `REJOIN_TIMEOUT_TICKS` 早于商店提交的墙钟问题（见 §7.3）。
 
 ---
 

@@ -8263,6 +8263,9 @@ impl event::EventHandler for Game {
                         // （与局域网 HostGather 同构；用可靠的 RoomState/每帧上行通道 + cfg 包，host 收齐即广播。）
                         if self.net_cfg == NetCfgSync::HostGather {
                             self.jit_stall_reason = "cfg-sync";
+                            // From the shop cutoff through verification, rejoiners must wait
+                            // for the committed combat baseline instead of the stale shop snapshot.
+                            host.begin_shop_transition();
                             let now = ctx.time.time_since_start().as_secs_f64();
                             host.set_config_round(self.meta.round);
                             // 保活：HostGather 阶段也收 client 心跳（RoomState，更新在场/配好）+ 广播就绪快照当心跳，双向保活。

@@ -191,6 +191,9 @@ pub struct HostLockstep<T: Transport> {
     final_cfgs: Vec<bool>,
     verified_cfgs: Vec<bool>,
     config_proof: Option<(u64, Vec<u8>)>,
+    /// True from the shop cutoff until the verified combat baseline is committed.
+    /// Rejoin requests must wait instead of receiving the last learning snapshot.
+    shop_transition: bool,
     /// host 自身（player 0）上报的配置（学习阶段结束时设定）。
     local_cfg: Option<Vec<u8>>,
     config_round: u32,
@@ -284,6 +287,7 @@ impl<T: Transport> HostLockstep<T> {
             final_cfgs: vec![false; expected],
             verified_cfgs: vec![false; expected],
             config_proof: None,
+            shop_transition: false,
             local_cfg: None,
             config_round: 0,
             dropped: vec![false; expected],
@@ -325,11 +329,22 @@ impl<T: Transport> HostLockstep<T> {
         self.snapshot = Some((world_bytes, seq));
     }
 
+    /// Enter the shop/config handoff. From the cutoff through verification,
+    /// `ReconnectReq` must not publish the stale learning snapshot.
+    pub fn begin_shop_transition(&mut self) {
+        self.shop_transition = true;
+    }
+
+    fn recovery_deferred(&self) -> bool {
+        self.shop_transition || self.config_proof.is_some()
+    }
+
     /// Commit the verified shop state at the next combat frame. The learning
     /// snapshot can have the same sequence even when its phase or roster differs.
     pub fn commit_combat_snapshot(&mut self, world_bytes: Vec<u8>) {
         self.set_snapshot(world_bytes, self.next_seq);
         self.recovery_uses_world_slots = true;
+        self.shop_transition = false;
         // The first retry can now receive a snapshot even if the previous
         // request only received pause status during verification.
         self.reconnect_cooldown.fill(0);
@@ -1254,8 +1269,8 @@ impl<T: Transport> HostLockstep<T> {
                             }
                             Packet::RoomState { index, ready, build_done, input_bytes } => {
                                 if let Some(c) = self.slot_of(index) {
-                                    if self.dropped[c] && self.config_proof.is_some() {
-                                        // A heartbeat cannot complete recovery during shop verification.
+                                    if self.dropped[c] && self.recovery_deferred() {
+                                        // A heartbeat cannot complete recovery during the shop handoff.
                                         self.client_addr[c] = Some(from);
                                         continue;
                                     }
@@ -1336,9 +1351,9 @@ impl<T: Transport> HostLockstep<T> {
                                     continue;
                                 };
                                 let idx = self.client_indices[c];
-                                let verifying_shop = self.config_proof.is_some();
+                                let deferred_recovery = self.recovery_deferred();
                                 self.client_addr[c] = Some(from);
-                                if verifying_shop {
+                                if deferred_recovery {
                                     // The recovering client needs the commit before it can play.
                                     // Do not count it as a shop verifier while it waits.
                                     if !self.dropped[c] {
@@ -1352,7 +1367,7 @@ impl<T: Transport> HostLockstep<T> {
                                     continue;
                                 }
                                 self.reconnect_cooldown[c] = RECONNECT_RESP_INTERVAL;
-                                if !verifying_shop {
+                                if !deferred_recovery {
                                     // A fresh client may report zero. An older snapshot would force it
                                     // to request past frames individually while the host keeps advancing.
                                     if last_known_seq <= self.next_seq
@@ -3338,6 +3353,51 @@ mod tests {
             let (_, frame) = host.try_emit().unwrap();
             assert_eq!(frame[1], (1, input));
         }
+    }
+
+    #[test]
+    fn reconnect_during_shop_gather_waits_for_commit_without_blocking_it() {
+        use game_core::item::ItemId;
+        use game_core::meta::{MatchConfig, MatchPhase, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
+        let (ht, ct) = pair();
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut host = HostLockstep::new(ht, 2, true);
+        host.set_client_identities(&[Some(2000)]);
+        host.set_config_round(1);
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        client.set_config_round(1);
+        let mut rcv = vec![0; 256 * 1024];
+        client.send_room_state(true, false, &default_input_bytes()).unwrap();
+        host.poll(&mut rcv);
+
+        let world = world_to_bytes(&World::new(2, 42));
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1], 42);
+        meta.begin_first_round_config();
+        host.set_snapshot(pack_snapshot(&world, &meta), 0);
+        assert!(meta.profiles[1].buy_item(ItemId::Boots1));
+        meta.finish_first_round_config();
+        host.begin_shop_transition();
+
+        client.send_reconnect_req(2000).unwrap();
+        client.send_room_state(true, false, &default_input_bytes()).unwrap();
+        host.poll(&mut rcv);
+        assert!(host.all_clients_dropped(), "a heartbeat reopened the shop gather barrier");
+        assert!(client.pump_learning(&mut rcv).unwrap(), "pause status remains available");
+        assert!(client.inbox.resync.is_empty());
+        assert!(client.recv_snapshot(&mut rcv).unwrap().is_none(), "old learning snapshot was sent during gather");
+
+        host.reset_cfgs();
+        host.reset_round_inputs();
+        host.commit_combat_snapshot(pack_snapshot(&world, &meta));
+        client.send_reconnect_req(2000).unwrap();
+        host.poll(&mut rcv);
+        let recovered = client.recv_rejoined_world(&mut rcv, true).unwrap().expect("first retry after gather commit");
+        assert_eq!((recovered.seq, recovered.meta.phase, recovered.index), (0, MatchPhase::Fighting, 1));
+        assert_eq!(recovered.meta.profiles[1].items, vec![ItemId::Boots1]);
+        assert!(!host.all_clients_dropped());
     }
 
     #[test]
