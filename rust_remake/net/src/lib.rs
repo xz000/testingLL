@@ -17,6 +17,7 @@ pub mod handshake;
 pub mod lockstep;
 pub mod proto;
 pub mod transport;
+pub mod unified;
 
 pub use frame::{frame_packet, parse_frame, parse_up, up_packet};
 pub use handshake::{ClientHandshake, HostHandshake};

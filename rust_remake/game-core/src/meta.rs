@@ -312,7 +312,7 @@ impl Mastery {
         self.life + self.range + self.time
     }
 
-    fn at(&self, kind: usize) -> u8 {
+    pub(crate) fn at(&self, kind: usize) -> u8 {
         [self.life, self.range, self.time, self.backpack][kind]
     }
 }

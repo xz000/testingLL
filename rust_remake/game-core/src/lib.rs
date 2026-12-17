@@ -10,6 +10,7 @@ pub mod netcode;
 pub mod player;
 pub mod progress;
 pub mod rng;
+pub mod shop;
 pub mod item;
 pub mod skill;
 pub mod world;

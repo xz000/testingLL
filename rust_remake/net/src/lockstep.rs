@@ -38,10 +38,13 @@ fn default_input_bytes() -> Vec<u8> {
     game_core::netcode::encode_player_input(&game_core::world::PlayerInput::default())
 }
 
+use crate::unified::{Action, InputPhase};
+
 /// One action sample per authority tick, in arrival order. Keep only the newest
 /// continuous sample that followed those actions. Never recreate an action while holding input.
 #[derive(Clone, Default)]
 struct InputBuffer {
+    orders: VecDeque<Vec<u8>>,
     actions: VecDeque<game_core::world::PlayerInput>,
     latest: Option<Vec<u8>>,
     held_target: Option<game_core::fix::Vec2>,
@@ -50,6 +53,37 @@ struct InputBuffer {
 
 impl InputBuffer {
     const ACTION_LIMIT: usize = 64;
+
+    fn submit(&mut self, phase: Option<InputPhase>, bytes: Vec<u8>) {
+        let Some(phase) = phase else { return self.push(bytes); };
+        match (phase, Action::decode(&bytes)) {
+            (InputPhase::Shop(current), Some(Action::Shop { round, .. })) if round == current => {
+                // Orders are edges. Idle samples never replace them, and a full
+                // queue must not evict an already accepted earlier transaction.
+                if self.orders.len() < Self::ACTION_LIMIT {
+                    self.orders.push_back(bytes);
+                    self.overflow_reported = false;
+                } else if !self.overflow_reported {
+                    eprintln!("[net] shop order buffer full; dropping new orders");
+                    self.overflow_reported = true;
+                }
+            }
+            (InputPhase::Battle(current), Some(Action::Battle { round, input })) if round == current => {
+                self.push(game_core::netcode::encode_player_input(&input));
+            }
+            (InputPhase::Battle(_), Some(Action::Idle)) => self.push(bytes),
+            _ => {}
+        }
+    }
+
+    fn take_slot(&mut self, phase: Option<InputPhase>) -> Vec<u8> {
+        match phase {
+            None => self.take_for_frame(),
+            Some(InputPhase::Shop(_)) => self.orders.pop_front().unwrap_or_else(default_input_bytes),
+            Some(InputPhase::Frozen | InputPhase::Finished) => default_input_bytes(),
+            Some(InputPhase::Battle(round)) => crate::unified::battle_bytes(round, self.take_for_frame()),
+        }
+    }
 
     fn is_chain_action(input: &game_core::world::PlayerInput) -> bool {
         matches!(input.cast, Some((game_core::skill::SkillId::S031, _)))
@@ -83,7 +117,7 @@ impl InputBuffer {
     }
 
     fn has_pending(&self) -> bool {
-        self.latest.is_some() || !self.actions.is_empty()
+        self.latest.is_some() || !self.actions.is_empty() || !self.orders.is_empty()
     }
 
     fn take_for_frame(&mut self) -> Vec<u8> {
@@ -178,6 +212,8 @@ pub struct HostLockstep<T: Transport> {
     client_peers: Vec<Option<Peer>>,
     client_inputs: Vec<InputBuffer>,
     local_input: InputBuffer,
+    // None keeps the existing game protocol until a unified opening is committed.
+    input_phase: Option<InputPhase>,
     /// 下一帧 seq。
     next_seq: u64,
     /// 最近若干帧（含全部玩家输入），供补发。
@@ -284,6 +320,7 @@ impl<T: Transport> HostLockstep<T> {
             client_peers: vec![None; expected],
             client_inputs: vec![InputBuffer::default(); expected],
             local_input: InputBuffer::default(),
+            input_phase: None,
             next_seq: 0,
             frame_buf: VecDeque::new(),
             frame_buf_capacity: 60,
@@ -1223,7 +1260,7 @@ impl<T: Transport> HostLockstep<T> {
     /// 交给 host 自身的本地输入（参与对局时）。`None` 表示本 tick 不提供。
     pub fn set_local_input(&mut self, enc: Option<Vec<u8>>) {
         if let Some(bytes) = enc {
-            self.local_input.push(bytes);
+            self.local_input.submit(self.input_phase, bytes);
         } else {
             self.local_input.latest = None;
         }
@@ -1311,7 +1348,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 始终记下端点（即使已掉线重连），用于广播/补发；也更新稳定端点映射。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
-                                    self.client_inputs[c].push(bytes);
+                                    self.client_inputs[c].submit(self.input_phase, bytes);
                                     self.idle_ticks[c] = 0; // 收到输入 → 清零空闲计数
                                     self.silent_since[c] = None;
                                 }
@@ -1334,7 +1371,10 @@ impl<T: Transport> HostLockstep<T> {
                                     // 房间阶段合包：一次更新「在场 + 就绪 + 配好 + 端点 + 空闲」。可靠的输入在场通道。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
-                                    self.client_inputs[c].push(input_bytes);
+                                    // A late lobby heartbeat cannot issue a shop order or a cast.
+                                    if self.input_phase.is_none() {
+                                        self.client_inputs[c].push(input_bytes);
+                                    }
                                     self.clients_ready[c] = ready;
                                     self.clients_build_done[c] = build_done;
                                     self.idle_ticks[c] = 0;
@@ -1511,25 +1551,71 @@ impl<T: Transport> HostLockstep<T> {
         self.deserted_ticks
     }
 
+    fn can_emit(&self) -> bool {
+        !self.superseded && !self.paused
+            && self.input_phase != Some(InputPhase::Finished)
+            && (self.config_proof.is_none() || self.all_cfgs_verified())
+    }
+
+    /// Unified matches only. Before compacting any slots, require the same
+    /// ordered Steam identities in the lobby, slot bindings and actual senders.
+    /// A default input left by mark_dropped is not evidence of presence.
+    pub fn ready_for_opening(&self, players: &[u64]) -> bool {
+        if self.next_seq != 0 || self.active.is_some() || self.host_index != 0
+            || self.local_base != 1 || players.len() < 2 || players.len() > self.expected + 1
+            || !matches!(self.transport.local(), Peer::Steam { id, .. } if id != 0 && id == players[0])
+        {
+            return false;
+        }
+        (0..self.expected).all(|c| {
+            let Some(&id) = players.get(c + 1) else {
+                return self.client_identities[c].is_none() && self.client_peers[c].is_none();
+            };
+            id != 0 && !players[..=c].contains(&id)
+                && self.client_indices[c] as usize == c + 1
+                && self.client_identities[c] == Some(id)
+                && matches!(self.client_peers[c], Some(Peer::Steam { id: actual, .. }) if actual == id)
+                && !self.shop_inactive(c) && self.clients_ready[c] && self.client_inputs[c].has_pending()
+        })
+    }
+
+    /// Only the unified timeline calls this. Frame zero is a host-authored
+    /// opening record, never assembled from potentially stale lobby inputs.
+    /// Subsequent frames and retransmission use the ordinary frame history.
+    pub fn try_emit_opening(&mut self, players: &[u64], payload: Vec<u8>) -> Option<(u64, FrameData)> {
+        if payload.is_empty() || payload.len() > u16::MAX as usize
+            || !self.can_emit() || !self.ready_for_opening(players)
+        {
+            return None;
+        }
+        let mask: Vec<_> = (0..self.expected).map(|c| c + 1 < players.len()).collect();
+        if !self.set_participants(&mask) {
+            return None;
+        }
+        self.set_unified_input_phase(InputPhase::Shop(1));
+        Some(self.commit_frame(vec![(0, payload)]))
+    }
+
+    /// Call after applying an authoritative frame, before polling for the next.
+    /// Phase changes discard uncommitted inputs only, never the frame history.
+    pub fn set_unified_input_phase(&mut self, phase: InputPhase) {
+        if self.input_phase != Some(phase) {
+            self.reset_round_inputs();
+            self.input_phase = Some(phase);
+        }
+    }
+
     /// **固定节拍**：每个 tick 必定产一帧（除非已被取缔），**不再要求“收齐全部输入”**。
     /// 某端本 tick 没有新输入时：用其**上一条输入的连续量**（held，丢弃离散动作）或默认占位，
     /// 从而 host 不会被“最慢那端”拖住停摆（消除 sim 频率被输入到达牵着走的问题）。
     pub fn try_emit(&mut self) -> Option<(u64, crate::proto::FrameData)> {
-        if self.config_proof.is_some() && !self.all_cfgs_verified() {
-            return None;
-        }
-        // S2/S4：已被新 host 取缔 → 不再产/广播权威帧，避免与新 host 双权威脑裂。
-        if self.superseded {
-            return None;
-        }
-        // R7：暂停中不产帧（帧号不前进；client 期望 seq 不变，恢复后自然续上）。
-        if self.paused {
+        if !self.can_emit() {
             return None;
         }
         let mut entries: FrameData = Vec::new();
         // host local = 本局 new index（host_index 在 participants_orig 中的位置，通常 0）。
         if self.local_base > 0 {
-            let b = self.local_input.take_for_frame();
+            let b = self.local_input.take_slot(self.input_phase);
             entries.push((self.orig_to_new(self.host_index), b));
         }
         for c in 0..self.expected {
@@ -1540,7 +1626,7 @@ impl<T: Transport> HostLockstep<T> {
                 // 掉线或等待归队基线：持续用默认输入推进（原语义）。
                 default_input_bytes()
             } else {
-                self.client_inputs[c].take_for_frame()
+                self.client_inputs[c].take_slot(self.input_phase)
             };
             // 参与玩家收缩为本局连续 index：new index = 在 participants_orig 中该 orig index 的位置。
             let orig = self.client_indices[c];
@@ -1548,6 +1634,10 @@ impl<T: Transport> HostLockstep<T> {
             entries.push((new, bytes));
         }
         entries.sort_by_key(|(i, _)| *i);
+        Some(self.commit_frame(entries))
+    }
+
+    fn commit_frame(&mut self, entries: FrameData) -> (u64, FrameData) {
         let seq = self.next_seq;
         self.next_seq += 1;
         // 广播给所有已知 client。
@@ -1562,7 +1652,7 @@ impl<T: Transport> HostLockstep<T> {
             self.frame_buf.pop_front();
         }
         self.bump_alive();
-        Some((seq, entries))
+        (seq, entries)
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -2142,6 +2232,21 @@ impl<T: Transport> ClientLockstep<T> {
         rcv: &mut [u8],
         accepts: impl FnOnce(&game_core::world::World, &game_core::meta::MatchState, u64) -> bool,
     ) -> io::Result<Option<RejoinedWorld>> {
+        self.recv_rejoined_with(rcv, |bytes, seq, index, _| {
+            let (world, meta) = game_core::world_ser::snapshot_from_bytes(bytes)?;
+            (usize::from(index) < world.players.len() && accepts(&world, &meta, seq))
+                .then_some(RejoinedWorld { world, meta, seq, index })
+        })
+    }
+
+    /// Decode a targeted baseline only once its matching Resync is present.
+    /// Validate the payload, sequence, world slot and uplink slot together.
+    /// A rejected candidate must not move the cursor or rebind our identity.
+    pub fn recv_rejoined_with<R>(
+        &mut self,
+        rcv: &mut [u8],
+        decode: impl FnOnce(&[u8], u64, u8, u8) -> Option<R>,
+    ) -> io::Result<Option<R>> {
         self.pump_inbox(rcv)?;
         let Some(snapshot) = self.inbox.targeted_snapshot.as_ref() else { return Ok(None); };
         let seq = snapshot.seq;
@@ -2150,19 +2255,16 @@ impl<T: Transport> ClientLockstep<T> {
         let Some(&(_, barrier)) = self.inbox.resync.iter().find(|(baseline, _)| *baseline == seq) else {
             return Ok(None);
         };
-        let decoded = game_core::world_ser::snapshot_from_bytes(&snapshot.bytes);
+        let decoded = decode(&snapshot.bytes, seq, index, uplink_slot);
         self.inbox.targeted_snapshot = None;
-        let Some((world, meta)) = decoded.filter(|(world, meta)| {
-            usize::from(index) < world.players.len()
-                && accepts(world, meta, seq)
-        }) else {
+        let Some(restored) = decoded else {
             // A corrected reply at the same sequence needs a new barrier.
             self.inbox.resync.retain(|(baseline, _)| *baseline != seq);
             return Ok(None);
         };
         self.commit_resync(seq, barrier);
         self.set_my_index(uplink_slot);
-        Ok(Some(RejoinedWorld { world, meta, seq, index }))
+        Ok(Some(restored))
     }
 
     /// 尝试收 host 回给重连者的整场快照：返回 `Some((world_bytes, seq))`；当前没有则 None。

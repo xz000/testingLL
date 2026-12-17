@@ -47,6 +47,31 @@ fn client() -> (Wire, ClientLockstep<Wire>) {
 }
 
 #[test]
+fn rejoin_replaces_incomplete_prefix_and_preserves_post_barrier_frame() {
+    let (wire, mut c) = client();
+    let mut buf = [0; 4096];
+    wire.put(peer(100), frame(0, 5));
+    c.pump_frames(&mut buf).unwrap();
+    c.retarget_host(peer(200));
+    wire.put(peer(100), frame(0, 6));
+    wire.put(peer(200), frame(2, 8));
+    wire.put(peer(200), frame(0, 7));
+    wire.put(peer(200), frame(0, 7));
+    wire.put(peer(200), snapshot(3, 1));
+    assert!(c.recv_rejoined_with::<()>(&mut buf, |_, _, _, _| panic!("early commit")).unwrap().is_none());
+    assert_eq!(c.pending_len(), 2);
+    assert_eq!(c.expect_seq(), 0);
+    wire.put(peer(200), Packet::Resync { seq: 3 });
+    wire.put(peer(200), frame(1, 9));
+    wire.put(peer(200), frame(3, 10));
+    let seen = c.recv_rejoined_with(&mut buf, |_, seq, index, uplink| Some((seq,index,uplink))).unwrap();
+    assert_eq!(seen, Some((3,1,1)));
+    assert_eq!(c.pending_len(), 1);
+    assert_eq!(c.expect_seq(), 3);
+    assert_eq!(c.step_frame(&mut buf).unwrap().unwrap()[0].1, [10]);
+}
+
+#[test]
 fn round_config_rejects_previous_round_and_retains_future_broadcast() {
     let (wire, mut client) = client();
     let mut buf = [0; 4096];
@@ -210,6 +235,52 @@ fn steam_silence_restarts_after_handover_and_shop_commit() {
     host.commit_combat_snapshot(vec![1]);
     assert!(host.auto_drop_silent(61.0, 3.0).is_empty());
     assert_eq!(host.auto_drop_silent(64.0, 3.0), [2]);
+}
+
+#[test]
+fn unified_shop_burst_is_bounded_and_retains_earliest_orders_in_sequence() {
+    use game_core::{shop::ShopCommand, skill::SkillId};
+    let mut input = InputBuffer::default();
+    let phase = Some(InputPhase::Shop(2));
+    let order = |index| Action::Shop {
+        round: 2,
+        command: ShopCommand::Upgrade { skill: SkillId::S008, from_level: index as u32 },
+    }.encode();
+    for i in 1..=InputBuffer::ACTION_LIMIT + 1 {
+        input.submit(phase, order(i));
+        input.submit(phase, default_input_bytes());
+    }
+    assert!(input.overflow_reported);
+    for i in 1..=InputBuffer::ACTION_LIMIT {
+        assert_eq!(input.take_slot(phase), order(i));
+    }
+    assert_eq!(input.take_slot(phase), default_input_bytes());
+    input.submit(phase, order(1));
+    assert_eq!(input.take_slot(phase), order(1));
+    assert!(!input.overflow_reported);
+}
+
+#[test]
+fn unified_rebind_removes_queued_purchase_and_rejects_old_endpoint() {
+    use game_core::{item::ItemId, shop::ShopCommand};
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    host.set_unified_input_phase(InputPhase::Shop(2));
+    let buy = |item| Packet::Input {
+        index: 1,
+        bytes: Action::Shop { round: 2, command: ShopCommand::BuyItem(item) }.encode(),
+    };
+    wire.put(peer(100), buy(ItemId::Boots1));
+    host.poll(&mut [0; 4096]);
+    assert!(host.client_inputs[0].has_pending());
+    host.set_client_identities(&[Some(200)]);
+    wire.put(peer(100), buy(ItemId::Boots1));
+    wire.put(peer(200), buy(ItemId::FireMask));
+    host.poll(&mut [0; 4096]);
+    let Packet::Input { bytes, .. } = buy(ItemId::FireMask) else { unreachable!() };
+    assert_eq!(host.try_emit().unwrap().1[1], (1, bytes));
+    assert_eq!(host.try_emit().unwrap().1[1], (1, default_input_bytes()));
 }
 
 #[test]
