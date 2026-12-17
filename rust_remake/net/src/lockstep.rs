@@ -210,6 +210,8 @@ pub struct HostLockstep<T: Transport> {
     client_identities: Vec<Option<u64>>,
     /// 各 client 连续「未在本帧提供输入」的已产帧数（用于 host 自动判定掉线）。
     idle_ticks: Vec<u32>,
+    /// Steam 判活独立于输入消费。收到上行时清空，由收包后的首次检查记录单调时间。
+    silent_since: Vec<Option<f64>>,
     /// 各 client 重连应答限速剩余帧数（S5）：>0 时忽略其 `ReconnectReq` 的快照/Resync 广播，
     /// 避免 client 每帧重连探测时被 host 反复广播整快照刷屏（Steam 迁移探测即每帧发 ReconnectReq）。
     reconnect_cooldown: Vec<u32>,
@@ -299,6 +301,7 @@ impl<T: Transport> HostLockstep<T> {
             client_addr: vec![None; expected],
             client_identities: vec![None; expected],
             idle_ticks: vec![0; expected],
+            silent_since: vec![None; expected],
             reconnect_cooldown: vec![0; expected],
             clients_ready: vec![false; expected],
             clients_build_done: vec![false; expected],
@@ -349,6 +352,8 @@ impl<T: Transport> HostLockstep<T> {
         self.set_snapshot(world_bytes, self.next_seq);
         self.recovery_uses_world_slots = true;
         self.shop_transition = false;
+        // 商店交接有独立的配置超时，战斗从提交后重新判活。
+        self.silent_since.fill(None);
         // The first retry can now receive a snapshot even if the previous
         // request only received pause status during verification.
         self.reconnect_cooldown.fill(0);
@@ -539,6 +544,7 @@ impl<T: Transport> HostLockstep<T> {
     /// - 用 `by == 0` 作哨兵（玩家暂停必须 `by != 0`，见 `request_pause`），两端据此区分文案/规则；
     /// - 幂等：若已处于系统暂停，只重播一次状态，不重置任何计数。
     pub fn request_handover_pause(&mut self) {
+        self.silent_since.fill(None);
         if self.paused && self.pause_by == 0 {
             self.pause_bcast = 0;
             self.broadcast_pause_state();
@@ -856,6 +862,7 @@ impl<T: Transport> HostLockstep<T> {
                 self.clients_ready[i] = false;
                 self.clients_build_done[i] = false;
                 self.idle_ticks[i] = 0;
+                self.silent_since[i] = None;
                 self.reconnect_cooldown[i] = 0;
                 self.dropped[i] = false;
                 self.rejoin_pending[i] = false;
@@ -920,6 +927,7 @@ impl<T: Transport> HostLockstep<T> {
             self.dropped[c] = false;
             self.rejoin_pending[c] = false;
             self.idle_ticks[c] = 0;
+            self.silent_since[c] = None;
             self.client_inputs[c] = InputBuffer::default(); // 等重连端重新上行
             self.online_dirty = true;
         }
@@ -989,6 +997,27 @@ impl<T: Transport> HostLockstep<T> {
         }
     }
 
+    /// Steam 学习和战斗均在收包后检查。即使没有消费输入，旧心跳也会过期。
+    pub fn auto_drop_silent(&mut self, now: f64, timeout_secs: f64) -> Vec<u8> {
+        if self.is_handover_paused() || self.recovery_deferred() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        for c in 0..self.expected {
+            if !self.is_active(c) || self.shop_inactive(c) {
+                self.silent_since[c] = None;
+                continue;
+            }
+            let since = *self.silent_since[c].get_or_insert(now);
+            if now - since >= timeout_secs {
+                let index = self.client_indices[c];
+                self.mark_dropped(index);
+                dropped.push(index);
+            }
+        }
+        dropped
+    }
+
     /// 自动化掉线：任何一个未掉线 client 连续空闲 `threshold` 帧即标记为掉线（此后用默认输入占位、不再卡全队）。
     /// 返回本次新标记为掉线的 client 序号列表。
     ///
@@ -1020,6 +1049,9 @@ impl<T: Transport> HostLockstep<T> {
     pub fn set_config_round(&mut self, round: u32) {
         if self.config_round != round {
             self.reset_cfgs();
+            // 离线者的购买只保留到当轮提交。下一轮必须从已结算的档案补齐，
+            // 否则旧 PlayerConfig 会把参与奖等结算收益覆盖掉。
+            self.cfgs.fill(None);
             self.cfgs_dirty.fill(false);
             self.config_round = round;
         }
@@ -1281,6 +1313,7 @@ impl<T: Transport> HostLockstep<T> {
                                     self.client_addr[c] = Some(from);
                                     self.client_inputs[c].push(bytes);
                                     self.idle_ticks[c] = 0; // 收到输入 → 清零空闲计数
+                                    self.silent_since[c] = None;
                                 }
                             }
                             Packet::RoomState { index, ready, build_done, input_bytes } => {
@@ -1305,6 +1338,7 @@ impl<T: Transport> HostLockstep<T> {
                                     self.clients_ready[c] = ready;
                                     self.clients_build_done[c] = build_done;
                                     self.idle_ticks[c] = 0;
+                                    self.silent_since[c] = None;
                                 }
                             }
                             Packet::PlayerReady { index, ready } => {
@@ -3424,6 +3458,41 @@ mod tests {
         assert!(!host.is_rejoin_pending(1));
         assert!(!host.all_clients_dropped());
         assert!(host.online_ids(1000).contains(&2000), "stable rejoin returns to the online set");
+    }
+
+    #[test]
+    fn leave_while_waiting_for_shop_commit_requires_a_fresh_rejoin() {
+        use game_core::meta::{MatchConfig, MatchState};
+        use game_core::world::World;
+        use game_core::world_ser::{pack_snapshot, world_to_bytes};
+
+        let (ht, ct) = pair();
+        let mut host = HostLockstep::new(ht, 2, true);
+        host.set_client_identities(&[Some(2000)]);
+        let peer = Peer::Udp(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let mut client = ClientLockstep::new(ct, 1, peer);
+        let mut buf = vec![0; 256 * 1024];
+        client.send_room_state(true, false, &default_input_bytes()).unwrap();
+        host.poll(&mut buf);
+        host.begin_shop_transition();
+        client.send_reconnect_req(2000).unwrap();
+        host.poll(&mut buf);
+        assert!(host.is_rejoin_pending(1));
+        client.send_leave(2000).unwrap();
+        host.poll(&mut buf);
+        assert!(!host.is_rejoin_pending(1));
+        assert!(host.all_clients_dropped());
+
+        let mut meta = MatchState::new(MatchConfig::default(), &[0, 1], 42);
+        meta.enter_first_round();
+        host.commit_combat_snapshot(pack_snapshot(&world_to_bytes(&World::new(2, 42)), &meta));
+        assert_eq!(host.online_ids(1000), vec![1000]);
+        assert!(client.recv_rejoined_world(&mut buf, true).unwrap().is_none());
+        client.send_reconnect_req(2000).unwrap();
+        host.poll(&mut buf);
+        let restored = client.recv_rejoined_world(&mut buf, true).unwrap().unwrap();
+        assert_eq!((restored.index, restored.seq), (1, 0));
+        assert_eq!(host.online_ids(1000), vec![1000, 2000]);
     }
 
     #[test]

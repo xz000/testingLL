@@ -151,8 +151,11 @@ const CAST_READY_LEAD_SECS: f64 = 0.2;
 /// 玩家本人 = id 0
 const PLAYER_ID: u32 = 0;
 
-/// host：客户端连续空闲这么多帧判定为掉线（自动 mark_dropped，不卡全队）。约 3 秒。
+/// LAN host：客户端连续空闲这么多帧判定为掉线。
 const HOST_DROP_TICKS: u32 = 180;
+/// Steam host：有效输入或 RoomState 心跳连续缺失的单调时间上限。
+#[cfg(feature = "steam")]
+const STEAM_CLIENT_SILENT_SECS: f64 = 3.0;
 /// host 配置同步的稳定等待帧数：`all_cfgs` 满足后再等这么多帧（期间继续收最新配置），
 /// 避免上一局在途旧包让 `all_cfgs` 提前满足、广播旧配置（修复局间绑定被清空的竞态）。
 const HOST_CFG_SETTLE_TICKS: u32 = 15;
@@ -5709,7 +5712,7 @@ impl Game {
                 self.apply_player_cfgs(&new_cfgs);
             }
             // 学习期也判掉线（否则 all_cfgs 会等一个已死端 → 全员卡局）。
-            for dropped_idx in host.auto_drop_idle(HOST_DROP_TICKS) {
+            for dropped_idx in host.auto_drop_silent(now, STEAM_CLIENT_SILENT_SECS) {
                 // 带上 SteamID：便于事后对号（体面信息，不看 id 很难知道是哪个玩家被掉）。
                 let sid = self.steam_participants.get(dropped_idx as usize).copied().unwrap_or(0);
                 logging::log(&format!("[steam-host] AUTO-DROP client {dropped_idx} (steamid={sid}, learning idle) -> continue"));
@@ -8481,7 +8484,7 @@ impl event::EventHandler for Game {
                                 }
                             }
                             // 掉线判定（Steam 战斗端）：某 client 连续未上行超时 → 自动 drop（默认输入占位），其余端继续，不空转等它。
-                            for dropped_idx in host.auto_drop_idle(HOST_DROP_TICKS) {
+                            for dropped_idx in host.auto_drop_silent(ctx.time.time_since_start().as_secs_f64(), STEAM_CLIENT_SILENT_SECS) {
                                 let sid = self.steam_participants.get(dropped_idx as usize).copied().unwrap_or(0);
                                 logging::log(&format!("[steam-host] AUTO-DROP client {dropped_idx} (steamid={sid}, idle timeout) -> game continues"));
                             }

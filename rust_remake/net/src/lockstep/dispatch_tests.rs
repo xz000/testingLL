@@ -103,6 +103,137 @@ fn retarget_retires_cached_config_from_previous_host() {
 }
 
 #[test]
+fn offline_purchase_survives_cutoff_without_overwriting_next_round_gold() {
+    use game_core::{item::ItemId, meta::{MatchConfig, MatchState}, progress::PlayerConfig};
+
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    host.set_config_round(1);
+    let mut meta = MatchState::new(MatchConfig::default(), &[0, 1], game_core::MAX_SKILL_SLOTS);
+    meta.begin_first_round_config();
+    let mut buyer = meta.profiles[1].clone();
+    assert!(buyer.buy_item(ItemId::Boots1));
+    wire.put(peer(100), Packet::PlayerCfg {
+        index: 1, round: 1, bytes: PlayerConfig::from_profile(&buyer).encode(),
+    });
+    host.poll(&mut [0; 4096]);
+    assert!(host.auto_drop_silent(0.0, 3.0).is_empty());
+    assert_eq!(host.auto_drop_silent(3.0, 3.0), [1]);
+    meta.finish_first_round_config();
+    host.set_local_cfg(PlayerConfig::from_profile(&meta.profiles[0]).encode());
+    let first = host.collect_cfgs().unwrap();
+    PlayerConfig::decode(&first[1].1).unwrap().apply_to(&mut meta.profiles[1]);
+    assert_eq!(meta.profiles[1].items, [ItemId::Boots1]);
+    let paid = meta.profiles[1].gold;
+    host.reset_cfgs();
+    meta.finish_round(vec![0, 1]);
+    let awarded = meta.profiles[1].gold;
+    assert!(awarded > paid);
+
+    // The GUI fills missing entries from the settled profile at the next cutoff.
+    host.set_config_round(2);
+    assert!(meta.tick_learning(meta.learn_remaining));
+    host.set_local_cfg(PlayerConfig::from_profile(&meta.profiles[0]).encode());
+    let second = host.collect_cfgs().unwrap();
+    let config = second.iter().find(|(slot, _)| *slot == 1)
+        .map(|(_, bytes)| PlayerConfig::decode(bytes).unwrap())
+        .unwrap_or_else(|| PlayerConfig::from_profile(&meta.profiles[1]));
+    config.apply_to(&mut meta.profiles[1]);
+    assert_eq!(meta.profiles[1].gold, awarded);
+    assert_eq!(meta.profiles[1].items, [ItemId::Boots1]);
+}
+
+#[test]
+fn steam_silence_expires_even_with_a_buffered_shop_heartbeat() {
+    for hz in [15, 30, 60, 120, 144, 165, 240, 360] {
+        let wire = Wire::default();
+        let mut host = HostLockstep::new(wire.clone(), 2, true);
+        host.set_client_identities(&[Some(100)]);
+        let mut buf = [0; 4096];
+        wire.put(peer(100), Packet::RoomState {
+            index: 1, ready: true, build_done: false, input_bytes: default_input_bytes(),
+        });
+        for update in 0..3 * hz {
+            host.poll(&mut buf);
+            assert!(host.auto_drop_silent(update as f64 / hz as f64, 3.0).is_empty());
+        }
+        assert_eq!(host.next_seq(), 0);
+        assert_eq!(host.auto_drop_silent(3.0, 3.0), [1], "{hz} updates/s");
+        assert!(host.auto_drop_silent(3.0, 3.0).is_empty());
+        assert_eq!(host.online_ids(400), [400]);
+        wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+        host.poll(&mut buf);
+        assert!(host.auto_drop_silent(20.0, 3.0).is_empty());
+        assert_eq!(host.online_ids(400), [400, 100]);
+        assert_eq!(host.auto_drop_silent(23.0, 3.0), [1]);
+    }
+}
+
+#[test]
+fn steam_silence_uses_authenticated_activity_before_checking_the_deadline() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 3, true);
+    host.set_client_identities(&[Some(100), Some(200)]);
+    let mut buf = [0; 4096];
+    assert!(host.request_pause(400));
+    assert!(host.auto_drop_silent(10.0, 3.0).is_empty());
+    for index in [1, 2] {
+        wire.put(peer(100), Packet::RoomState {
+            index, ready: true, build_done: false, input_bytes: default_input_bytes(),
+        });
+    }
+    host.poll(&mut buf);
+    assert_eq!(host.auto_drop_silent(13.0, 3.0), [2]);
+    assert_eq!(host.online_ids(400), [400, 100]);
+    host.set_client_identities(&[Some(300), Some(200)]);
+    assert!(host.auto_drop_silent(17.0, 3.0).is_empty());
+    wire.put(peer(100), Packet::Input { index: 1, bytes: default_input_bytes() });
+    host.poll(&mut buf);
+    assert_eq!(host.auto_drop_silent(20.0, 3.0), [1]);
+}
+
+#[test]
+fn steam_silence_restarts_after_handover_and_shop_commit() {
+    let mut host = HostLockstep::new(Wire::default(), 3, true);
+    assert!(host.set_participants(&[false, true]));
+    assert!(host.auto_drop_silent(1.0, 3.0).is_empty());
+    host.request_handover_pause();
+    assert!(host.auto_drop_silent(30.0, 3.0).is_empty());
+    assert!(host.request_resume());
+    for _ in 0..RESUME_COUNTDOWN_TICKS {
+        host.tick_pause();
+    }
+    assert!(host.auto_drop_silent(33.0, 3.0).is_empty());
+    host.begin_shop_transition();
+    assert!(host.auto_drop_silent(60.0, 3.0).is_empty());
+    host.commit_combat_snapshot(vec![1]);
+    assert!(host.auto_drop_silent(61.0, 3.0).is_empty());
+    assert_eq!(host.auto_drop_silent(64.0, 3.0), [2]);
+}
+
+#[test]
+fn ordered_rejoin_retries_preserve_the_first_new_stop_exactly_once() {
+    use game_core::{netcode::encode_player_input, world::PlayerInput};
+
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    let mut buf = [0; 4096];
+    let stop = encode_player_input(&PlayerInput { stop_move: true, ..Default::default() });
+    // The reliable outbox queues handshake retries ahead of resumed gameplay.
+    for _ in 0..2 {
+        wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+    }
+    wire.put(peer(100), Packet::RoomState {
+        index: 1, ready: true, build_done: false, input_bytes: stop.clone(),
+    });
+    host.poll(&mut buf);
+    assert_eq!(host.try_emit().unwrap().1[1], (1, stop));
+    assert_eq!(host.try_emit().unwrap().1[1], (1, default_input_bytes()));
+}
+
+#[test]
 fn player_pause_detects_silent_peer_even_with_buffered_input() {
     let wire = Wire::default();
     let mut host = HostLockstep::new(wire.clone(), 3, true);
