@@ -22,7 +22,33 @@
 use super::*;
 
 #[cfg(feature = "steam")]
+mod checkpoint;
+#[cfg(feature = "steam")]
 pub(super) mod room_edit;
+#[cfg(feature = "steam")]
+pub(super) use checkpoint::Checkpoint;
+
+#[cfg(all(feature = "steam", test))]
+pub(super) mod test_wire;
+
+#[cfg(any(feature = "steam", test))]
+fn rolls_back_settlement(
+    current: &MatchState,
+    current_seq: u64,
+    world: &World,
+    restored: &MatchState,
+    seq: u64,
+) -> bool {
+    // The first shop and round one share a round number. Only a recorded
+    // placement proves that this same round has already been settled.
+    seq == current_seq
+        && restored.round == current.round
+        && restored.phase == MatchPhase::Fighting
+        && matches!(current.phase, MatchPhase::Learning | MatchPhase::Finished)
+        && !current.is_first_config()
+        && current.round_placements.len() >= current.round as usize
+        && uses_steam_round_boundary(true, world, current)
+}
 
 #[cfg(any(feature = "steam", test))]
 fn accepts_same_host_recovery(
@@ -32,7 +58,7 @@ fn accepts_same_host_recovery(
     restored: &MatchState,
     seq: u64,
 ) -> bool {
-    if seq < current_seq {
+    if seq < current_seq || rolls_back_settlement(current, current_seq, world, restored, seq) {
         return false;
     }
     if current.phase != MatchPhase::Fighting || restored.phase != MatchPhase::Learning {
@@ -196,6 +222,33 @@ pub(crate) fn takeover_slot(ids: &[u64], players: usize, me: u64, slot: u8) -> O
 impl SteamMigrationOrigin {
     fn capture<T: net::Transport>(cli: &mut net::lockstep::ClientLockstep<T>, world_slot: u8) -> Self {
         Self { host: cli.host_peer(), baseline: cli.take_takeover_world_for_slot(world_slot) }
+    }
+
+    fn take_baseline<T: net::Transport>(
+        &mut self,
+        cli: &mut net::ClientLockstep<T>,
+        current: &MatchState,
+        world_slot: u8,
+    ) -> Option<net::lockstep::RejoinedWorld> {
+        // Retarget clears the abandoned candidate's cache, but is a no-op
+        // for the original owner. Consume any late packet from that owner
+        // here, before takeover() can prefer it over the validated fallback.
+        cli.retarget_host(self.host);
+        let late = cli.take_takeover_world_for_slot(world_slot);
+        if current.phase == MatchPhase::Finished {
+            return None;
+        }
+        let valid = |b: &net::lockstep::RejoinedWorld| {
+            !rolls_back_settlement(current, cli.expect_seq(), &b.world, &b.meta, b.seq)
+        };
+        let captured = self.baseline.take().filter(valid);
+        match (captured, late.filter(valid)) {
+            (Some(a), Some(b)) if a.seq > b.seq
+                || rolls_back_settlement(&a.meta, a.seq, &b.world, &b.meta, b.seq) => Some(a),
+            // Learning can change (e.g. a purchase) without advancing next_seq.
+            (_, Some(b)) => Some(b),
+            (a, None) => a,
+        }
     }
 
     fn capture_finished<T: net::Transport>(
@@ -412,7 +465,10 @@ impl Game {
         let previous_seq = cli.expect_seq();
         let cutoff = matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_));
         let Ok(Some(mut rejoin)) = cli.recv_rejoined_world_if(rcv, |world, meta, seq| {
-            migrated || (cutoff && seq == previous_seq && meta.phase == MatchPhase::Learning
+            if migrated {
+                return !rolls_back_settlement(&self.meta, previous_seq, world, meta, seq);
+            }
+            (cutoff && seq == previous_seq && meta.phase == MatchPhase::Learning
                 && self.meta.round == meta.round + u32::from(!meta.is_first_config()))
                 || accepts_same_host_recovery(&self.meta, previous_seq, world, meta, seq)
         }) else {
@@ -485,13 +541,11 @@ impl Game {
     fn steam_do_takeover(
         &mut self,
         mut cli: net::lockstep::ClientLockstep<net_steam::SteamTransport>,
-        origin: SteamMigrationOrigin,
+        mut origin: SteamMigrationOrigin,
     ) -> GameResult {
         let old_host_peer = cli.host_peer();
-        // Clear the abandoned candidate's cache before giving the transport to HostLockstep.
-        cli.retarget_host(origin.host);
         let cutoff = matches!(self.net_cfg, NetCfgSync::ClientWait | NetCfgSync::ClientVerify(_));
-        let seq = if let Some(mut baseline) = origin.baseline {
+        let seq = if let Some(mut baseline) = origin.take_baseline(&mut cli, &self.meta, self.steam_my_index) {
             let seq = baseline.seq;
             if cutoff && baseline.meta.phase == MatchPhase::Fighting && baseline.seq <= cli.expect_seq() {
                 eprintln!("[cfg-sync] takeover has no recoverable shop snapshot");
@@ -1600,6 +1654,10 @@ mod tests {
         let mut first_shop = client_meta.clone();
         first_shop.begin_first_round_config();
         assert!(!super::accepts_same_host_recovery(&client_meta, 39, &restored, &first_shop, 40));
+        // At equal next_seq a settled round must not go back to Fighting.
+        assert!(!super::accepts_same_host_recovery(&restored_meta, 40, &restored, &client_meta, 40));
+        assert!(super::accepts_same_host_recovery(&first_shop, 40, &client_world, &client_meta, 40));
+        assert!(super::accepts_same_host_recovery(&restored_meta, 40, &client_world, &next_round, 40));
 
         #[cfg(feature = "steam")]
         {

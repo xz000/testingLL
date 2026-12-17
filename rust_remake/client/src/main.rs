@@ -606,24 +606,6 @@ fn service_finished_steam_recovery<T: net::Transport>(
     }
 }
 
-#[cfg(feature = "steam")]
-fn publish_steam_terminal_snapshot<T: net::Transport>(
-    host: &mut net::lockstep::HostLockstep<T>,
-    world: &World,
-    meta: &MatchState,
-) {
-    let world_bytes = game_core::world_ser::world_to_bytes(world);
-    let snapshot = game_core::world_ser::pack_snapshot(&world_bytes, meta);
-    let next_seq = host.next_seq();
-    if meta.phase == MatchPhase::Finished && uses_steam_round_boundary(true, world, meta) {
-        // A successor can recover the settled result even if its terminal
-        // frame never arrives and the original host immediately leaves.
-        host.broadcast_snapshot(snapshot, next_seq, 0xff);
-    } else {
-        host.set_snapshot(snapshot, next_seq);
-    }
-}
-
 /// 由房间设置（`match_cfg`，**唯一真值源**）派生「本局使用的 `MatchConfig`」。
 ///
 /// 唯一额外派生：国王模式（`game_mode==4`）强制两队（098c `kX`）；其余字段原样沿用房间设置，
@@ -8520,24 +8502,10 @@ impl event::EventHandler for Game {
                                     }
                                     self.last_step_wall = now;
                                 }
-                                // 周期快照：本地每 30 帧保存（重连用）；广播更低频（主机迁移用，见下）。
                                 self.host_frame_count += 1;
-                                if self.host_frame_count % SNAPSHOT_EVERY == 0 {
-                                    // 周期性世界状态哈希（分歧检测）+ 本地快照（重连用）：
-                                    // 同一帧只序列化一次 World，hash 与 snapshot 复用同一份字节。
-                                    let wb = game_core::world_ser::world_to_bytes(&self.world);
-                                    // 哈希只用 world 字节（与 client 侧 `state_hash(&world)` 一致），不含 meta。
-                                    host.broadcast_state_hash(seq, game_core::world_ser::state_hash_bytes(&wb));
-                                    // R2：快照 = world + meta 打包。
-                                    let sb = game_core::world_ser::pack_snapshot(&wb, &self.meta);
-                                    // 广播快照只为本局「主机迁移/接管」，频率更低（默认 2.5s），
-                                    // 其余帧只本地保存（重连时按需单发），避免每 0.5s 一个大包挤占可靠频道。
-                                    if self.host_frame_count % SNAPSHOT_BROADCAST_EVERY == 0 {
-                                        host.broadcast_snapshot(sb, host.next_seq(), 0xFF);
-                                    } else {
-                                        host.set_snapshot(sb, host.next_seq());
-                                    }
-                                }
+                                let checkpoint = steam::Checkpoint::sample(
+                                    &mut host, &self.world, seq, self.host_frame_count,
+                                );
                                 // 周期统计（每 5s）：产帧间隔分布 + 因等输入而停摆的累计次数 + 最差 ping。
                                 if self.host_frame_count % 300 == 0 {
                                     let ping_max = self
@@ -8562,8 +8530,8 @@ impl event::EventHandler for Game {
                                 if let Some(entries) = recorded {
                                     self.record_steam_replay_frame(seq, entries, terminal);
                                 }
+                                checkpoint.publish(&mut host, &self.world, &self.meta, terminal);
                                 if terminal {
-                                    publish_steam_terminal_snapshot(&mut host, &self.world, &self.meta);
                                     self.accumulator = 0.0;
                                     break;
                                 }
@@ -15400,6 +15368,50 @@ mod tests {
 
     #[test]
     #[cfg(feature = "steam")]
+    fn steam_ffa_three_rounds_settle_once_across_shop_and_snapshot_boundaries() {
+        use super::{prepare_battle_world, settle_steam_round_frame, Fix64, MatchConfig,
+            MatchPhase, MatchState, PlayerInput, Vec2, World};
+        use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
+
+        let config = MatchConfig { total_rounds: 3, game_mode: 1, ..MatchConfig::default() };
+        let mut meta = MatchState::new(config, &[0, 1, 2], game_core::MAX_SKILL_SLOTS);
+        let mut world = World::new(3, 21);
+        meta.begin_first_round_config();
+        for round in 1..=3 {
+            assert_eq!(meta.phase, MatchPhase::Learning);
+            assert_eq!(meta.is_first_config(), round == 1);
+            let balances: Vec<_> = meta.profiles.iter().map(|p| p.gold).collect();
+            assert!(meta.tick_learning(meta.learn_remaining));
+            assert!(!meta.tick_learning(1.0));
+            assert_eq!(meta.round, round);
+            assert_eq!(meta.profiles.iter().map(|p| p.gold).collect::<Vec<_>>(), balances);
+            prepare_battle_world(&mut world, &meta);
+            assert_eq!(world.round_number, round);
+            assert!(world.players.iter().all(|p| p.alive));
+            assert!(!world.round_over());
+
+            // Recover the committed battle baseline before playing the terminal frame.
+            (world, meta) = snapshot_from_bytes(&pack_snapshot(&world_to_bytes(&world), &meta)).unwrap();
+            for player in &mut world.players[1..] {
+                player.pos = Vec2::new(Fix64::from_num(1800), Fix64::ZERO);
+                player.hp = Fix64::from_num(0.1);
+            }
+            world.step(vec![PlayerInput::default(); 3], Fix64::from_num(1.0 / 60.0));
+            let seq = u64::from(round - 1);
+            assert!(settle_steam_round_frame(&mut world, &mut meta, seq));
+            assert_eq!(meta.round_placements.len(), round as usize);
+            assert_eq!(meta.profiles[0].score, round);
+            let settled = pack_snapshot(&world_to_bytes(&world), &meta);
+            (world, meta) = snapshot_from_bytes(&settled).unwrap();
+            assert!(!settle_steam_round_frame(&mut world, &mut meta, seq));
+            assert_eq!(pack_snapshot(&world_to_bytes(&world), &meta), settled);
+        }
+        assert_eq!(meta.phase, MatchPhase::Finished);
+        assert!(!meta.tick_learning(100.0));
+    }
+
+    #[test]
+    #[cfg(feature = "steam")]
     fn steam_ffa_next_round_clears_live_combat_effects() {
         use super::{
             authority_inputs, prepare_battle_world, settle_steam_round_frame, Fix64, MatchConfig,
@@ -15533,36 +15545,14 @@ mod tests {
     #[cfg(feature = "steam")]
     fn check_steam_round_terminal_frame(mode: u8, final_round: bool, migrate_after_lost_frame: bool) {
         use super::{
-            publish_steam_terminal_snapshot, service_finished_steam_recovery, settle_steam_round_frame, Fix64, MatchConfig,
+            steam::Checkpoint, service_finished_steam_recovery, settle_steam_round_frame, Fix64, MatchConfig,
             MatchPhase, MatchState, PlayerInput, Vec2, World,
         };
         use game_core::netcode::{decode_player_input, encode_player_input};
         use game_core::progress::PlayerConfig;
         use game_core::world_ser::{pack_snapshot, world_to_bytes};
         use net::{ClientLockstep, HostLockstep, Packet, Peer, Transport};
-        use std::{cell::RefCell, collections::{HashMap, VecDeque}, io, rc::Rc};
-
-        type Mailbox = Rc<RefCell<HashMap<Peer, VecDeque<(Peer, Vec<u8>)>>>>;
-
-        struct MemoryTransport {
-            peer: Peer,
-            mail: Mailbox,
-        }
-
-        impl Transport for MemoryTransport {
-            fn send_to(&mut self, bytes: &[u8], peer: &Peer) -> io::Result<usize> {
-                self.mail.borrow_mut().entry(*peer).or_default().push_back((self.peer, bytes.to_vec()));
-                Ok(bytes.len())
-            }
-            fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(usize, Peer)>> {
-                let mut mail = self.mail.borrow_mut();
-                Ok(mail.entry(self.peer).or_default().pop_front().map(|(from, packet)| {
-                    bytes[..packet.len()].copy_from_slice(&packet);
-                    (packet.len(), from)
-                }))
-            }
-            fn local(&self) -> Peer { self.peer }
-        }
+        use crate::steam::test_wire::{Mailbox, MemoryTransport};
 
         let mail = Mailbox::default();
         let peer = |id| Peer::Steam { id, conn: None };
@@ -15624,11 +15614,14 @@ mod tests {
         }
 
         // Host has two ticks of budget. Without the break, the winner dies on the second.
+        let mut terminal_checkpoint = None;
         for _ in 0..2 {
             host.set_local_input(Some(input.clone()));
             let (seq, frame) = host.try_emit().unwrap();
             step(&mut worlds[0], frame);
+            let checkpoint = Checkpoint::sample(&mut host, &worlds[0], seq, seq + 1);
             if settle_steam_round_frame(&mut worlds[0], &mut metas[0], seq) {
+                terminal_checkpoint = Some(checkpoint);
                 break;
             }
         }
@@ -15646,12 +15639,12 @@ mod tests {
         };
         assert!(clients[1].step_frame(&mut buf).unwrap().is_none());
         assert_eq!(metas[2].phase, MatchPhase::Fighting);
+        terminal_checkpoint.unwrap().publish(&mut host, &worlds[0], &metas[0], true);
 
         if final_round {
             assert_eq!(metas[0].phase, MatchPhase::Finished);
             let terminal_world = world_to_bytes(&worlds[0]);
             let snapshot = pack_snapshot(&terminal_world, &metas[0]);
-            publish_steam_terminal_snapshot(&mut host, &worlds[0], &metas[0]);
             if migrate_after_lost_frame {
                 {
                     let mut mail = mail.borrow_mut();
