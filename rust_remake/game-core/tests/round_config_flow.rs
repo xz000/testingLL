@@ -455,8 +455,7 @@ fn avatar_role_teams_survive_snapshot_and_follow_new_avatar_after_reset() {
 }
 
 #[test]
-#[ignore = "audit: original rI counts zero-score active players in a final tie"]
-fn audit_final_all_eliminated_zero_scores_requests_extra_round() {
+fn final_all_eliminated_zero_scores_ends_in_a_draw() {
     let config = MatchConfig { total_rounds: 1, game_mode: 1, ..Default::default() };
     let mut meta = MatchState::new(config, &[0, 1], 8);
     meta.enter_first_round();
@@ -475,8 +474,10 @@ fn audit_final_all_eliminated_zero_scores_requests_extra_round() {
     assert!(world.round_winners().is_empty(), "both players must be eliminated in the same update");
     assert!(meta.profiles.iter().all(|p| p.score == 0));
     meta.finish_round(world.placement());
-    assert_eq!(meta.phase, MatchPhase::Learning, "AUDIT_ORIGINAL_ZERO_SCORE_TIE: original rI requests another round for two active players tied at zero");
-    assert_eq!(meta.config.total_rounds, 2);
+    assert_eq!(meta.phase, MatchPhase::Finished);
+    assert_eq!(meta.config.total_rounds, 1);
+    assert!(meta.top_score_tied());
+    assert_eq!(meta.final_standings().map(|row| row.0).collect::<Vec<_>>(), [1, 1]);
 }
 
 #[test]

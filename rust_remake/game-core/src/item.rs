@@ -15,9 +15,8 @@
 //! 战斗钩子**已实现**（吸血 `lifesteal`、火法杖 `fireball_burn` + `I00D` 7251 窗口、
 //! 守护之盾 `aegis`）。
 //!
-//! 买价（`cost`）/卖出价（`sell`）：**已按 098c 真值校准**（2026-09-09）。
-//! 买价取自 098c `war3map_pretty.j` 商店训练价 `bD`（10579+，`ID(id,AD,..)` 的 AD，
-//! 同家族每档同价）；卖出价取自 `ED` 回收金（10413+）。
+//! 买价取自 098c 商店训练价（`bD`，同家族每档同价）。卖价沿用 `ED` 回收金，
+//! 仅二级鲜血之剑按原物品说明返还 14 金，避免买卖套利。
 //! 早期版本曾按 098b 文档（`术士之战技能说明整理.md`）「价格」字段占位，与 098c 系统性
 //! 不符，本次已纠正。（另：098c `UnitAddItemById`/`bD` 从不创建 I00I(Aegis 2) ⇒ 不可获得，已从表移除。）
 
@@ -174,11 +173,8 @@ const fn fx() -> ItemEffects {
     }
 }
 
-/// 全目录（顺序 = ItemId::as_u32）。数值逐条注明 098c 一手来源：
-/// 效果/卖价 = 098c/out/w3t_strings.txt tooltip；买价 = war3map_pretty.j 商店训练价
-/// （ID(id,AD,…) 失败原额退款 → AD 即买价；每步同价，非阶梯）。
-// 买价(cost)/卖出价(sell) 已按 098c 真值校准：买价取自 war3map_pretty.j `bD` 训练价
-// （ID(id,AD,..) 的 AD，见 10579+；同家族每档同价）；卖出价取自 `ED` 回收金（10413+）。
+/// 全目录（顺序 = ItemId::as_u32）。每档 cost 是本次购买或升级的花费，
+/// sell 是卖掉整件物品时返还的总额。
 pub const ITEMS: &[ItemDef] = &[
     // I000 速度之靴 1：+20 移速（卖 4；买 5 @bD 10627）
     ItemDef { id: ItemId::Boots1, family: ItemFamily::Boots, tier: 1, cost: 5, sell: 4, name: "速度之靴 1", desc: "移速 +20；可再升级 2 次", fx: ItemEffects { speed_add: 20.0, ..fx() } },
@@ -212,8 +208,8 @@ pub const ITEMS: &[ItemDef] = &[
     ItemDef { id: ItemId::FireStaff, family: ItemFamily::Standalone, tier: 1, cost: 7, sell: 6, name: "火球法杖", desc: "火球附加点燃(3+0.5Lv/2.5s) 直伤降 5.5+0.5Lv；天罚加倍", fx: ItemEffects { fireball_burn: true, ..fx() } },
     // I00F 鲜血之剑 1：S001 等级+1（mC cX=10+Zr → +1 伤）；命中每敌 `DX` 减张力 (Zr+1)=2（买 8 @bD 10747）
     ItemDef { id: ItemId::BloodSword1, family: ItemFamily::BloodSword, tier: 1, cost: 8, sell: 7, name: "鲜血之剑 1", desc: "天罚伤害 +1；天罚命中每敌减张力 2；可升 1 次", fx: ItemEffects { smite_bonus: 1.0, smite_recover: 2.0, ..fx() } },
-    // I00G 鲜血之剑 2：Zr=2 → +2 伤；减张力 (Zr+1)=3/敌（买 8；卖 24 @ED 10498）
-    ItemDef { id: ItemId::BloodSword2, family: ItemFamily::BloodSword, tier: 2, cost: 8, sell: 24, name: "鲜血之剑 2", desc: "天罚伤害 +2；天罚命中每敌减张力 3", fx: ItemEffects { smite_bonus: 2.0, smite_recover: 3.0, ..fx() } },
+    // I00G 按 h007 商店说明每档返 7 金，二级物品说明也写 14。098c ED 10498 实返 24，超过总成本 16。
+    ItemDef { id: ItemId::BloodSword2, family: ItemFamily::BloodSword, tier: 2, cost: 8, sell: 14, name: "鲜血之剑 2", desc: "天罚伤害 +2；天罚命中每敌减张力 3", fx: ItemEffects { smite_bonus: 2.0, smite_recover: 3.0, ..fx() } },
     // I00H 守护之盾：火球命中充能 → **任一 F 大招（天罚/灾变/虔诚）**释放 5s 内受伤-25% 击退-50%（HC 实证，协议 56）；HP 上限-10（买 13 @bD 10758）
     ItemDef { id: ItemId::GuardianShield1, family: ItemFamily::GuardianShield, tier: 1, cost: 13, sell: 12, name: "守护之盾", desc: "火球命中充能：任一 F 大招（天罚/灾变/虔诚）后 5s 受伤-25% 击退-50%；生命-10", fx: ItemEffects { smite_reduction: 0.25, aegis: true, aegis_kb_reduction: 0.5, hp_add: -10.0, ..fx() } },
     // I00I 守护之盾 2：098c **不可获得**（`UnitAddItemById`/`bD` 全图从不创建，JASS 核实）⇒ 已移除。

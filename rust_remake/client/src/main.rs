@@ -1428,12 +1428,10 @@ struct Game {
     present_slot_bound: [Option<u32>; 8],
     /// P4-2 施法条：本机当前前摇的（技能 id, 总时长秒）。
     present_cast: Option<(u32, f32)>,
-    /// 表现层音效：本场是否已播「胜利」。
-    present_victory_played: bool,
+    /// 表现层音效：本场是否已播终局音效。
+    present_result_played: bool,
     /// 表现层音效：本场是否已播「开局」（098c `Vo` GameFound，首局开始时）。
     present_match_started: bool,
-    /// 表现层：上一次见到的总轮数（`total_rounds` 增加 = 098c 平局加赛）。
-    present_total_rounds: u32,
     /// 表现层：本场累计表现时钟（秒），用于多重击杀窗口判定。
     present_clock: f32,
     /// 表现层：各玩家上次击杀时刻（098c `Cn`；窗口 = `Wn` = 9s）。
@@ -2228,9 +2226,8 @@ impl Game {
             present_slot_ready: [true; 8],
             present_slot_bound: [None; 8],
             present_cast: None,
-            present_victory_played: false,
+            present_result_played: false,
             present_match_started: false,
-            present_total_rounds: 0,
             present_clock: 0.0,
             present_last_kill_at: Vec::new(),
             present_multikill: Vec::new(),
@@ -6910,7 +6907,8 @@ impl Game {
                 canvas.draw(&dim, graphics::DrawParam::new());
                 let cx = sw / 2.0;
                 let mut y = sh * 0.2;
-                draw_text(canvas, ctx, "对局结束", 40.0, Color::from_rgb(255,190,90), Point2 { x: cx, y }, true)?;
+                let title = if self.meta.top_score_tied() { "对局结束 · 平局" } else { "对局结束" };
+                draw_text(canvas, ctx, title, 40.0, Color::from_rgb(255,190,90), Point2 { x: cx, y }, true)?;
                 y += 70.0;
                 // 按最佳名次排序展示所有玩家
                 let mut sorted: Vec<_> = self.meta.profiles.iter().collect();
@@ -6930,12 +6928,12 @@ impl Game {
                     y += 40.0;
                 }
                 y += 10.0;
-                // En 模式最终排名（分数体系，D6/En 批）：分数降序 + 冠军高亮
+                // 同分同名次，所有并列第一使用相同高亮。
                 draw_text(canvas, ctx, "最终得分排名", 22.0, Color::from_rgb(255, 210, 120), Point2 { x: cx, y }, true)?;
                 y += 36.0;
-                for (rank, (pid, score)) in self.meta.final_ranking().iter().enumerate() {
-                    let color = if rank == 0 { Color::from_rgb(255, 220, 90) } else { Color::from_rgb(200, 210, 225) };
-                    let line = i18n::tf("#{rank}  {name}  {score} 分", &[("rank", (rank + 1).to_string()), ("name", self.player_label(*pid)), ("score", score.to_string())]);
+                for (rank, pid, score) in self.meta.final_standings() {
+                    let color = if rank == 1 { Color::from_rgb(255, 220, 90) } else { Color::from_rgb(200, 210, 225) };
+                    let line = i18n::tf("#{rank}  {name}  {score} 分", &[("rank", rank.to_string()), ("name", self.player_label(pid)), ("score", score.to_string())]);
                     draw_text(canvas, ctx, &line, 22.0, color, Point2 { x: cx, y }, true)?;
                     y += 34.0;
                 }
@@ -7042,18 +7040,6 @@ impl Game {
         if self.world.round_number == 1 && !self.present_match_started {
             self.present_match_started = true;
             self.audio.play(audio::AudioCue::AnnGameStart);
-        }
-        // 098c 平局加赛：总轮数增加 → 加赛横幅 + 专属音效 `ann_draw`
-        // （098c 原版复用 `Vo` GameFound；本作改用独立 sting，见 `AUDIO_PLAN.md` §1.6）。
-        if self.meta.config.total_rounds != self.present_total_rounds {
-            if self.present_total_rounds != 0 && self.meta.config.total_rounds > self.present_total_rounds {
-                self.audio.play(audio::AudioCue::AnnDraw);
-                self.push_banner(
-                    i18n::t("平局！加赛一轮定胜负").to_string(),
-                    Color::from_rgb(255, 210, 90),
-                );
-            }
-            self.present_total_rounds = self.meta.config.total_rounds;
         }
         // 战斗事件播报（098c：Hattrick/Vampire/Silencer/Pancake 音效 + 头顶漂字）。
         for ev in combat_events {
@@ -7388,11 +7374,10 @@ impl Game {
         self.present_prev_hp = self.world.players.iter().map(|p| p.hp.to_num::<f32>()).collect();
         self.present_dmg_accum = vec![0.0; self.world.players.len()];
         self.present_prev_alive = self.world.players.iter().map(|p| p.alive).collect();
-        // 新一场（回到第 1 局）：重置胜利标记，使下一场终局能再播；跨局清空多重击杀窗口。
+        // 新一场（回到第 1 局）：重置终局音效标记，跨局清空多重击杀窗口。
         if self.world.round_number <= 1 {
-            self.present_victory_played = false;
+            self.present_result_played = false;
             self.present_match_started = false;
-            self.present_total_rounds = 0;
         }
         self.present_last_kill_at = vec![-1e9; self.world.players.len()];
         self.present_multikill = vec![0; self.world.players.len()];
@@ -7414,9 +7399,8 @@ impl Game {
         self.present_streak = vec![0; self.world.players.len()];
         self.present_round = self.world.round_number;
         self.present_first_blood = false;
-        self.present_victory_played = false;
+        self.present_result_played = false;
         self.present_match_started = false;
-        self.present_total_rounds = 0;
         self.present_hit_cooldown = 0.0;
         self.present_ready_pulse = [0.0; 8];
         self.present_slot_ready = [true; 8];
@@ -8091,10 +8075,13 @@ impl event::EventHandler for Game {
         match self.meta.phase {
             MatchPhase::Finished => {
                 self.accumulator = 0.0;
-                // 098c：`EpicVictory`（`no`）在胜负判定时播放；这里只播一次。
-                if !self.present_victory_played {
-                    self.present_victory_played = true;
-                    self.audio.play(audio::AudioCue::AnnVictory);
+                if !self.present_result_played {
+                    self.present_result_played = true;
+                    self.audio.play(if self.meta.top_score_tied() {
+                        audio::AudioCue::AnnDraw
+                    } else {
+                        audio::AudioCue::AnnVictory
+                    });
                 }
                 // Steam：整场结束上报一次战绩（统计 + 成就 + 排行榜），内部有“只上报一次”保护。
                 #[cfg(feature = "steam")]

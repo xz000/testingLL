@@ -171,4 +171,6 @@ pub fn version() -> &'static str {
 // v114 lets stop and direct move orders interrupt a cast before its release.
 // v115 allows a different valid direct cast to replace an unreleased cast.
 // v116 clears queued orders only when a direct cast is accepted.
-pub const PROTOCOL_VERSION: u32 = 116;
+// v117 refunds 14 gold for Blood Sword II to prevent resale profit.
+// v118 ends a tied match on its last scheduled round.
+pub const PROTOCOL_VERSION: u32 = 118;

@@ -97,7 +97,7 @@ try {
     $results += Run-Check 'original-windwalk-duration-difference' @('test','--locked','-p','game-core','--offline','audit_s010_state_timer_scales_with_jn','--','--include-ignored') 'AUDIT_ORIGINAL_WINDWALK_DURATION'
     $results += Run-Check 'original-shield-duration-difference' @('test','--locked','-p','game-core','--offline','audit_aegis_duration_scales_once_with_jn','--','--include-ignored') 'AUDIT_ORIGINAL_AEGIS_DURATION'
     $results += Run-Check 'original-boots-exclusivity-difference' @('test','--locked','-p','game-core','--offline','audit_boots_and_lava_boots_are_mutually_exclusive','--','--include-ignored') 'AUDIT_ORIGINAL_BOOTS_EXCLUSIVE'
-    $results += Run-Check 'original-zero-score-final-tie' @('test','--locked','-p','game-core','--offline','--test','round_config_flow','audit_final_all_eliminated_zero_scores_requests_extra_round','--','--include-ignored') 'AUDIT_ORIGINAL_ZERO_SCORE_TIE'
+    $results += Run-Check 'zero-score-final-draw' @('test','--locked','-p','game-core','--offline','--test','round_config_flow','final_all_eliminated_zero_scores_ends_in_a_draw','--','--exact') ''
     $results += Run-Check 'original-eliminated-teammate-win-gold' @('test','--locked','-p','game-core','--offline','--test','round_config_flow','audit_eliminated_teammate_receives_team_victory_gold','--','--include-ignored') 'AUDIT_ORIGINAL_TEAM_WIN_GOLD'
     $results | Format-Table Check, Status, ExitCode, Passed, Failed -AutoSize | Out-Host
     Write-Host 'REPRODUCED = known counterexample observed; PASS_REVIEW = expectation passed, inspect why.'

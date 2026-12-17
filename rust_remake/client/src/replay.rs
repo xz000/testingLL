@@ -248,6 +248,10 @@ mod tests {
     use game_core::world::PlayerInput;
 
     fn recorded_match() -> (Vec<u8>, usize) {
+        record_two_rounds(false)
+    }
+
+    fn record_two_rounds(change_winner: bool) -> (Vec<u8>, usize) {
         let path = std::env::temp_dir().join(format!(
             "circle-brawl-replay-{}-{}.cbr",
             std::process::id(),
@@ -294,13 +298,17 @@ mod tests {
             if round == 1 {
                 first_shop_checkpoint = std::fs::metadata(&path).unwrap().len() as usize - 16;
             }
+            let mut targets = [0, 1500, -1500];
+            if change_winner && round == 2 {
+                targets.swap(0, 1);
+            }
             for offset in 0..3000 {
                 let entries: FrameData = (0..3)
                     .map(|slot| {
                         let input = PlayerInput {
                             set_target: (offset == 0).then(|| {
                                 Vec2::new(
-                                    Fix64::from_num([0, 1500, -1500][slot as usize]),
+                                    Fix64::from_num(targets[slot as usize]),
                                     Fix64::ZERO,
                                 )
                             }),
@@ -330,12 +338,20 @@ mod tests {
                 assert!(meta.tick_learning(meta.learn_remaining + 0.25));
             } else {
                 assert_eq!(meta.phase, MatchPhase::Finished);
+                assert_eq!(meta.top_score_tied(), change_winner);
             }
         }
         drop(recorder);
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         (bytes, first_shop_checkpoint)
+    }
+
+    #[test]
+    fn replay_verifies_a_draw_without_a_third_shop() {
+        let (bytes, _) = record_two_rounds(true);
+        let summary = verify(&mut bytes.as_slice(), 42).unwrap();
+        assert!(summary.contains("rounds=2"));
     }
 
     #[test]

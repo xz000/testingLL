@@ -81,7 +81,7 @@ pub enum AudioCue {
     AnnLastSecondSave,
     AnnVictory,
     AnnGameStart,
-    /// 平局加赛专属 sting（098c 复用 `Vo` GameFound；本作独立，见 `AUDIO_PLAN.md` §1.6）。
+    /// 终局平局音效。
     AnnDraw,
     AnnFinish,
     AnnResearch,

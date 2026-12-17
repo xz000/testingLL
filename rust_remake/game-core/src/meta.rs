@@ -761,7 +761,7 @@ impl MatchState {
     }
 
     /// 本局结束时结算：传入本局名次（`placement[i]` = 名次为 i+1 的玩家 id）。
-    /// 发放存活/名次奖励，记录存活局数与最优名次，退回学习阶段。
+    /// 结算本轮奖励与名次。还有下一轮时才回到商店。
     pub fn finish_round(&mut self, placement: Vec<u32>) {
         self.round_placements.push(placement.clone());
         for (rank_idx, &player_id) in placement.iter().enumerate() {
@@ -810,30 +810,22 @@ impl MatchState {
         // En2 死亡竞赛：有人达到胜利分 → 提前终局（D6/En 批）。
         let early_win = self.config.game_mode == 2
             && self.profiles.iter().any(|pr| pr.score >= self.config.win_score);
+        // 轮数由开局配置决定。即使换主时最后一帧不同，平分也不会开出额外商店。
         if early_win || self.round >= self.config.total_rounds {
-            // 098c `rI`（22470–22492）：终局时若**最高分并列**（`ZD>1`）→ **加赛一轮**（`AV=AV+1` +
-            // 播放 `Vo` + 广播 "Draw! One more round to decide the battle"）。
-            // 化身模式（`nn==3`）与死亡竞赛提前终局（`early_win`）不加赛。
-            if !early_win && self.config.game_mode != 3 && self.top_score_tied() {
-                self.config.total_rounds += 1; // 追加一轮（总轮数在本次 meta 内部生效）
-                self.phase = MatchPhase::Learning;
-                self.learn_remaining = self.config.between_rounds_time_secs;
-            } else {
-                self.phase = MatchPhase::Finished;
-            }
+            self.phase = MatchPhase::Finished;
         } else {
             self.phase = MatchPhase::Learning;
             self.learn_remaining = self.config.between_rounds_time_secs;
         }
     }
 
-    /// 终局平局判定：**最高分并列 >1**（098c `ZD>1`）。无分（全 0）不算平局。
-    fn top_score_tied(&self) -> bool {
+    /// 最高分并列即平局，包括所有人均为零分。
+    pub fn top_score_tied(&self) -> bool {
         let max = self.profiles.iter().map(|p| p.score).max().unwrap_or(0);
-        max > 0 && self.profiles.iter().filter(|p| p.score == max).count() > 1
+        self.profiles.iter().filter(|p| p.score == max).nth(1).is_some()
     }
 
-    /// 终局排名（En 批）：按分数降序、最优名次升序；返回 (player_id, score)。
+    /// 按分数降序列出 (player_id, score)。最佳单轮名次只决定同分时的显示顺序。
     /// En1（打满轮数）与 En2（先到胜利分）共用。
     pub fn final_ranking(&self) -> Vec<(u32, u32)> {
         let mut v: Vec<(u32, u32, u32)> = self
@@ -843,6 +835,19 @@ impl MatchState {
             .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
         v.into_iter().map(|(id, score, _)| (id, score)).collect()
+    }
+
+    /// 结算页的 (名次, 玩家, 分数)。同分同名次，如 1、1、3。
+    pub fn final_standings(&self) -> impl Iterator<Item = (usize, u32, u32)> {
+        let mut previous = None;
+        let mut rank = 0;
+        self.final_ranking().into_iter().enumerate().map(move |(i, (id, score))| {
+            if previous != Some(score) {
+                rank = i + 1;
+                previous = Some(score);
+            }
+            (rank, id, score)
+        })
     }
 
     /// 记录击杀（由 World 报告或由外部按规则上报），给击杀者发金币。
@@ -1634,7 +1639,7 @@ mod tests {
         m1.finish_round(vec![0, 1]);
         m1.profiles[1].score = m1.profiles[0].score;
         let r = m1.final_ranking();
-        assert_eq!(r[0].0, 0, "同分按最优名次排（0 是冠军）");
+        assert_eq!(r[0].0, 0, "同分按最优名次排列");
     }
 
     #[test]
@@ -1806,6 +1811,39 @@ mod tests {
     }
 
     #[test]
+    fn item_resale_never_profits_from_any_reachable_tier() {
+        use crate::item::{ItemDef, ItemFamily, ITEMS};
+
+        // Pay for the full upgrade path. Comparing the refund to the last
+        // upgrade alone would reject valid resale prices on higher tiers.
+        for target in ITEMS {
+            let mut ms = MatchState::new(MatchConfig::default(), &[0, 1], 34);
+            let player = &mut ms.profiles[0];
+            let initial = 100;
+            player.gold = initial;
+            if target.family == ItemFamily::Standalone {
+                assert!(player.buy_item(target.id));
+            } else {
+                for step in ItemDef::chain(target.family) {
+                    assert!(player.buy_item(step.id), "failed to buy {:?}", step.id);
+                    if step.id == target.id {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(player.items, [target.id]);
+            let paid = initial - player.gold;
+            assert!(player.sell_item(target.id));
+            assert!(player.items.is_empty());
+            assert!(
+                player.gold <= initial,
+                "{:?} cost {paid} but selling it earned a net {} gold",
+                target.id, player.gold - initial
+            );
+        }
+    }
+
+    #[test]
     fn sell_item_refunds_sell_price_and_removes() {
         let mut ms = MatchState::new(MatchConfig::default(), &[0, 1], 34);
         let pr = &mut ms.profiles[0];
@@ -1847,9 +1885,8 @@ mod tests {
         assert_eq!(m.phase, MatchPhase::Finished);
     }
 
-    /// 098c `rI` 平局加赛：终局时最高分并列 >1 → 追加一轮（继续 Learning），不直接结束。
     #[test]
-    fn drawn_final_round_adds_extra_round() {
+    fn drawn_final_round_finishes_without_changing_the_schedule() {
         let config = MatchConfig {
             total_rounds: 1,
             ..Default::default()
@@ -1858,8 +1895,31 @@ mod tests {
         m.profiles[0].score = 5;
         m.profiles[1].score = 5; // 并列最高
         m.finish_round(vec![0, 1]);
-        assert_eq!(m.phase, MatchPhase::Learning, "平局应加赛而不是结束");
-        assert_eq!(m.config.total_rounds, 2, "总轮数 +1");
+        assert_eq!(m.phase, MatchPhase::Finished);
+        assert_eq!(m.config.total_rounds, 1);
+        assert!(!m.tick_learning(100.0));
+        assert_eq!(m.round, 1);
+        assert!(m.top_score_tied());
+        assert_eq!(m.final_standings().collect::<Vec<_>>(), [(1, 0, 5), (1, 1, 5)]);
+    }
+
+    #[test]
+    fn equal_scores_share_rank_even_with_different_round_placements() {
+        for (scores, draw, ranks) in [
+            ([0, 0, 0], true, [1, 1, 1]),
+            ([4, 2, 4], true, [1, 1, 3]),
+            ([2, 4, 2], false, [1, 2, 2]),
+        ] {
+            let config = MatchConfig { total_rounds: 1, ..Default::default() };
+            let mut m = MatchState::new(config, &[0, 1, 2], 8);
+            for (p, score) in m.profiles.iter_mut().zip(scores) {
+                p.score = score;
+            }
+            m.finish_round(vec![2, 1, 0]);
+            assert_eq!(m.phase, MatchPhase::Finished);
+            assert_eq!(m.top_score_tied(), draw);
+            assert_eq!(m.final_standings().map(|row| row.0).collect::<Vec<_>>(), ranks);
+        }
     }
 
     /// 终局有唯一胜者 → 正常结束（不加赛）。

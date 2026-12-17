@@ -65,7 +65,7 @@ def tone(name: str) -> bytes:
     f0 = 180.0 + r * 620.0  # 180..800 Hz
 
     if name == "ann_draw":
-        # 平局加赛：稍长的三段上行号角（区别于开局的“两音”提示）。
+        # 终局平局：稍长的三段上行号角（区别于开局的“两音”提示）。
         dur, kind = 0.55, "draw"
     elif name.startswith("ann_"):
         dur, kind = 0.30, "two"
