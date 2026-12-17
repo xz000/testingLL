@@ -517,6 +517,8 @@ const EN: &[(&str, &str)] = &[
     ("   [O] 编辑/查看", "   [O] Edit/View"),
     ("   [O] 查看", "   [O] View"),
     ("只读：只有房主可以修改房间设置", "Read-only: only the host can change room settings"),
+    ("即将开局，房间设置已锁定", "Match starting soon. Room settings are locked."),
+    ("关闭后重新打开即可编辑房间设置", "Close and reopen to edit room settings."),
     ("{label}：暂锁定（{value}）", "{label}: locked ({value})"),
     ("创建房间 · 设置   （自定义 {n} 项）", "Create Room · Settings   ({n} custom)"),
     ("房间设置   （自定义 {n} 项）", "Room Settings   ({n} custom)"),

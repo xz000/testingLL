@@ -544,6 +544,27 @@ fn settle_steam_round_frame(world: &mut World, meta: &mut MatchState, seq: u64) 
     true
 }
 
+// Keep the v116 caller's mode and regen overrides explicit. The offline
+// timeline gets both from the same committed settings as its MatchState.
+#[cfg(feature = "steam")]
+fn initial_steam_state(
+    players: usize,
+    seed: u64,
+    mode: u8,
+    regen: f64,
+    cfg: MatchConfig,
+) -> (World, MatchState) {
+    let count = players.max(1) as u32;
+    let mut world = World::new(count, seed);
+    world.configure_mode(mode);
+    world.configure_shrink(cfg.shrink_delay_secs, cfg.shrink_total_secs);
+    world.configure_regen(regen);
+    world.configure_mults(cfg.damage_mult, cfg.knockback_mult, cfg.lava_damage_mult);
+    world.configure_terrain(cfg.pillar_mode, cfg.ice_mode);
+    let meta = MatchState::new(cfg, &(0..count).collect::<Vec<_>>(), 8);
+    (world, meta)
+}
+
 fn prepare_battle_world(world: &mut World, meta: &MatchState) {
     for (profile, player) in meta.profiles.iter().zip(&mut world.players) {
         player.apply_profile_sync(profile);
@@ -1345,9 +1366,9 @@ struct Game {
     /// 房间设置编辑器的鼠标命中盒（绘制时登记，输入时派发）。
     #[cfg(feature = "steam")]
     room_cfg_hitboxes: ui::HitRegistry<RoomCfgAction>,
-    /// 打开编辑器时的 `(match_cfg, room_meta)` 快照：房内「不保存」时回滚。
+    /// 只有房主有未发布草稿，查看设置不保存旧规则。
     #[cfg(feature = "steam")]
-    room_cfg_snapshot: Option<(game_core::meta::MatchConfig, settings_ui::RoomMeta)>,
+    room_edits: steam::room_edit::RoomEdits,
     /// 机器人的当前目标点
     bot_targets: Vec<Option<Vec2>>,
     /// 机器人的确定性随机源
@@ -1728,10 +1749,9 @@ struct Game {
     /// （`steam_create_confirm` 需要 `&mut ctx`，而按键闭包此刻还借着 `ctx`）。
     #[cfg(feature = "steam")]
     create_confirm_pending: bool,
-    /// 上次见到的**房间设置串**（大厅元数据）——用于检测"房主改了设置"：
-    /// 一旦变化即取消本端准备（第 5 步），并同步应用新设置。
+    /// 当前房间上次成功应用的设置串。重新入房不能沿用旧房间的缓存。
     #[cfg(feature = "steam")]
-    steam_cfg_seen: Option<String>,
+    room_rules: steam::room_edit::RoomRules,
     /// 本局生效的基础回血（HP/s）。
     #[cfg(feature = "steam")]
     match_regen: f64,
@@ -2183,7 +2203,7 @@ impl Game {
             #[cfg(feature = "steam")]
             room_cfg_hitboxes: ui::HitRegistry::new(),
             #[cfg(feature = "steam")]
-            room_cfg_snapshot: None,
+            room_edits: Default::default(),
             bot_targets,
             bot_rngs,
             bot_retarget,
@@ -2466,7 +2486,7 @@ impl Game {
             #[cfg(not(feature = "steam"))]
             match_cfg: game_core::meta::MatchConfig { game_mode: init_mode, ..Default::default() },
             #[cfg(feature = "steam")]
-            steam_cfg_seen: None,
+            room_rules: Default::default(),
             #[cfg(feature = "steam")]
             room_cfg_edit: false,
             #[cfg(feature = "steam")]
@@ -3285,17 +3305,7 @@ impl Game {
     /// 参与者被收缩为连续 player 0..p-1（`self.steam_my_index` 由调用方同步更新）。首局开局用 seed 从零建。
     #[cfg(feature = "steam")]
     fn stage_world_for_participants(&mut self, p: usize, seed: u64) {
-        self.world = game_core::world::World::new(p.max(1) as u32, seed);
-        self.world.configure_mode(self.match_mode);
-        self.world.configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
-        self.world.configure_regen(self.match_regen);
-        self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
-        self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
-        self.meta = game_core::meta::MatchState::new(
-            self.match_config(),
-            &(0..p.max(1)).map(|i| i as u32).collect::<Vec<u32>>(),
-            8,
-        );
+        (self.world, self.meta) = initial_steam_state(p, seed, self.match_mode, self.match_regen, self.match_config());
         self.reseed_presentation();
         eprintln!("[steam] staged world for {p} participant player(s)");
     }
@@ -4964,14 +4974,14 @@ impl Game {
         )?;
         canvas.draw(&panel, graphics::DrawParam::new());
 
-        let n = self.match_cfg.non_default_setting_count();
-        let read_only = self.steam_lobby_id.is_some()
-            && self.steam_host_ls.is_none()
-            && !self.room_cfg_create_mode;
+        let draft = self.room_edits.view(self.editable_lobby());
+        let read_only = !self.room_cfg_create_mode && draft.is_none();
+        let (cfg, room_meta) = draft.unwrap_or((&self.match_cfg, &self.room_meta));
+        let n = cfg.non_default_setting_count();
         if read_only {
             ui::text_center(
                 canvas, ctx,
-                "只读：只有房主可以修改房间设置",
+                self.room_view_hint(),
                 ui::theme::SMALL,
                 layout::text_custom(),
                 sw / 2.0,
@@ -5043,7 +5053,7 @@ impl Game {
                 canvas.draw(&hb, graphics::DrawParam::new());
             }
             self.room_cfg_hitboxes.push((row_rect, RoomCfgAction::Row(i)));
-            let custom = settings_ui::is_custom(&self.match_cfg, id);
+            let custom = settings_ui::is_custom(cfg, id);
             let col = if id.is_readonly() || id.is_locked() {
                 layout::text_dim() // 只读/锁定项（如人数上限、地图形状）:醒目度降低
             } else if sel {
@@ -5060,9 +5070,9 @@ impl Game {
             )?;
             // 值文本：按数据源取（MatchConfig → value_text；大厅元数据 → meta_value）
             let base_txt = if id.target() == settings_ui::SettingTarget::Meta {
-                settings_ui::meta_value(&self.room_meta, id)
+                settings_ui::meta_value(room_meta, id)
             } else {
-                settings_ui::value_text(&self.match_cfg, id)
+                settings_ui::value_text(cfg, id)
             };
             let val_txt = if sel {
                 match &self.room_cfg_input {
@@ -5189,8 +5199,7 @@ impl Game {
         // 主操作行（flow_y+48）画成可点击按钮：等效键盘 U（就绪/取消）或房主回车（开始倒计时）。
         // 倒计时锁定窗口内不可点（与键盘 U 一致）。
         let by = flow_y + 48.0;
-        let countdown_locked = (self.steam_was_all_ready && self.steam_countdown <= STEAM_COUNTDOWN_LOCK_SECS)
-            || (self.steam_cli_ls.is_some() && self.steam_manual_ms > 0 && (self.steam_manual_ms as f32) / 1000.0 <= STEAM_COUNTDOWN_LOCK_SECS);
+        let countdown_locked = self.room_countdown_locked();
         let host_start_action = self.steam_host_ls.is_some() && self.steam_manual_start_pending && !self.steam_manual_countdown;
         let actionable = host_start_action || !countdown_locked;
         let btn_bg = if actionable { Color::from_rgb(48, 66, 50) } else { Color::from_rgb(34, 38, 44) };
@@ -9410,6 +9419,8 @@ impl Game {
     fn reset_to_main_menu(&mut self, keep_rejoin: bool) {
         #[cfg(feature = "steam")]
         {
+            self.discard_room_cfg();
+            self.room_rules = Default::default();
             self.lobby_chat = Default::default();
             self.steam_replay_chat_advertised = false;
         }
@@ -10042,8 +10053,7 @@ impl Game {
         // 倒计时锁定窗口：仅 host 端维护 `steam_was_all_ready`/`steam_countdown`；client 端恒为 false/0 → locked=false。
         // 锁定窗口内忽略「按 U 取消就绪」（防止有人卡在最后两秒取消导致不同步）。
         // client 端不满员手动倒计时用 host 广播的 manual_ms 判锁定，最后 LOCK 秒内不可按 U 取消（与 host 端一致）。
-        let locked = (self.steam_was_all_ready && self.steam_countdown <= STEAM_COUNTDOWN_LOCK_SECS)
-            || (self.steam_cli_ls.is_some() && self.steam_manual_ms > 0 && (self.steam_manual_ms as f32) / 1000.0 <= STEAM_COUNTDOWN_LOCK_SECS);
+        let locked = self.room_countdown_locked();
         // 锁房：`L`（就绪界面没有文本框，不会与输入冲突；原在房间信息界面，因抢键而搬来）。
         if self.steam_host_ls.is_some()
             && !self.room_cfg_edit
@@ -10062,8 +10072,7 @@ impl Game {
             }
         }
 
-        // ── 房间内编辑设置（仅 host）：`O` 打开编辑器；关闭时重新发布 → 触发全员取消准备 ──
-        // 鼠标：点击顶部「房间设置」徐章 = 同 `O`（打开/关闭）。
+        // O 或顶部徽章打开面板。查看时不撤销准备，锁定期间房主也只可查看。
         let badge_clicked = !self.room_cfg_edit
             && ctx.mouse.button_just_pressed(MouseButton::Left)
             && {
@@ -10075,23 +10084,18 @@ impl Game {
         // 房主可改、客户端可看（只读）——只要能确定在当前房间里就允许打开。
         // 好友面板展开时不响应（面板优先吃键；见 ROOM_UI_REVIEW.md P7）。
         if !chat_used && o_pressed && !panel_open && (self.steam_host_ls.is_some() || self.steam_cli_ls.is_some()) {
-            self.room_cfg_edit = !self.room_cfg_edit;
-            self.room_cfg_hint.clear();
             if self.room_cfg_edit {
-                // 打开：记录快照，「不保存」时回滚。
-                self.room_cfg_snapshot = Some((self.match_cfg.clone(), self.room_meta.clone()));
-                // 房间内的编辑器**永远不是**“创建模式”：清掉可能残留的建房标志，
-                // 否则回车会被当成“建房”直接关闭编辑器（真 bug）。
+                self.save_room_cfg();
+            } else {
+                let editable = self.editable_lobby();
+                self.room_edits.open(editable, &self.match_cfg, &self.room_meta);
+                self.room_cfg_edit = true;
+                self.room_cfg_hint.clear();
                 self.room_cfg_create_mode = false;
-            }
-            // 房主改设置前先**取消自己的准备**：避免"房主已准备、还开着设置面板"的错位状态。
-            if self.room_cfg_edit && self.steam_local_ready {
-                self.steam_local_ready = false;
-                eprintln!("[cfg] 房主打开设置 → 自动取消本端准备");
-            }
-            if !self.room_cfg_edit {
-                self.room_cfg_snapshot = None;
-                self.publish_room_cfg();
+                if editable.is_some() && self.steam_local_ready {
+                    self.steam_local_ready = false;
+                    eprintln!("[cfg] 房主打开设置 → 自动取消本端准备");
+                }
             }
         }
         if self.room_cfg_edit && !o_pressed {
@@ -10106,9 +10110,8 @@ impl Game {
         // ── 房间设置变更 → 取消全员准备（第 5 步）──
         // 依据：设置整串（`MatchConfig::to_meta_string`）是否变化。host 读自己的配置，
         // client 读大厅元数据 —— Steam 大厅数据本就对全房共享，因此**无需额外协议**。
-        // 首帧只记录基线（不算变更），之后任何变化都清掉本端的「准备」。
+        // 进房时即建立基线。迟到的首份完整规则也要撤销基于临时值的准备。
         {
-            use game_core::meta::MatchConfig;
             let now = if self.steam_host_ls.is_some() {
                 Some(self.match_cfg.to_meta_string())
             } else {
@@ -10121,37 +10124,29 @@ impl Game {
                     )
                 })
             };
-            if let Some(str_now) = now {
-                if self.steam_cfg_seen.as_deref() != Some(str_now.as_str()) {
-                    let first_seen = self.steam_cfg_seen.is_none();
-                    self.steam_cfg_seen = Some(str_now.clone());
-                    if let Some(cfg) = MatchConfig::from_meta_string(&str_now) {
-                        if cfg != self.match_cfg {
-                            self.match_cfg = cfg;
-                            self.match_mode = self.match_cfg.game_mode;
-                            self.match_regen = self.match_cfg.base_regen;
-                            self.world.configure_regen(self.match_cfg.base_regen);
-                            self.world
-                                .configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
-                            self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
-                            self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
-                            // **客户端也要更新 meta.config**：否则房间面板/对局信息读的是旧快照，
-                            // 表现为"客户端看不到房主的设置"（房主那边 publish 时会整份替换）。
-                            self.meta.config = self.match_cfg.clone();
-                            eprintln!(
-                                "[cfg] 已应用 host 设置：{} 轮 · 初始金 {} · 每轮金 {} · 模式 {}",
-                                self.match_cfg.total_rounds,
-                                self.match_cfg.starting_gold,
-                                self.match_cfg.gold_per_round,
-                                game_core::meta::MatchState::mode_name(self.match_cfg.game_mode)
-                            );
-                        }
-                    }
-                    if !first_seen && self.steam_local_ready {
-                        // 房主改了设置 → 取消本端准备（避免"改了设置但别人还显示已准备"的错位）。
-                        self.steam_local_ready = false;
-                        eprintln!("[cfg] 房间设置已变更 → 取消本端准备");
-                    }
+            if let Some(cfg) = now.and_then(|s| self.room_rules.update(s)) {
+                if cfg != self.match_cfg {
+                    self.match_cfg = cfg;
+                    self.sync_room_rule_fields();
+                    self.world.configure_regen(self.match_cfg.base_regen);
+                    self.world
+                        .configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
+                    self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
+                    self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
+                    // **客户端也要更新 meta.config**：否则房间面板/对局信息读的是旧快照，
+                    // 表现为"客户端看不到房主的设置"（房主那边 publish 时会整份替换）。
+                    self.meta.config = self.match_cfg.clone();
+                    eprintln!(
+                        "[cfg] 已应用 host 设置：{} 轮 · 初始金 {} · 每轮金 {} · 模式 {}",
+                        self.match_cfg.total_rounds,
+                        self.match_cfg.starting_gold,
+                        self.match_cfg.gold_per_round,
+                        game_core::meta::MatchState::mode_name(self.match_cfg.game_mode)
+                    );
+                }
+                if self.steam_local_ready {
+                    self.steam_local_ready = false;
+                    eprintln!("[cfg] 房间设置已变更 → 取消本端准备");
                 }
             }
         }
@@ -10239,8 +10234,7 @@ impl Game {
             // 用可靠 RosterReady 启动同样长度的倒计时，归零后同样进配置，保证两端同时开始。
             // 不满员手动倒计时期间 client 用 host 广播的 manual_ms 判锁定（最后 LOCK 秒内不可按 U 取消），
             // 与 host 端锁定窗口一致，防止最后两秒有人取消导致两端不同步。
-            let locked = (self.steam_was_all_ready && self.steam_countdown <= STEAM_COUNTDOWN_LOCK_SECS)
-                || (self.steam_manual_ms > 0 && (self.steam_manual_ms as f32) / 1000.0 <= STEAM_COUNTDOWN_LOCK_SECS);
+            let locked = self.room_countdown_locked();
             if !roster_all_ready && !locked {
                 self.steam_was_all_ready = false;
                 self.steam_countdown = 0.0;
@@ -10365,6 +10359,7 @@ impl Game {
             self.steam_refresh_roster();
         }
         if entered_config {
+            self.discard_room_cfg();
             self.lobby_chat = Default::default();
             // 早加入者的 world/profiles 是**进房时**按当时大厅人数建的（可能少于现在）；而槽位/索引按**当前**
             // 大厅算 ⇒ `self_index()` 可能超出 profiles 范围 → 学习界面查不到本机档案而“空白”。
@@ -10414,7 +10409,7 @@ impl Game {
                 self.steam_lobby_create = true; // 仍标记"处于建房流程"（绘制/输入走创建模式）
                 self.room_cfg_create_mode = true;
                 self.room_cfg_edit = true;
-                self.room_cfg_snapshot = None; // 建房不做“不保存”回滚（取消仅放弃建房）
+                self.room_edits.discard();
                 self.room_cfg_hint.clear();
                 self.room_cfg_group = settings_ui::Group::Room;
                 self.room_cfg_row = 0;
@@ -10439,7 +10434,7 @@ impl Game {
     /// - `Z/X/C/V` 切分组；`↑↓` 选行；`←→` 调值（档位跳变 / 微调）
     /// - **回车**：数值行 → 进入自定义输入；枚举/开关行 → 切换；非输入态再次回车 = 保存并关闭
     /// - 输入态：数字/`.`/`-` 键入、Backspace 删除、**回车提交**、`Esc` 取消
-    /// - `Esc`（非输入态）= 保存并关闭
+    /// - `Esc`（非输入态）= 放弃并关闭
     ///
     /// 返回 `true` = 编辑器仍打开（调用方应据此吃掉本帧其它按键）。
     #[cfg(feature = "steam")]
@@ -10459,11 +10454,15 @@ impl Game {
         // 之所以不让裸回车兼任：回车是"确认/建房"，共用会导致建房时无法提交（曾如此）。
         let edit_key = just("t")
             || (ctx.keyboard.active_modifiers.shift_key() && just_named(NamedKey::Enter));
-        // **非房主只读**：在房间里打开的编辑器，客户端只能看不能改
-        // （改了也不会发布 → 只会让玩家困惑）。建房流程（create）必然是房主，故不在此列。
-        let read_only = self.steam_lobby_id.is_some()
-            && self.steam_host_ls.is_none()
-            && !self.room_cfg_create_mode;
+        // 建房沿用本地设置。房内只有打开时和当前均为同一房间的房主才能编辑草稿。
+        let hosted = self.editable_lobby();
+        let view_hint = self.room_view_hint();
+        let draft = self.room_edits.edit(hosted);
+        let read_only = !self.room_cfg_create_mode && draft.is_none();
+        if read_only {
+            self.room_cfg_input = None;
+        }
+        let (cfg, room_meta) = draft.unwrap_or((&mut self.match_cfg, &mut self.room_meta));
         // ── 鼠标：派发上一帧绘制时登记的命中盒（分组页签 / 行 / 保存 / 不保存 / 建房）──
         // `mouse_activate` = “点行”的行级语义（切换/输入），**不**等同建房回车（避免在创建模式点行就建房）。
         let mut mouse_activate = false;
@@ -10497,14 +10496,14 @@ impl Game {
             let id = rows[self.room_cfg_row.min(rows.len().saturating_sub(1))];
             if just_named(NamedKey::Enter) {
                 if id.target() == settings_ui::SettingTarget::Meta {
-                    settings_ui::meta_set(&mut self.room_meta, id, &buf);
-                    eprintln!("[cfg] {} = {}（大厅元数据）", id.label(), settings_ui::meta_value(&self.room_meta, id));
-                } else if settings_ui::commit_input(&mut self.match_cfg, id, &buf) {
+                    settings_ui::meta_set(room_meta, id, &buf);
+                    eprintln!("[cfg] {} = {}（大厅元数据）", id.label(), settings_ui::meta_value(room_meta, id));
+                } else if settings_ui::commit_input(cfg, id, &buf) {
                     eprintln!(
                         "[cfg] {} = {}（自定义输入，共自定义 {} 项）",
                         id.label(),
-                        settings_ui::value_text(&self.match_cfg, id),
-                        self.match_cfg.non_default_setting_count()
+                        settings_ui::value_text(cfg, id),
+                        cfg.non_default_setting_count()
                     );
                 } else {
                     eprintln!("[cfg] 输入「{buf}」非法，保留原值");
@@ -10600,19 +10599,21 @@ impl Game {
                     dir = 1;
                 }
                 if dir != 0 {
-                    let v = self.room_meta.player_limit as i32 + dir;
-                    self.room_meta.player_limit = v.clamp(2, STEAM_MAX_PLAYERS as i32) as u32;
+                    let v = room_meta.player_limit as i32 + dir;
+                    room_meta.player_limit = v.clamp(2, STEAM_MAX_PLAYERS as i32) as u32;
                     self.room_cfg_hint.clear();
-                    eprintln!("[cfg] 人数上限 -> {}（2~{}）", self.room_meta.player_limit, STEAM_MAX_PLAYERS);
+                    eprintln!("[cfg] 人数上限 -> {}（2~{}）", room_meta.player_limit, STEAM_MAX_PLAYERS);
                 }
             } else if read_only || id.is_readonly() || id.is_locked() {
                 // 只读：客户端的全部行 + host 的「人数上限」；锁定：功能未开放（如地图形状仅圆形）。
                 // 回车/T = 屏幕提示；O/Esc = 关闭（房主关闭时发布）。
                 if just_named(NamedKey::Enter) || edit_key || mouse_activate {
                     self.room_cfg_hint = if id.is_locked() {
-                        i18n::tf("{label}：暂锁定（{value}）", &[("label", id.label().to_string()), ("value", settings_ui::value_text(&self.match_cfg, id))])
+                        i18n::tf("{label}：暂锁定（{value}）", &[("label", id.label().to_string()), ("value", settings_ui::value_text(cfg, id))])
+                    } else if id.is_readonly() {
+                        i18n::t("人数上限（只读）").to_string()
                     } else {
-                        i18n::t("只读：只有房主可以修改房间设置").to_string()
+                        i18n::t(view_hint).to_string()
                     };
                     eprintln!("[cfg] {}", self.room_cfg_hint);
                 }
@@ -10629,25 +10630,25 @@ impl Game {
                     dir = 1;
                 }
                 if dir != 0 {
-                    settings_ui::nudge(&mut self.match_cfg, id, dir);
+                    settings_ui::nudge(cfg, id, dir);
                     self.room_cfg_hint.clear();
                     eprintln!(
                         "[cfg] {} = {}（自定义 {} 项）",
                         id.label(),
-                        settings_ui::value_text(&self.match_cfg, id),
-                        self.match_cfg.non_default_setting_count()
+                        settings_ui::value_text(cfg, id),
+                        cfg.non_default_setting_count()
                     );
                 }
                 // 回车/T：**操作当前行（方案 B）**，不关闭编辑器：
                 // 文本行/数值行 → 进入输入；枚举/开关 → 切换值。
                 if meta && (enter || edit_key || mouse_activate) {
                     self.room_cfg_hint.clear();
-                    self.room_cfg_input = Some(settings_ui::meta_value(&self.room_meta, id));
+                    self.room_cfg_input = Some(settings_ui::meta_value(room_meta, id));
                     eprintln!("[cfg] 输入 {}（回车提交 / Esc 取消）", id.label());
                     return true;
                 }
                 if numeric && (enter || edit_key || mouse_activate) {
-                    let v = settings_ui::value(&self.match_cfg, id);
+                    let v = settings_ui::value(cfg, id);
                     let init = if (v.fract()).abs() < 1e-9 {
                         format!("{}", v.round() as i64)
                     } else {
@@ -10660,24 +10661,22 @@ impl Game {
                 }
                 if enter || mouse_activate {
                     // 枚举/开关：回车/鼠标 = 切换（与 ←→ 等价，方向固定 +1）。
-                    settings_ui::nudge(&mut self.match_cfg, id, 1);
+                    settings_ui::nudge(cfg, id, 1);
                     self.room_cfg_hint.clear();
                     eprintln!(
                         "[cfg] {} = {}（自定义 {} 项）",
                         id.label(),
-                        settings_ui::value_text(&self.match_cfg, id),
-                        self.match_cfg.non_default_setting_count()
+                        settings_ui::value_text(cfg, id),
+                        cfg.non_default_setting_count()
                     );
                     return true;
                 }
             }
         }
-        // 关闭编辑器：**O/保存按钮 = 保存并发布**；**Esc/不保存按钮 = 回滚（不发布）**。
+        // 房主按 O 或保存才发布，Esc 或不保存只丢弃草稿。
         // 注意：**回车不再关闭** —— 它只“操作当前行”（方案 B），避免“有时关闭、有时切换”的二义。
         if just("o") || mouse_save {
-            self.room_cfg_edit = false;
-            self.room_cfg_hint.clear();
-            self.publish_room_cfg();
+            self.save_room_cfg();
             return false;
         }
         if just_named(NamedKey::Escape) || mouse_discard {
@@ -10687,18 +10686,56 @@ impl Game {
         true
     }
 
-    /// 放弃本次修改（`Esc` / 「不保存」按钮）：回滚到打开编辑器时的快照，不发布。
+    #[cfg(feature = "steam")]
+    fn room_countdown_locked(&self) -> bool {
+        let manual_ms = if self.steam_cli_ls.is_some() { self.steam_manual_ms } else { 0 };
+        steam::room_edit::countdown_locked(self.steam_was_all_ready, self.steam_countdown, manual_ms)
+    }
+
+    #[cfg(feature = "steam")]
+    fn editable_lobby(&self) -> Option<u64> {
+        steam::room_edit::editable_lobby(self.steam_lobby_id, self.steam_host_ls.is_some(), self.room_countdown_locked())
+    }
+
+    #[cfg(feature = "steam")]
+    fn room_view_hint(&self) -> &'static str {
+        if self.room_countdown_locked() {
+            "即将开局，房间设置已锁定"
+        } else if self.steam_host_ls.is_some() {
+            "关闭后重新打开即可编辑房间设置"
+        } else {
+            "只读：只有房主可以修改房间设置"
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    fn save_room_cfg(&mut self) {
+        let hosted = self.editable_lobby();
+        if self.room_edits.save(hosted, &mut self.match_cfg, &mut self.room_meta) {
+            self.publish_room_cfg();
+        }
+        self.discard_room_cfg();
+    }
+
+    /// 关闭面板不能回写查看期间已经过期的房间规则。
     #[cfg(feature = "steam")]
     fn discard_room_cfg(&mut self) {
-        if let Some((cfg, meta)) = self.room_cfg_snapshot.take() {
-            self.match_cfg = cfg;
-            self.room_meta = meta;
-            eprintln!("[cfg] 已放弃本次修改（回滚到打开编辑器时）");
-        } else {
-            eprintln!("[cfg] 无快照可回滚，仅关闭");
-        }
+        self.room_edits.discard();
+        self.room_cfg_input = None;
+        self.room_cfg_create_mode = false;
         self.room_cfg_edit = false;
         self.room_cfg_hint.clear();
+    }
+
+    /// 进房、房主保存、客户端收到新规则时同步同一组旧界面字段。
+    #[cfg(feature = "steam")]
+    fn sync_room_rule_fields(&mut self) {
+        self.match_mode = self.match_cfg.game_mode;
+        self.match_regen = self.match_cfg.base_regen;
+        self.match_rounds = self.match_cfg.total_rounds;
+        self.match_learn_secs = self.match_cfg.between_rounds_time_secs as u32;
+        self.match_starting_gold = self.match_cfg.starting_gold;
+        self.match_gold_per_round = self.match_cfg.gold_per_round;
     }
 
     /// 把当前房间设置**重新发布**到大厅元数据（`host` 改设置后调用）。
@@ -10713,20 +10750,12 @@ impl Game {
             eprintln!("[cfg] 尚未建厅 → 设置先存本地，建厅时自动发布");
             return;
         };
+        self.sync_room_rule_fields();
         let Some(ls) = self.steam_host_ls.as_ref() else {
             return; // 非房主（客户端）不应发布设置
         };
         let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
         let mm = ls.transport_ref().matchmaking();
-        // ── 把 `match_cfg`（唯一真值源）同步到本端建房期字段 ──
-        // 不这样做的话，"在房间里按 O 改初始金币/每轮金币/轮数"只改了设置串，
-        // 房主这一局用的却仍是**建房那一刻**拷贝出来的 `match_*` → 看起来"改了没用"。
-        self.match_mode = self.match_cfg.game_mode;
-        self.match_regen = self.match_cfg.base_regen;
-        self.match_rounds = self.match_cfg.total_rounds;
-        self.match_learn_secs = self.match_cfg.between_rounds_time_secs as u32;
-        self.match_starting_gold = self.match_cfg.starting_gold;
-        self.match_gold_per_round = self.match_cfg.gold_per_round;
         // 世界层同样立即生效（回血/收缩）。
         self.world.configure_regen(self.match_cfg.base_regen);
         self.world
@@ -11144,7 +11173,9 @@ impl Game {
                     // 房间设置整体写入（单键）；任何改动都会替换该键，供加入者整体对齐。
                     self.match_cfg.game_mode = self.match_mode;
                     self.match_cfg.base_regen = self.match_regen;
-                    sess.host_set_cfg(&self.match_cfg.to_meta_string())?;
+                    let rules = self.match_cfg.to_meta_string();
+                    sess.host_set_cfg(&rules)?;
+                    self.room_rules = steam::room_edit::RoomRules::published(rules);
                     if self.replay_chat_recording_enabled() {
                         self.steam_replay_chat_advertised = sess.transport.matchmaking()
                             .set_lobby_data(lobby, replay::CHAT_CAPTURE_LOBBY_KEY, "1");
@@ -11202,24 +11233,22 @@ impl Game {
                     sess.prepare_transport()?;
                     self.steam_my_id = sess.transport.steam_id();
                     let total = sess.table.as_ref().map(|t| t.total_players()).unwrap_or(2);
-                    self.match_rounds = sess.lobby_rounds().unwrap_or(STEAM_DEFAULT_ROUNDS);
-                    self.match_learn_secs = sess.lobby_learn().unwrap_or(STEAM_DEFAULT_LEARN_SECS);
-                    self.match_starting_gold = sess.lobby_starting_gold().unwrap_or(STEAM_DEFAULT_STARTING_GOLD);
-                    self.match_gold_per_round = sess.lobby_gold_per_round().unwrap_or(STEAM_DEFAULT_GOLD_PER_ROUND);
-                    self.match_mode = sess.lobby_mode().unwrap_or(1);
-                    self.match_regen = sess.lobby_regen().unwrap_or(STEAM_DEFAULT_REGEN);
-                    // 完整房间设置：优先用 host 的整串设置；缺失/格式不符则回退默认值。
-                    if let Some(cfg) = sess.lobby_cfg().and_then(|t| game_core::meta::MatchConfig::from_meta_string(&t)) {
-                        self.match_cfg = cfg;
-                        self.match_mode = self.match_cfg.game_mode;
-                        self.match_regen = self.match_cfg.base_regen;
-                        self.world.configure_regen(self.match_cfg.base_regen);
-                        self.world.configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
-                        self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
-                        self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
+                    // 首读可能缺失或不完整。只用当前房间的单键值和默认值临时展示。
+                    let fallback = MatchConfig {
+                        total_rounds: sess.lobby_rounds().unwrap_or(STEAM_DEFAULT_ROUNDS),
+                        between_rounds_time_secs: sess.lobby_learn().unwrap_or(STEAM_DEFAULT_LEARN_SECS) as f64,
+                        starting_gold: sess.lobby_starting_gold().unwrap_or(STEAM_DEFAULT_STARTING_GOLD),
+                        gold_per_round: sess.lobby_gold_per_round().unwrap_or(STEAM_DEFAULT_GOLD_PER_ROUND),
+                        game_mode: sess.lobby_mode().unwrap_or(1),
+                        base_regen: sess.lobby_regen().unwrap_or(STEAM_DEFAULT_REGEN),
+                        ..MatchConfig::default()
+                    };
+                    self.match_cfg = self.room_rules.join(sess.lobby_cfg(), fallback);
+                    self.sync_room_rule_fields();
+                    if self.room_rules.has_rules() {
                         eprintln!("[cfg] 已对齐 host 房间设置（{} 字节）", self.match_cfg.to_meta_string().len());
                     } else {
-                        eprintln!("[cfg] host 未提供房间设置串，使用默认值");
+                        eprintln!("[cfg] 未读到完整设置串，暂用本房间单项设置和默认值");
                     }
                     let my_slot = sess.my_slot();
                     self.steam_my_index = my_slot;

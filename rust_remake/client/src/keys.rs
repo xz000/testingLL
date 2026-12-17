@@ -499,22 +499,21 @@ mod source_scan_tests {
 
     /// 回归：房内编辑器关闭必须区分「保存」与「不保存」。
     ///
-    /// 曾经只有一种关闭（直接发布）→ 想反悔也没办法。现在：`O`/保存=发布；`Esc`/不保存=回滚快照，不发布。
+    /// `O`/保存仅发布房主草稿，`Esc`/不保存不能回写或发布旧配置。
     #[test]
     fn editor_offers_save_and_discard() {
         // 绘制：两种选择都在。
         assert!(SRC.contains("\"保存\""), "应有「保存」按钮");
         assert!(SRC.contains("\"不保存\""), "应有「不保存」按钮");
         assert!(SRC.contains("\"创建房间\""), "应有「创建房间」按钮");
-        // 回滚方法存在，且只回滚不发布。
         let body = fn_body("fn discard_room_cfg");
-        assert!(body.contains("room_cfg_snapshot.take()"), "放弃应从快照回滚");
+        assert!(body.contains("room_edits.discard()"));
+        assert!(!body.contains("self.match_cfg") && !body.contains("self.room_meta"));
         assert!(!body.contains("publish_room_cfg"), "「不保存」不得发布设置");
-        // 打开时记录快照。
-        assert!(
-            SRC.contains("self.room_cfg_snapshot = Some((self.match_cfg.clone(), self.room_meta.clone()))"),
-            "打开编辑器时应记录 (match_cfg, room_meta) 快照"
-        );
+        let save = fn_body("fn save_room_cfg");
+        assert!(save.contains("if self.room_edits.save(") && save.contains("self.publish_room_cfg()"));
+        assert!(fn_body("fn steam_lobby_update").contains("self.room_edits.open("));
+        assert!(fn_body("fn room_cfg_editor_input").contains("self.room_edits.edit("));
     }
 
     /// 回归：房间列表「点行」必须是**仅选中**，加入要走「加入」按钮 / 回车（两步式）。

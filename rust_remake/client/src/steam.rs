@@ -21,6 +21,9 @@
 
 use super::*;
 
+#[cfg(feature = "steam")]
+pub(super) mod room_edit;
+
 #[cfg(any(feature = "steam", test))]
 fn accepts_same_host_recovery(
     current: &MatchState,
