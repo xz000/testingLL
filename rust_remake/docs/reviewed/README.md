@@ -8,6 +8,8 @@
 | [移动、冰面、凤凰与角色碰撞](MOVEMENT.md) | 098c 分支、凤凰输入及当前 Rust 逐帧反例 |
 | [对战流程与结算](MATCH_FLOW.md) | 默认 FFA 的现行回归及仍存在的共用逻辑风险 |
 | [Steam 与锁步](STEAM_LOCKSTEP.md) | 三机分派、权威帧与补帧的历史实测证据及其范围 |
+| [Steam 对局交接审查](STEAM_MATCH_FLOW.md) | 房间、购物、终帧、归队和换主，含 2026-12-12 离线对照与验证边界 |
+| [Steam 对局阶段调整方案](STEAM_PHASE_PLAN.md) | 2026-12-17 v118 固定轮数与平局，含三机统一帧、跨期开战归队、连续交接和接任房主离厅回退实测 |
 
 较早完成的专题复核仍可从这里查阅：[移动、冰面与凤凰](../../MOVEMENT_PHOENIX_AUDIT.md) · [角色碰撞](../../PLAYER_COLLISION_AUDIT.md) · [技能和道具](../../SKILL_ITEM_REVIEW.md) · [网络与确定性](../../NETWORK_DETERMINISM_AUDIT.md)。
 
