@@ -63,13 +63,59 @@ fn decode_filtered_text(output: &[u8], replaced: i32) -> Option<(String, usize)>
 pub(crate) struct LobbyTextInbox {
     lobby: Option<u64>,
     messages: VecDeque<LobbyText>,
+    binary: Option<OneShot>,
+}
+
+struct OneShot {
+    from: u64,
+    prefix: Vec<u8>,
+    packet: Option<Vec<u8>>,
 }
 
 impl LobbyTextInbox {
     pub(crate) fn set_lobby(&mut self, lobby: Option<u64>) {
         if self.lobby != lobby {
             self.messages.clear();
+            self.binary = None;
             self.lobby = lobby;
+        }
+    }
+
+    pub(crate) fn arm(&mut self, lobby: u64, from: u64, prefix: &[u8]) -> bool {
+        if self.lobby != Some(lobby) || from == 0 || !(4..=64).contains(&prefix.len()) {
+            return false;
+        }
+        self.binary = Some(OneShot {
+            from,
+            prefix: prefix.to_vec(),
+            packet: None,
+        });
+        true
+    }
+
+    pub(crate) fn take_binary(&mut self) -> Option<Vec<u8>> {
+        let packet = self.binary.as_mut()?.packet.take()?;
+        self.binary = None;
+        Some(packet)
+    }
+
+    pub(crate) fn receive_packet(&mut self, lobby: u64, sender: u64, bytes: &[u8]) {
+        if self.lobby != Some(lobby) || bytes.len() > 4096 {
+            return;
+        }
+        if let Some((round, text)) = decode_packet(bytes) {
+            self.receive(
+                lobby,
+                LobbyText {
+                    sender,
+                    text: text.to_owned(),
+                    round,
+                },
+            );
+        } else if let Some(slot) = &mut self.binary {
+            if slot.from == sender && slot.packet.is_none() && bytes.starts_with(&slot.prefix) {
+                slot.packet = Some(bytes.to_vec());
+            }
         }
     }
 
@@ -131,11 +177,10 @@ fn decode_packet(bytes: &[u8]) -> Option<(Option<u32>, &str)> {
 
 /// Read within the callback: chat_id expires when it returns. Query the borrowed
 /// SDK interface here so the callback never owns a Client or keeps the SDK alive.
-pub(crate) fn read_callback(event: LobbyChatMsg) -> Option<LobbyText> {
+pub(crate) fn read_callback(event: LobbyChatMsg, bytes: &mut [u8; 4096]) -> Option<(u64, &[u8])> {
     if !matches!(event.chat_entry_type, ChatEntryType::ChatMsg) {
         return None;
     }
-    let mut bytes = [0u8; 4096];
     let mut sender = sys::CSteamID {
         m_steamid: sys::CSteamID_SteamID_t { m_unAll64Bits: 0 },
     };
@@ -164,17 +209,42 @@ pub(crate) fn read_callback(event: LobbyChatMsg) -> Option<LobbyText> {
     {
         return None;
     }
-    let (round, text) = decode_packet(bytes.get(..usize::try_from(size).ok()?)?)?;
-    Some(LobbyText {
-        sender,
-        text: text.to_owned(),
-        round,
-    })
+    Some((sender, bytes.get(..usize::try_from(size).ok()?)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_binary_is_one_shot_scoped_and_separate_from_text() {
+        let mut q = LobbyTextInbox::default();
+        q.set_lobby(Some(9));
+        assert!(q.arm(9, 100, b"CBEND1"));
+        q.receive_packet(9, 200, b"CBEND1-other");
+        q.receive_packet(8, 100, b"CBEND1-lobby");
+        q.receive_packet(9, 100, b"CBEND2-match");
+        assert_eq!(q.take_binary(), None);
+        q.receive_packet(9, 100, b"CBEND1-good");
+        q.receive_packet(9, 100, b"CBEND1-duplicate");
+        q.receive_packet(9, 200, &encode("hello", Some(1)).unwrap());
+        assert_eq!(
+            q.drain(),
+            [LobbyText {
+                sender: 200,
+                text: "hello".into(),
+                round: Some(1)
+            }]
+        );
+        assert_eq!(q.take_binary().unwrap(), b"CBEND1-good");
+        q.receive_packet(9, 100, b"CBEND1-late");
+        assert_eq!(q.take_binary(), None);
+        assert!(q.arm(9, 100, b"CBEND1"));
+        q.receive_packet(9, 100, b"CBEND1-stale");
+        q.set_lobby(None);
+        q.set_lobby(Some(9));
+        assert_eq!(q.take_binary(), None);
+    }
 
     #[test]
     fn steam_filter_output_uses_utf8_and_character_count() {

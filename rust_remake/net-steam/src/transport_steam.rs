@@ -165,10 +165,21 @@ impl SteamTransport {
         let inbox = self.lobby_text_inbox.clone();
         move |event| {
             let lobby = event.lobby.raw();
-            let Some(text) = lobby_chat::read_callback(event) else { return };
+            let mut bytes = [0; 4096];
+            let Some((sender, packet)) = lobby_chat::read_callback(event, &mut bytes) else { return };
             let Ok(mut inbox) = inbox.lock() else { return };
-            inbox.receive(lobby, text);
+            inbox.receive_packet(lobby, sender, packet);
         }
+    }
+
+    /// Optional one-shot receive on the existing authenticated lobby callback.
+    pub fn arm_lobby_packet(&self, lobby: u64, sender: u64, prefix: &[u8]) -> bool {
+        let Ok(mut inbox) = self.lobby_text_inbox.lock() else { return false };
+        inbox.arm(lobby, sender, prefix)
+    }
+
+    pub fn take_lobby_packet(&self) -> Option<Vec<u8>> {
+        self.lobby_text_inbox.lock().ok()?.take_binary()
     }
 
     pub fn send_lobby_text(&self, text: &str, round: Option<u32>) -> bool {

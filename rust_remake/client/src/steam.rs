@@ -28,6 +28,9 @@ pub(super) mod room_edit;
 #[cfg(feature = "steam")]
 pub(super) use checkpoint::Checkpoint;
 
+// Exercise the unified timeline offline and in the opt-in three-PC test only.
+#[cfg(all(feature = "steam", test))]
+mod timeline;
 #[cfg(all(feature = "steam", test))]
 pub(super) mod test_wire;
 
