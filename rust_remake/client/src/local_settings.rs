@@ -1061,12 +1061,12 @@ fn unix_seconds(time: std::time::SystemTime) -> i64 {
 
 /// 写入；失败只记一行日志（不影响游戏）。
 pub fn save(path: &Path, s: &LocalSettings) {
-    if let Err(e) = replace_settings_file(path, serialize(s).as_bytes()) {
+    if let Err(e) = replace_local_file(path, serialize(s).as_bytes()) {
         eprintln!("[settings] 保存失败（忽略）：{e}");
     }
 }
 
-fn replace_settings_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_local_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1169,7 +1169,7 @@ mod tests {
         ));
         let path = root.join("settings.txt");
         std::fs::create_dir_all(&path).unwrap();
-        assert!(replace_settings_file(&path, b"key_stop=x\n").is_err());
+        assert!(replace_local_file(&path, b"key_stop=x\n").is_err());
         assert!(path.is_dir());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir(path).unwrap();

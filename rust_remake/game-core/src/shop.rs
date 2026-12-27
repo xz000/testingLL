@@ -18,13 +18,19 @@ pub enum MasteryKind {
 
 impl MasteryKind {
     // Same order as Mastery::COSTS and the growth page.
-    fn index(self) -> usize {
+    pub const ALL: [Self; 4] = [Self::Life, Self::Area, Self::Range, Self::Backpack];
+
+    pub fn index(self) -> usize {
         match self {
             Self::Life => 0,
             Self::Area => 1,
             Self::Range => 2,
             Self::Backpack => 3,
         }
+    }
+
+    pub fn level(self, profile: &PlayerProfile) -> u8 {
+        profile.mastery.at(self.index())
     }
 }
 
@@ -49,6 +55,14 @@ pub enum ShopRejection {
 }
 
 impl MatchState {
+    /// Between rounds, the scoreboard still names the round just settled.
+    pub fn shop_round(&self) -> Option<u32> {
+        if self.phase != MatchPhase::Learning {
+            return None;
+        }
+        self.round.checked_add(u32::from(!self.is_first_config()))
+    }
+
     /// Apply exactly one action. During the first shop, round is already 1.
     /// Subsequent shops still carry the number of the round just settled.
     pub fn apply_shop_command(
@@ -60,7 +74,7 @@ impl MatchState {
         if self.phase != MatchPhase::Learning {
             return Err(ShopRejection::Closed);
         }
-        if self.round.checked_add(u32::from(!self.is_first_config())) != Some(shop_round) {
+        if self.shop_round() != Some(shop_round) {
             return Err(ShopRejection::WrongRound);
         }
         let profile = self
@@ -138,7 +152,7 @@ impl ShopCommand {
             }
             Self::Research { kind, from_level } => {
                 let index = kind.index();
-                if profile.mastery.at(index) != from_level {
+                if kind.level(profile) != from_level {
                     return Err(StaleOffer);
                 }
                 profile.buy_mastery(index)

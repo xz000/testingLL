@@ -3,11 +3,133 @@
 //! never to the peer asking to be assigned a slot.
 use super::super::{Phase, Recovery};
 use super::*;
-use net::{ClientLockstep, HostLockstep, Peer, Transport};
+use net::HostLockstep;
+use net::{ClientLockstep, Peer, Transport};
 
 pub(super) mod loss;
 
+pub(super) struct LobbyView<'a> {
+    pub lobby: u64,
+    pub owner: u64,
+    pub members: &'a [u64],
+}
+
+pub(super) fn check_view(
+    view: &LobbyView<'_>,
+    lobby: u64,
+    owner: u64,
+    me: u64,
+) -> Result<(), FrameError> {
+    if view.lobby != lobby
+        || view.owner != owner
+        || owner == me
+        || !view.members.contains(&me)
+        || !view.members.contains(&owner)
+    {
+        return Err(FrameError::InvalidRecovery);
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_rejoin<T: Transport>(
+    client: &mut ClientLockstep<T>,
+    state: &Timeline,
+    opening: &[u8],
+    view: LobbyView<'_>,
+) -> Result<u8, FrameError> {
+    let record = Opening::decode(opening).ok_or(FrameError::InvalidSetup)?;
+    let Peer::Steam { id: me, conn: None } = client.transport_ref().local() else {
+        return Err(FrameError::InvalidSlot);
+    };
+    let owner = view.owner;
+    check_view(&view, record.lobby, owner, me)?;
+    if !matches!(client.host_peer(), Peer::Steam {id,conn:None} if id == owner)
+        || !record.players.contains(&owner)
+        || state.next_seq == 0
+        || state.phase() == Phase::Finished
+        || state.meta.config != record.rules
+        || state.world.players.len() != record.players.len()
+    {
+        return Err(FrameError::InvalidRecovery);
+    }
+    let slot = record
+        .players
+        .iter()
+        .position(|&id| id == me)
+        .ok_or(FrameError::InvalidSlot)?;
+    client.set_my_index(slot as u8);
+    client.set_start_seq(state.next_seq);
+    client
+        .send_reconnect_req(me)
+        .map_err(|_| FrameError::Transport)?;
+    Ok(slot as u8)
+}
+
+#[cfg(test)]
+/// The player left the lobby, kept the verified opening and local state, and
+/// got a new transport on return. A one-shot Takeover may never have been
+/// addressed to this player. Only allow normal forward recovery here.
+pub(super) struct Rejoining<'a, T: Transport> {
+    client: Option<ClientLockstep<T>>,
+    state: &'a mut Timeline,
+    opening: &'a [u8],
+    lobby: u64,
+    owner: u64,
+    me: u64,
+}
+
+#[cfg(test)]
+impl<'a, T: Transport> Rejoining<'a, T> {
+    pub(super) fn begin(
+        transport: T,
+        state: &'a mut Timeline,
+        opening: &'a [u8],
+        view: loss::LobbyView<'_>,
+    ) -> Result<Self, FrameError> {
+        let owner = view.owner;
+        let Peer::Steam { id: me, .. } = transport.local() else {
+            return Err(FrameError::InvalidSlot);
+        };
+        let mut c = ClientLockstep::new(
+            transport,
+            0,
+            Peer::Steam {
+                id: owner,
+                conn: None,
+            },
+        );
+        let lobby = view.lobby;
+        prepare_rejoin(&mut c, state, opening, view)?;
+        Ok(Self {
+            client: Some(c),
+            state,
+            opening,
+            lobby,
+            owner,
+            me,
+        })
+    }
+
+    pub(super) fn transport(&self) -> Option<&T> {
+        self.client.as_ref().map(ClientLockstep::transport_ref)
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        view: loss::LobbyView<'_>,
+        buf: &mut [u8],
+    ) -> Result<Option<ClientLockstep<T>>, FrameError> {
+        let c = self.client.as_mut().ok_or(FrameError::InvalidRecovery)?;
+        check_view(&view, self.lobby, self.owner, self.me)?;
+        if self.state.poll_rejoin(c, self.opening, self.owner, buf)? {
+            return Ok(self.client.take());
+        }
+        Ok(None)
+    }
+}
+
 impl Timeline {
+    #[cfg(test)]
     pub(in crate::steam::timeline) fn publish_result<T: Transport>(
         &self,
         host: &mut HostLockstep<T>,
@@ -21,7 +143,13 @@ impl Timeline {
     }
 
     pub(in crate::steam::timeline) fn recovery_bytes(&self, opening: &[u8]) -> Vec<u8> {
-        let saved = self.save();
+        self.save().encode(opening)
+    }
+}
+
+impl Recovery {
+    pub(super) fn encode(self, opening: &[u8]) -> Vec<u8> {
+        let saved = self;
         let mut bytes = Vec::with_capacity(22 + opening.len() + saved.packed.len());
         bytes.extend(b"CBU1");
         bytes.extend(saved.next_seq.to_be_bytes());
@@ -30,6 +158,36 @@ impl Timeline {
         bytes.extend(opening);
         bytes.extend(saved.packed);
         bytes
+    }
+}
+
+fn split_snapshot(bytes: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
+    let data = bytes.strip_prefix(b"CBU1")?;
+    let next = u64::from_be_bytes(data.get(..8)?.try_into().ok()?);
+    let battle = u64::from_be_bytes(data.get(8..16)?.try_into().ok()?);
+    let len = usize::from(u16::from_be_bytes(data.get(16..18)?.try_into().ok()?));
+    Some((next, battle, data.get(18..18 + len)?, data.get(18 + len..)?))
+}
+
+// Reconstruct only the receiver's previous validation baseline. No transport,
+// live World, authority or permission to roll back is created from disk.
+pub(super) fn from_checkpoint(me: u64, bytes: &[u8]) -> Option<(Opening, Vec<u8>, Timeline)> {
+    let (seq, _, opening, _) = split_snapshot(bytes)?;
+    let record = Opening::decode(opening)?;
+    if !record.players.contains(&me) {
+        return None;
+    }
+    let mut baseline = Timeline::start(record.rules.clone(), record.players.len(), record.seed).ok()?;
+    baseline.apply(0, &[]).ok()?;
+    let state = baseline.decode_recovery(opening, bytes, seq)?;
+    (state.phase() != Phase::Finished).then(|| (record, opening.to_vec(), state))
+}
+
+impl Timeline {
+    #[cfg(feature = "unified-ffa")]
+    pub(super) fn replay_anchor(&self, opening: &[u8], bytes: &[u8]) -> Option<Self> {
+        let (seq, ..) = split_snapshot(bytes)?;
+        self.decode_recovery(opening, bytes, seq)
     }
 
     fn decode_recovery(&self, opening: &[u8], bytes: &[u8], seq: u64) -> Option<Self> {
@@ -47,18 +205,14 @@ impl Timeline {
     ) -> Option<Self> {
         let record = Opening::decode(opening)?;
         let rollback = fork.filter(|&start| start < self.next_seq);
-        let mut data = bytes.strip_prefix(b"CBU1")?;
-        let next_seq = u64::from_be_bytes(data.get(..8)?.try_into().ok()?);
-        let battle_seq = u64::from_be_bytes(data.get(8..16)?.try_into().ok()?);
-        let len = usize::from(u16::from_be_bytes(data.get(16..18)?.try_into().ok()?));
+        let (next_seq, battle_seq, committed, data) = split_snapshot(bytes)?;
         if seq != next_seq
             || seq < fork.unwrap_or(self.next_seq)
             || seq == u64::MAX
-            || data.get(18..18 + len)? != opening
+            || committed != opening
         {
             return None;
         }
-        data = &data[18 + len..];
         let saved = Recovery {
             next_seq,
             battle_seq,
@@ -154,6 +308,7 @@ impl Timeline {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(in crate::steam::timeline) fn poll_host<T: Transport>(
         &self,
         host: &mut HostLockstep<T>,

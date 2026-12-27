@@ -15,16 +15,30 @@ fn peer(id: u64) -> Peer {
     Peer::Steam { id, conn: None }
 }
 
-pub(in crate::steam::timeline::opening) struct LobbyView<'a> {
-    pub lobby: u64,
-    pub owner: u64,
-    pub members: &'a [u64],
+pub(in crate::steam::timeline::opening) use super::LobbyView;
+
+/// A returning player never grants authority. Steam selects the successor.
+/// Evidence of departure refers only to the previously installed host.
+pub(in crate::steam::timeline::opening) struct Election<'a> {
+    pub view: LobbyView<'a>,
+    pub leave: Option<u64>,
+    pub returned: Option<u64>,
+    pub rejoining: Option<u64>,
+}
+
+impl Election<'_> {
+    pub fn observed_departure(&self, old: u64) -> bool {
+        let left = self.leave == Some(old);
+        let returned = self.returned == Some(old);
+        !self.view.members.contains(&old)
+            || (left && returned)
+            || (self.rejoining == Some(old) && (left || returned))
+    }
 }
 
 impl LobbyView<'_> {
-    fn permits(&self, record: &Opening, me: u64, old: u64) -> bool {
+    fn valid_successor(&self, record: &Opening, me: u64, old: u64) -> bool {
         self.lobby == record.lobby
-            && !self.members.contains(&old)
             && self.members.contains(&me)
             && self.members.contains(&self.owner)
             && elect_new_host(self.owner, old, &record.players) != 0
@@ -35,8 +49,9 @@ fn verify<T: Transport>(
     c: &ClientLockstep<T>,
     state: &Timeline,
     opening: &[u8],
-    view: &LobbyView<'_>,
+    election: &Election<'_>,
 ) -> Result<(Opening, u64, u8, u64), FrameError> {
+    let view = &election.view;
     let record = Opening::decode(opening).ok_or(FrameError::InvalidSetup)?;
     let Peer::Steam { id, .. } = c.transport_ref().local() else {
         return Err(FrameError::InvalidSlot);
@@ -49,7 +64,8 @@ fn verify<T: Transport>(
     takeover_slot(&record.players, state.world.players.len(), id, slot)
         .ok_or(FrameError::InvalidSlot)?;
     let previous = record.client_owner(c, id)?;
-    if !view.permits(&record, id, previous)
+    if !election.observed_departure(previous)
+        || !view.valid_successor(&record, id, previous)
         || state.next_seq == 0
         || c.expect_seq() != state.next_seq
         || (state.phase() == Phase::Finished && id != view.owner)
@@ -190,6 +206,7 @@ pub(super) fn valid_replacement(old: &Timeline, new: &Timeline, start: u64) -> b
 
 /// The elected player consumes already delivered, contiguous old frames first.
 /// A fresh role never inherits pending input, hashes or a speculative cache.
+#[cfg(test)]
 pub(in crate::steam::timeline::opening) fn promote<T: Transport>(
     c: ClientLockstep<T>,
     state: &mut Timeline,
@@ -200,15 +217,30 @@ pub(in crate::steam::timeline::opening) fn promote<T: Transport>(
     promote_with_terminal(c, state, opening, view, buf, None).map(|(h, _)| h)
 }
 
+#[cfg(test)]
 pub(in crate::steam::timeline::opening) fn promote_with_terminal<T: Transport>(
-    mut c: ClientLockstep<T>,
+    c: ClientLockstep<T>,
     state: &mut Timeline,
     opening: &[u8],
     view: LobbyView<'_>,
     buf: &mut [u8],
     from_old_owner: Option<&[u8]>,
 ) -> Result<(HostLockstep<T>, Option<FrameData>), FrameError> {
-    let (record, me, slot, previous) = verify(&c, state, opening, &view)?;
+    let election = Election { view, leave: None, returned: None, rejoining: None };
+    promote_observed(c, state, opening, election, buf, from_old_owner, |_, _, _| {})
+}
+
+pub(in crate::steam::timeline::opening) fn promote_observed<T: Transport>(
+    mut c: ClientLockstep<T>,
+    state: &mut Timeline,
+    opening: &[u8],
+    election: Election<'_>,
+    buf: &mut [u8],
+    from_old_owner: Option<&[u8]>,
+    mut observe: impl FnMut(u64, FrameData, &Timeline),
+) -> Result<(HostLockstep<T>, Option<FrameData>), FrameError> {
+    let (record, me, slot, previous) = verify(&c, state, opening, &election)?;
+    let view = election.view;
     if view.owner != me {
         return Err(FrameError::InvalidSlot);
     }
@@ -224,7 +256,9 @@ pub(in crate::steam::timeline::opening) fn promote_with_terminal<T: Transport>(
         let Some(frame) = c.step_frame(buf).map_err(|_| FrameError::Transport)? else {
             break;
         };
-        state.apply_frame(state.next_seq, &frame)?;
+        let seq = state.next_seq;
+        state.apply_frame(seq, &frame)?;
+        observe(seq, frame, state);
     }
     if c.expect_seq() != state.next_seq {
         return Err(FrameError::InvalidRecovery);
@@ -263,12 +297,17 @@ pub(in crate::steam::timeline::opening) fn promote_with_terminal<T: Transport>(
         if id == me {
             continue;
         }
-        let present = view.members.contains(&id);
+        // Lobby re-entry alone must not reactivate the former host's inputs.
+        // Preserve the identity but start dropped, as for a later rejoin.
+        let present = id != previous && view.members.contains(&id);
         indices.push(i as u8);
         peers.push(present.then_some(peer(id)));
         dropped.push(!present);
         identities.push(Some(id));
     }
+    // Only the installed host could populate this view. Capture it after
+    // draining the final packets and before takeover consumes the client.
+    let pause = c.pause_view().clone();
     let mut h = HostLockstep::takeover(
         c,
         slot,
@@ -281,7 +320,9 @@ pub(in crate::steam::timeline::opening) fn promote_with_terminal<T: Transport>(
     );
     h.set_local_identity(me);
     h.set_unified_input_phase(state.input_phase());
-    if h.next_seq() != seq || h.participant_ids(me) != ids {
+    if h.next_seq() != seq || h.participant_ids(me) != ids
+        || !h.inherit_unified_pause(pause, record.rules.pause_budget)
+    {
         return Err(FrameError::InvalidRecovery);
     }
     h.broadcast_takeover(seq, ids);
@@ -302,27 +343,26 @@ enum Awaiting {
     Snapshot(u64),
     Closed,
 }
-/// Keep normal frame consumption inaccessible until Snapshot + Resync commit.
-/// The caller's migration deadline bounds the wait.
-pub(in crate::steam::timeline::opening) struct Waiting<'a, T: Transport> {
-    client: Option<ClientLockstep<T>>,
-    state: &'a mut Timeline,
-    opening: &'a [u8],
+/// Non-borrowing progress for GUI ticks. The installed client keeps pumping
+/// Steam callbacks, but cannot resume stepping until the paired snapshot commits.
+pub(in crate::steam::timeline::opening) struct Follow {
     record: Opening,
     slot: u8,
     owner: u64,
     previous_owner: u64,
+    relinquished: bool,
     awaiting: Awaiting,
 }
 
-impl<'a, T: Transport> Waiting<'a, T> {
-    pub fn begin(
-        mut c: ClientLockstep<T>,
-        state: &'a mut Timeline,
-        opening: &'a [u8],
-        view: LobbyView<'_>,
+impl Follow {
+    pub fn begin<T: Transport>(
+        c: &mut ClientLockstep<T>,
+        state: &Timeline,
+        opening: &[u8],
+        election: Election<'_>,
     ) -> Result<Self, FrameError> {
-        let (record, me, slot, previous_owner) = verify(&c, state, opening, &view)?;
+        let (record, me, slot, previous_owner) = verify(c, state, opening, &election)?;
+        let view = election.view;
         if me == view.owner {
             return Err(FrameError::InvalidSlot);
         }
@@ -334,31 +374,46 @@ impl<'a, T: Transport> Waiting<'a, T> {
             }
         }
         Ok(Self {
-            client: Some(c),
-            state,
-            opening,
             record,
             slot,
             owner: view.owner,
             previous_owner,
+            relinquished: election.leave == Some(previous_owner)
+                || election.rejoining == Some(previous_owner),
             awaiting: Awaiting::Takeover,
         })
     }
 
-    pub fn transport(&self) -> Option<&T> {
-        self.client.as_ref().map(ClientLockstep::transport_ref)
-    }
-
-    pub fn poll(
+    pub fn poll<T: Transport>(
         &mut self,
-        view: LobbyView<'_>,
+        c: &mut ClientLockstep<T>,
+        state: &mut Timeline,
+        opening: &[u8],
+        observation: Election<'_>,
         buf: &mut [u8],
-    ) -> Result<Option<(ClientLockstep<T>, Restored)>, FrameError> {
+    ) -> Result<Option<Restored>, FrameError> {
+        let view = observation.view;
         let me = self.record.players[self.slot as usize];
-        if view.owner != self.owner || !view.permits(&self.record, me, self.previous_owner) {
+        // A verified relinquishment survives clearing the temporary marker.
+        // Keep checking the owner, room, slot and peer up to the commit.
+        if view.owner != self.owner
+            || c.host_peer() != peer(self.owner)
+            || c.transport_ref().local() != peer(me)
+            || !view.valid_successor(&self.record, me, self.previous_owner)
+        {
             return Err(FrameError::InvalidRecovery);
         }
-        let c = self.client.as_mut().ok_or(FrameError::InvalidRecovery)?;
+        // begin() verified the old owner's departure. Member data can arrive
+        // after Left -> Entered, even after the new owner's snapshot. Keep
+        // pumping within the original migration deadline but commit nothing.
+        self.relinquished |= observation.rejoining == Some(self.previous_owner);
+        if !self.relinquished && view.members.contains(&self.previous_owner) {
+            if observation.returned != Some(self.previous_owner) {
+                return Err(FrameError::InvalidRecovery);
+            }
+            c.pump_learning(buf).map_err(|_| FrameError::Transport)?;
+            return Ok(None);
+        }
         if matches!(self.awaiting, Awaiting::Takeover) {
             let proposal = match c.take_latest_takeover() {
                 Some(p) => Some(p),
@@ -370,7 +425,7 @@ impl<'a, T: Transport> Waiting<'a, T> {
             if from != peer(self.owner) {
                 return Ok(None);
             }
-            if ids != self.record.players || !permitted_fork(self.state, seq) {
+            if ids != self.record.players || !permitted_fork(state, seq) {
                 return Err(FrameError::InvalidRecovery);
             }
             c.send_reconnect_req(me)
@@ -384,9 +439,8 @@ impl<'a, T: Transport> Waiting<'a, T> {
         let mut error = None;
         let candidate = c
             .recv_rejoined_with(buf, |bytes, seq, slot, uplink| {
-                let restored = self
-                    .state
-                    .decode_snapshot(self.opening, bytes, seq, Some(fork))
+                let restored = state
+                    .decode_snapshot(opening, bytes, seq, Some(fork))
                     .filter(|_| self.slot == slot && slot == uplink);
                 if restored.is_none() {
                     error = Some(FrameError::InvalidRecovery);
@@ -401,28 +455,74 @@ impl<'a, T: Transport> Waiting<'a, T> {
         let Some(next) = candidate else {
             return Ok(None);
         };
-        let discarded = self.state.next_seq.saturating_sub(fork);
-        let replaced_settlement = replaces_settlement(self.state, fork);
+        let discarded = state.next_seq.saturating_sub(fork);
+        let replaced_settlement = replaces_settlement(state, fork);
         let slot = self.slot as usize;
-        let mut before = PlayerConfig::from_profile(&self.state.meta.profiles[slot]);
+        let mut before = PlayerConfig::from_profile(&state.meta.profiles[slot]);
         let after = PlayerConfig::from_profile(&next.meta.profiles[slot]);
         if replaced_settlement {
             // A revoked award alone is not a lost purchase.
             before.gold = after.gold;
         }
         let touched_shop =
-            replaced_settlement || fork < self.state.battle_seq.saturating_sub(TRANSITION);
+            replaced_settlement || fork < state.battle_seq.saturating_sub(TRANSITION);
         let shop_changed = discarded > 0 && touched_shop && before != after;
-        *self.state = next;
-        let client = self.client.take().ok_or(FrameError::InvalidRecovery)?;
+        *state = next;
+        self.awaiting = Awaiting::Closed;
+        Ok(Some(Restored {
+            fork,
+            discarded,
+            shop_changed,
+            replaced_settlement,
+        }))
+    }
+}
+
+/// Keep normal frame consumption inaccessible until Snapshot + Resync commit.
+/// The caller's migration deadline bounds the wait.
+#[cfg(test)]
+pub(in crate::steam::timeline::opening) struct Waiting<'a, T: Transport> {
+    client: Option<ClientLockstep<T>>,
+    state: &'a mut Timeline,
+    opening: &'a [u8],
+    follow: Follow,
+}
+
+#[cfg(test)]
+impl<'a, T: Transport> Waiting<'a, T> {
+    pub fn begin(
+        mut c: ClientLockstep<T>,
+        state: &'a mut Timeline,
+        opening: &'a [u8],
+        view: LobbyView<'_>,
+    ) -> Result<Self, FrameError> {
+        let election = Election { view, leave: c.take_host_left(), returned: None, rejoining: None };
+        let follow = Follow::begin(&mut c, state, opening, election)?;
+        Ok(Self {
+            client: Some(c),
+            state,
+            opening,
+            follow,
+        })
+    }
+
+    pub fn transport(&self) -> Option<&T> {
+        self.client.as_ref().map(ClientLockstep::transport_ref)
+    }
+
+    pub fn poll(
+        &mut self,
+        view: LobbyView<'_>,
+        buf: &mut [u8],
+    ) -> Result<Option<(ClientLockstep<T>, Restored)>, FrameError> {
+        let c = self.client.as_mut().ok_or(FrameError::InvalidRecovery)?;
+        let observation = Election { view, leave: None, returned: None, rejoining: None };
+        let Some(restored) = self.follow.poll(c, self.state, self.opening, observation, buf)? else {
+            return Ok(None);
+        };
         Ok(Some((
-            client,
-            Restored {
-                fork,
-                discarded,
-                shop_changed,
-                replaced_settlement,
-            },
+            self.client.take().ok_or(FrameError::InvalidRecovery)?,
+            restored,
         )))
     }
 }

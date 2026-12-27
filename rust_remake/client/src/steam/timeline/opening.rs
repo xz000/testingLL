@@ -85,6 +85,9 @@ impl Opening {
 // host binds its countdown to the roster, lobby, seed and exact rule values.
 #[derive(Default)]
 struct HostCountdown {
+    // An underfull line-up that passed the same checks as a full room, but
+    // still needs the host's confirmation. Mutually exclusive with pending.
+    offered: Option<Opening>,
     pending: Option<Opening>,
     remaining: f64,
 }
@@ -98,7 +101,7 @@ impl HostCountdown {
         confirm_underfull: bool,
         dt: f64,
     ) -> Option<(u64, FrameData)> {
-        if self.pending.as_ref() != Some(current) {
+        if self.pending.as_ref().or(self.offered.as_ref()) != Some(current) {
             *self = Self::default();
         }
         if !local_ready || !current.valid() || !host.ready_for_opening(&current.players) {
@@ -107,9 +110,10 @@ impl HostCountdown {
         }
         if self.pending.is_none() {
             if current.players.len() < host.expected_clients() + 1 && !confirm_underfull {
+                self.offered.get_or_insert_with(|| current.clone());
                 return None;
             }
-            self.pending = Some(current.clone());
+            self.pending = Some(self.offered.take().unwrap_or_else(|| current.clone()));
             self.remaining = f64::from(STEAM_READY_COUNTDOWN_SECS);
         }
         self.remaining = (self.remaining - dt.clamp(0.0, 0.25)).max(0.0);
@@ -186,8 +190,12 @@ impl Started {
     }
 }
 
+#[cfg(test)]
 mod handoff;
 mod recovery;
+
+#[cfg(feature = "unified-ffa")]
+pub(crate) mod gui;
 
 #[cfg(test)]
 pub(super) mod tests;

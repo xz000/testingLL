@@ -10,6 +10,8 @@ use game_core::world_ser::{pack_snapshot, snapshot_from_bytes, world_to_bytes};
 use net::unified::{Action, InputPhase};
 
 mod opening;
+#[cfg(feature = "unified-ffa")]
+pub(crate) use opening::gui;
 
 const HZ: u64 = 60;
 const TRANSITION: u64 = (STEAM_SHOP_TRANSITION_SECS * HZ as f64) as u64;
@@ -48,6 +50,14 @@ struct Recovery {
     next_seq: u64,
     battle_seq: u64,
     packed: Vec<u8>,
+}
+
+// GUI owns the displayed World and Meta. Advancing a frame borrows those
+// two values directly, with no local prediction or second copy of the world.
+struct FrameClock {
+    next_seq: u64,
+    battle_seq: u64,
+    between_ticks: u64,
 }
 
 struct Timeline {
@@ -107,16 +117,66 @@ impl Timeline {
         })
     }
 
-    /// Phase of the *next* frame, independent of render time or other peers.
+    fn clock(&self) -> FrameClock {
+        FrameClock {
+            next_seq: self.next_seq,
+            battle_seq: self.battle_seq,
+            between_ticks: self.between_ticks,
+        }
+    }
+
     fn phase(&self) -> Phase {
-        if self.meta.phase == MatchPhase::Finished {
+        self.clock().phase(&self.meta)
+    }
+
+    fn input_phase(&self) -> InputPhase {
+        self.clock().input_phase(&self.meta)
+    }
+
+    fn apply(&mut self, seq: u64, slots: &[Action]) -> Result<Vec<(u8, Rejection)>, FrameError> {
+        let mut clock = self.clock();
+        let result = clock.apply(&mut self.world, &mut self.meta, seq, slots)?;
+        self.next_seq = clock.next_seq;
+        self.battle_seq = clock.battle_seq;
+        Ok(result)
+    }
+
+    fn apply_frame(
+        &mut self,
+        seq: u64,
+        frame: &net::FrameData,
+    ) -> Result<Vec<(u8, Rejection)>, FrameError> {
+        let mut clock = self.clock();
+        let result = clock.apply_frame(&mut self.world, &mut self.meta, seq, frame)?;
+        self.next_seq = clock.next_seq;
+        self.battle_seq = clock.battle_seq;
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    fn apply_host_frame<T: net::Transport>(
+        &mut self,
+        host: &mut net::HostLockstep<T>,
+        seq: u64,
+        frame: &net::FrameData,
+    ) -> Result<Vec<(u8, Rejection)>, FrameError> {
+        let rejected = self.apply_frame(seq, frame)?;
+        host.set_unified_input_phase(self.input_phase());
+        Ok(rejected)
+    }
+}
+
+impl FrameClock {
+    /// Phase of the *next* frame, independent of render time or other peers.
+    fn phase(&self, meta: &MatchState) -> Phase {
+        if meta.phase == MatchPhase::Finished {
             return Phase::Finished;
         }
         match self.battle_seq.saturating_sub(self.next_seq) {
             0 => Phase::Battle,
             left if left <= TRANSITION => Phase::Transition { left },
             remaining => Phase::Shopping {
-                round: self.meta.round + u32::from(!self.meta.is_first_config()),
+                round: meta.round + u32::from(!meta.is_first_config()),
                 left: remaining - TRANSITION,
             },
         }
@@ -126,10 +186,12 @@ impl Timeline {
     /// whole frame before charging anyone, including when filling a gap.
     fn apply_frame(
         &mut self,
+        world: &mut World,
+        meta: &mut MatchState,
         seq: u64,
         frame: &net::FrameData,
     ) -> Result<Vec<(u8, Rejection)>, FrameError> {
-        if frame.len() != self.world.players.len() {
+        if frame.len() != world.players.len() {
             return Err(FrameError::WrongSlotCount);
         }
         let actions = frame
@@ -142,24 +204,13 @@ impl Timeline {
                 Action::decode(payload).ok_or(FrameError::InvalidSlot)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.apply(seq, &actions)
+        self.apply(world, meta, seq, &actions)
     }
 
-    fn apply_host_frame<T: net::Transport>(
-        &mut self,
-        host: &mut net::HostLockstep<T>,
-        seq: u64,
-        frame: &net::FrameData,
-    ) -> Result<Vec<(u8, Rejection)>, FrameError> {
-        let rejected = self.apply_frame(seq, frame)?;
-        host.set_unified_input_phase(self.input_phase());
-        Ok(rejected)
-    }
-
-    fn input_phase(&self) -> InputPhase {
-        match self.phase() {
+    fn input_phase(&self, meta: &MatchState) -> InputPhase {
+        match self.phase(meta) {
             Phase::Shopping { round, .. } => InputPhase::Shop(round),
-            Phase::Battle => InputPhase::Battle(self.meta.round),
+            Phase::Battle => InputPhase::Battle(meta.round),
             Phase::Transition { .. } => InputPhase::Frozen,
             Phase::Finished => InputPhase::Finished,
         }
@@ -168,16 +219,22 @@ impl Timeline {
     /// A malformed frame changes nothing. A legal frame can contain invalid
     /// individual actions: reject those slots and still consume the frame once.
     /// An empty slice is an authoritative idle tick, never a missing packet.
-    fn apply(&mut self, seq: u64, slots: &[Action]) -> Result<Vec<(u8, Rejection)>, FrameError> {
+    fn apply(
+        &mut self,
+        world: &mut World,
+        meta: &mut MatchState,
+        seq: u64,
+        slots: &[Action],
+    ) -> Result<Vec<(u8, Rejection)>, FrameError> {
         if seq != self.next_seq {
             return Err(FrameError::OutOfOrder {
                 expected: self.next_seq,
             });
         }
-        if !slots.is_empty() && slots.len() != self.world.players.len() {
+        if !slots.is_empty() && slots.len() != world.players.len() {
             return Err(FrameError::WrongSlotCount);
         }
-        let phase = self.phase();
+        let phase = self.phase(meta);
         if phase == Phase::Finished {
             return Err(FrameError::Finished);
         }
@@ -188,18 +245,17 @@ impl Timeline {
 
         let mut rejected = Vec::new();
         let mut inputs = if phase == Phase::Battle {
-            vec![PlayerInput::default(); self.world.players.len()]
+            vec![PlayerInput::default(); world.players.len()]
         } else {
             Vec::new()
         };
         for (slot, action) in slots.iter().enumerate() {
             let result = match (phase, action) {
                 (_, Action::Idle) => continue,
-                (Phase::Shopping { .. }, Action::Shop { round, command }) => self
-                    .meta
+                (Phase::Shopping { .. }, Action::Shop { round, command }) => meta
                     .apply_shop_command(slot as u32, *round, *command)
                     .map_err(Rejection::Shop),
-                (Phase::Battle, Action::Battle { round, input }) if *round == self.meta.round => {
+                (Phase::Battle, Action::Battle { round, input }) if *round == meta.round => {
                     inputs[slot] = input.clone();
                     Ok(())
                 }
@@ -215,22 +271,21 @@ impl Timeline {
             Phase::Shopping { left: 1, .. } => {
                 // The final order is included. Apply equipment and roll terrain
                 // exactly once, then freeze the resulting world for 180 frames.
-                self.meta.learn_remaining = 0.0;
-                if self.meta.is_first_config() {
-                    self.meta.finish_first_round_config();
+                meta.learn_remaining = 0.0;
+                if meta.is_first_config() {
+                    meta.finish_first_round_config();
                 } else {
-                    self.meta.start_next_round();
+                    meta.start_next_round();
                 }
-                prepare_battle_world(&mut self.world, &self.meta);
+                prepare_battle_world(world, meta);
             }
             Phase::Shopping { left, .. } => {
-                self.meta.learn_remaining = (left - 1) as f64 / HZ as f64;
+                meta.learn_remaining = (left - 1) as f64 / HZ as f64;
             }
             Phase::Transition { .. } => {}
             Phase::Battle => {
-                self.world.step(inputs, Fix64::from_num(TICK));
-                if settle_steam_round_frame(&mut self.world, &mut self.meta, seq)
-                    && self.meta.phase == MatchPhase::Learning
+                world.step(inputs, Fix64::from_num(TICK));
+                if settle_steam_round_frame(world, meta, seq) && meta.phase == MatchPhase::Learning
                 {
                     self.battle_seq = next_battle;
                 }
@@ -240,13 +295,21 @@ impl Timeline {
         self.next_seq = next;
         Ok(rejected)
     }
+}
 
-    fn save(&self) -> Recovery {
+impl FrameClock {
+    fn capture(&self, world: &World, meta: &MatchState) -> Recovery {
         Recovery {
             next_seq: self.next_seq,
             battle_seq: self.battle_seq,
-            packed: pack_snapshot(&world_to_bytes(&self.world), &self.meta),
+            packed: pack_snapshot(&world_to_bytes(world), meta),
         }
+    }
+}
+
+impl Timeline {
+    fn save(&self) -> Recovery {
+        self.clock().capture(&self.world, &self.meta)
     }
 
     /// Restore an already committed state without running startup, rolling

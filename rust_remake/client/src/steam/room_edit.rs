@@ -2,10 +2,34 @@
 use crate::settings_ui::RoomMeta;
 use game_core::meta::MatchConfig;
 
+/// Ownership transfer must not turn the number currently present into the
+/// room's start threshold. Use the Steam limit, even when not all seats are full.
+pub(crate) fn room_capacity(limit: u32, present: usize) -> usize {
+    (limit as usize).max(present).clamp(2, crate::STEAM_MAX_PLAYERS as usize)
+}
+
 /// Local full/host countdown or the underfull host's manual countdown at a client.
 pub(crate) fn countdown_locked(active: bool, remaining: f32, manual_ms: u16) -> bool {
     let limit = crate::STEAM_COUNTDOWN_LOCK_SECS;
     (active && remaining <= limit) || (manual_ms > 0 && f32::from(manual_ms) / 1000.0 <= limit)
+}
+
+/// Only the UI is locked in the last two seconds. A unified host can still
+/// cancel the opening, e.g. if a participant leaves. No roster packet this
+/// update means the caller passes the last known value, not a cancellation.
+pub(crate) fn client_full_countdown(
+    previous: Option<f32>,
+    all_ready: bool,
+    unified: bool,
+    dt: f64,
+) -> Option<f32> {
+    // Legacy rooms may enter configuration on their local countdown fallback.
+    let legacy_finish = !unified && previous.is_some_and(|s| countdown_locked(true, s, 0));
+    if !all_ready && !legacy_finish {
+        return None;
+    }
+    let remaining = previous.unwrap_or(crate::STEAM_READY_COUNTDOWN_SECS);
+    Some((remaining - dt.clamp(0.0, 0.25) as f32).max(0.0))
 }
 
 pub(crate) fn editable_lobby(lobby: Option<u64>, host: bool, locked: bool) -> Option<u64> {
@@ -28,6 +52,11 @@ impl RoomRules {
 
     pub(crate) fn has_rules(&self) -> bool {
         self.applied.is_some()
+    }
+
+    #[cfg(feature = "unified-ffa")]
+    pub(crate) fn applied(&self) -> Option<&str> {
+        self.applied.as_deref()
     }
 
     pub(crate) fn join(&mut self, encoded: Option<String>, fallback: MatchConfig) -> MatchConfig {
@@ -94,6 +123,36 @@ impl RoomEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_seats_do_not_disappear_on_handoff() {
+        assert_eq!(room_capacity(4, 3), 4);
+        assert_eq!(room_capacity(4, 2), 4);
+        assert_eq!(room_capacity(0, 3), 3);
+        assert_eq!(room_capacity(0, 1), 2);
+        assert_eq!(room_capacity(u32::MAX, 2), crate::STEAM_MAX_PLAYERS as usize);
+    }
+
+    #[test]
+    fn host_can_cancel_unified_countdown_even_while_client_input_is_locked() {
+        for remaining in [2.0, 1.83, 0.0] {
+            assert!(countdown_locked(true, remaining, 0));
+            let cancelled = client_full_countdown(Some(remaining), false, true, 0.01);
+            assert_eq!(cancelled, None);
+            assert!(!countdown_locked(cancelled.is_some(), cancelled.unwrap_or_default(), 0));
+            assert_eq!(client_full_countdown(cancelled, true, true, 0.0), Some(crate::STEAM_READY_COUNTDOWN_SECS));
+        }
+    }
+
+    #[test]
+    fn lock_still_applies_while_ready_or_manual_and_legacy_can_finish() {
+        assert_eq!(client_full_countdown(Some(1.5), true, true, 1.0), Some(1.25));
+        assert_eq!(client_full_countdown(Some(0.0), true, true, 0.1), Some(0.0));
+        assert!(countdown_locked(false, 0.0, 1700));
+        assert!(!countdown_locked(false, 0.0, 0));
+        assert_eq!(client_full_countdown(Some(0.125), false, false, 0.25), Some(0.0));
+        assert_eq!(client_full_countdown(Some(3.0), false, false, 0.1), None);
+    }
 
     #[test]
     fn countdown_lock_prevents_editing_and_publishing_even_for_the_host() {

@@ -174,4 +174,9 @@ pub fn version() -> &'static str {
 // v116 clears queued orders only when a direct cast is accepted.
 // v117 refunds 14 gold for Blood Sword II to prevent resale profit.
 // v118 ends a tied match on its last scheduled round.
+#[cfg(not(feature = "unified-ffa"))]
 pub const PROTOCOL_VERSION: u32 = 118;
+// v119 uses frame zero and one shop/battle timeline for Steam FFA.
+// Never join either legacy v118 or the private v10119 playtest.
+#[cfg(feature = "unified-ffa")]
+pub const PROTOCOL_VERSION: u32 = 119;

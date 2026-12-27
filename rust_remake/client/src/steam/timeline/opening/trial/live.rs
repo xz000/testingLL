@@ -16,6 +16,8 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
+mod absent;
+mod lobby_events;
 mod loss;
 use loss::Wire;
 
@@ -33,6 +35,7 @@ struct Run {
     // Identify the returning machine by SteamID, including a former host.
     returning: Option<(u64, Phase)>,
     transfers: Vec<(u64, TransferAt)>,
+    absent: Option<absent::Scenario>,
     applied: u64,
 }
 
@@ -137,7 +140,7 @@ fn room(run: &mut Run, players: &[u64], me: u64, id: &str) -> (SteamTransport, u
     auth(run, &s.transport);
     let host = players[0] == me;
     if host {
-        s.start_host_create(3, 8000).unwrap();
+        s.start_host_create(players.len() as u32, 8000).unwrap();
     } else {
         while !Path::new("join").exists() {
             run.pump(&s.transport);
@@ -236,6 +239,7 @@ impl Side<Wire> {
 
     fn open(&mut self, run: &mut Run, record: &Opening, me: u64, buf: &mut [u8]) -> Started {
         let mut countdown = HostCountdown::default();
+        let rules = record.rules.to_meta_string();
         let mut next = Instant::now();
         loop {
             run.pump(self.transport());
@@ -249,7 +253,7 @@ impl Side<Wire> {
             );
             match self {
                 Self::Host(h) => {
-                    h.poll(buf);
+                    h.poll_ready_room(buf, &rules);
                     if let Some((seq, frame)) = countdown.tick(h, record, true, false, crate::TICK)
                     {
                         return Started::apply(record.lobby, record.players[0], me, seq, &frame)
@@ -262,8 +266,7 @@ impl Side<Wire> {
                     {
                         return started;
                     }
-                    c.send_room_state(true, false, &Action::Idle.encode())
-                        .unwrap();
+                    c.send_room_ready(true, Some(&rules)).unwrap();
                 }
             }
         }
@@ -286,6 +289,8 @@ impl Side<Wire> {
         let mut steps = 0;
         let mut extra_frames = 0u64;
         let mut max_pending = 0;
+        let mut resumed = false;
+        let mut returned = [false; 2];
         while t.next_seq < limit && t.phase() != Phase::Finished {
             // The normal step consumes the clock tick. Only clients can use
             // the GUI's bounded extra steps, and only for queued real frames.
@@ -299,6 +304,16 @@ impl Side<Wire> {
                 steps = 0;
             }
             let seq = t.next_seq;
+            if let Some(scenario) = run.absent {
+                if !resumed && checks.settled == 1 && scenario.due(me, t.phase()) {
+                    self = scenario.change(self, run, &mut t, &opening, buf);
+                    checks.missed_cutoff = me == scenario.away;
+                    resumed = true;
+                    steps = 0;
+                    next = Instant::now() + TICK;
+                    continue;
+                }
+            }
             if let Self::Client(c) = &mut self {
                 if checks.settled == 1 && run.returning == Some((me, t.phase())) {
                     // Real Leave/Resync traffic. Keep the process and Steam Lobby
@@ -361,7 +376,7 @@ impl Side<Wire> {
                 for action in samples(
                     started.slot,
                     &t,
-                    run.returning.is_some() || !run.transfers.is_empty(),
+                    run.returning.is_some() || !run.transfers.is_empty() || run.absent.is_some(),
                 ) {
                     let bytes = action.encode();
                     if matches!(action, Action::Shop { .. }) {
@@ -379,6 +394,9 @@ impl Side<Wire> {
             let (entries, rejected) = match &mut self {
                 Self::Host(h) => {
                     t.poll_host(h, &opening, buf).unwrap();
+                    if let Some(scenario) = run.absent.filter(|_| resumed) {
+                        scenario.observe_returns(h, run, seq, &mut returned);
+                    }
                     if let Some((id, _)) = run.returning {
                         let present = h.online_ids(me).contains(&id);
                         if present != online {
@@ -479,6 +497,12 @@ impl Side<Wire> {
         }
         run.trace.sync_all().unwrap();
         assert_eq!(transfers_done, run.transfers.len());
+        if let Some(scenario) = run.absent {
+            assert!(resumed);
+            if me == scenario.successor {
+                assert_eq!(returned, [true; 2]);
+            }
+        }
         assert!(first_new.is_none());
         run.log("catchup_frames", extra_frames);
         run.log("max_pending", max_pending);
@@ -517,7 +541,7 @@ impl Side<Wire> {
 }
 
 #[test]
-#[ignore = "explicit three-PC Steam run only, tools/steam-phase1.ps1 -UnifiedShop"]
+#[ignore = "explicit Steam run only, tools/steam-phase1.ps1 -UnifiedShop"]
 fn steam_trio() {
     let id = env::var("LL_UNIFIED_RUN").expect("missing controller");
     assert!(
@@ -530,9 +554,17 @@ fn steam_trio() {
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
+    let scenario = env::var("LL_FAULT").unwrap();
+    if scenario == "lobby-events" {
+        return lobby_events::start(&id, &node, &players);
+    }
     assert_eq!(players.len(), 3);
     let me = players[index];
-    let scenario = env::var("LL_FAULT").unwrap();
+    let absent = (scenario == "rejoin-after-loss").then(|| absent::Scenario {
+        original: players[0],
+        successor: players[1],
+        away: players[2],
+    });
     let loss = match scenario.as_str() {
         "loss-cutoff" => Some(loss::Fault::Cutoff),
         "loss-successor" => Some(loss::Fault::AfterTransfer),
@@ -551,7 +583,8 @@ fn steam_trio() {
     let loss_roles = [departing, behind, players[2]];
     // Pick physical machines before sorting by SteamID. Slots stay fixed for the match.
     let (returning, transfers) = match scenario.as_str() {
-        "none" | "loss-cutoff" | "loss-successor" | "loss-auto" | "loss-settlement" | "loss-final" => (None, vec![]),
+        "none" | "rejoin-after-loss" | "loss-cutoff" | "loss-successor" | "loss-auto"
+        | "loss-settlement" | "loss-final" => (None, vec![]),
         "leave-c-shop2" => (
             Some((players[2], Phase::Shopping { round: 2, left: 45 })),
             vec![],
@@ -574,6 +607,11 @@ fn steam_trio() {
     let limit = Duration::from_secs(env::var("LL_SECONDS").unwrap().parse().unwrap());
     let frames: u64 = env::var("LL_FRAME_LIMIT").unwrap().parse().unwrap();
     assert!(matches!(frames, BASELINE | MATCH_LIMIT));
+    if let Some(change) = absent {
+        assert_eq!(frames, MATCH_LIMIT);
+        assert_eq!(players[1], change.away, "C must sell and return in slot 1");
+        assert_eq!(env::var("LL_SCHEDULED_ROUNDS").as_deref(), Ok("2"));
+    }
     assert!(frames == MATCH_LIMIT || (returning.is_none() && transfers.is_empty()));
     let mut run = Run {
         start: Instant::now(),
@@ -582,6 +620,7 @@ fn steam_trio() {
         trace: File::create_new("frames.bin").unwrap(),
         returning,
         transfers,
+        absent,
         applied: 0,
     };
     run.log("run", &id);

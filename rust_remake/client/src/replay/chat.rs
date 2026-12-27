@@ -4,6 +4,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CBCHAT01";
+// V2 positions count local playback records. A handoff may rewind the game
+// sequence and even the round, but cannot rewind this position.
+const UNIFIED: &[u8; 8] = b"CBCHAT02";
 const MESSAGE: u8 = 1;
 const END: u8 = 0;
 const MAX_TEXT_CHARS: usize = 160;
@@ -26,6 +29,11 @@ pub(crate) struct ChatCapture {
 }
 
 impl ChatCapture {
+    /// Called only after the game recorder has opened successfully.
+    pub fn start(enabled: bool, notice_published: bool) -> Option<Self> {
+        (enabled && notice_published).then(Self::default)
+    }
+
     pub fn push(&mut self, message: RecordedMessage) {
         if self.messages.len() == MAX_CAPTURED_MESSAGES || !valid_text(&message.text) {
             self.omitted = self.omitted.saturating_add(1);
@@ -40,7 +48,7 @@ impl ChatCapture {
         }
         let destination = replay.with_extension("cbchat");
         let temporary = replay.with_extension("cbchat.tmp");
-        let identity = replay_fingerprint(replay)?;
+        let (identity, version) = replay_fingerprint(replay)?;
         if destination.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -53,7 +61,7 @@ impl ChatCapture {
             .open(&temporary)?;
         let result = (|| {
             let mut out = BufWriter::new(file);
-            self.write(&mut out, identity)?;
+            self.write(&mut out, identity, version)?;
             out.flush()?;
             out.get_ref().sync_all()?;
             drop(out);
@@ -65,8 +73,8 @@ impl ChatCapture {
         result.map(|()| (self.messages.len(), self.omitted))
     }
 
-    fn write(&self, out: &mut impl Write, replay_id: u64) -> io::Result<()> {
-        out.write_all(MAGIC)?;
+    fn write(&self, out: &mut impl Write, replay_id: u64, version: &[u8; 8]) -> io::Result<()> {
+        out.write_all(version)?;
         out.write_all(&replay_id.to_be_bytes())?;
         for message in &self.messages {
             out.write_all(&[MESSAGE])?;
@@ -89,24 +97,27 @@ fn valid_text(body: &str) -> bool {
         && !body.chars().any(char::is_control)
 }
 
-fn replay_fingerprint(replay_path: &Path) -> io::Result<u64> {
+fn replay_fingerprint(replay_path: &Path) -> io::Result<(u64, &'static [u8; 8])> {
     let mut replay = BufReader::new(File::open(replay_path)?);
     let magic = read_array::<8>(&mut replay)?;
-    if &magic != REPLAY_MAGIC {
-        return Err(invalid("invalid replay header"));
-    }
-    fingerprint(magic.as_slice().chain(replay))
+    let version = match &magic {
+        REPLAY_MAGIC => MAGIC,
+        #[cfg(feature = "unified-ffa")]
+        super::UNIFIED_MAGIC => UNIFIED,
+        _ => return Err(invalid("invalid replay header")),
+    };
+    Ok((fingerprint(magic.as_slice().chain(replay))?, version))
 }
 
 pub(crate) fn verify_chat_file(replay_path: &Path) -> io::Result<String> {
-    let replay_id = replay_fingerprint(replay_path)?;
+    let (replay_id, version) = replay_fingerprint(replay_path)?;
     let chat_path = replay_path.with_extension("cbchat");
-    let count = verify(&mut BufReader::new(File::open(chat_path)?), replay_id)?;
+    let count = verify_version(&mut BufReader::new(File::open(chat_path)?), replay_id, version)?;
     Ok(format!("PASS chat matched replay, {count} message(s)"))
 }
 
-fn verify(input: &mut impl Read, replay_id: u64) -> io::Result<u64> {
-    if &read_array::<8>(input)? != MAGIC {
+fn verify_version(input: &mut impl Read, replay_id: u64, version: &[u8; 8]) -> io::Result<u64> {
+    if &read_array::<8>(input)? != version {
         return Err(invalid("unsupported replay chat format"));
     }
     if read_number(input)? != replay_id {
@@ -131,7 +142,7 @@ fn verify(input: &mut impl Read, replay_id: u64) -> io::Result<u64> {
                 let size = usize::from(u16::from_be_bytes(read_array(input)?));
                 if phase > 3
                     || last_round_frame.is_some_and(|(last_round, last_frame)| {
-                        round < last_round || frame < last_frame
+                        (version == MAGIC && round < last_round) || frame < last_frame
                     })
                 {
                     return Err(invalid("invalid replay chat position"));
@@ -158,6 +169,10 @@ fn verify(input: &mut impl Read, replay_id: u64) -> io::Result<u64> {
 mod tests {
     use super::*;
 
+    fn verify(input: &mut impl Read, replay_id: u64) -> io::Result<u64> {
+        verify_version(input, replay_id, MAGIC)
+    }
+
     fn message(bytes: &mut Vec<u8>, frame: u64, phase_ms: u64, text: &[u8]) {
         bytes.push(MESSAGE);
         bytes.extend_from_slice(&1u32.to_be_bytes());
@@ -179,6 +194,14 @@ mod tests {
     }
 
     #[test]
+    fn chat_requires_host_opt_in_and_published_notice_only() {
+        assert!(ChatCapture::start(false, false).is_none());
+        assert!(ChatCapture::start(false, true).is_none());
+        assert!(ChatCapture::start(true, false).is_none());
+        assert!(ChatCapture::start(true, true).is_some());
+    }
+
+    #[test]
     fn verifies_multiple_shop_messages_on_the_same_frame() {
         assert_eq!(verify(&mut fixture(60, b"OK").as_slice(), 7).unwrap(), 2);
     }
@@ -197,7 +220,7 @@ mod tests {
             });
         }
         let mut bytes = Vec::new();
-        capture.write(&mut bytes, 7).unwrap();
+        capture.write(&mut bytes, 7, MAGIC).unwrap();
         assert_eq!(
             verify(&mut bytes.as_slice(), 7).unwrap(),
             MAX_CAPTURED_MESSAGES as u64

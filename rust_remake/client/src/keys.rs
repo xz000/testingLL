@@ -390,6 +390,25 @@ mod source_scan_tests {
         assert!(body.contains("ROOM_NOTE_KEY"), "publish_room_cfg 应发布备注");
     }
 
+    // The frozen shop already has a Fighting world. Camera and combat stay gated.
+    #[test]
+    fn shop_cutoff_keeps_camera_gated_and_chat_independent() {
+        let transition = fn_body("fn shop_transition_active(");
+        assert!(transition.contains("self.unified_transition_seconds().is_some()"));
+        let combat = fn_body("fn combat_ui_active(");
+        assert!(combat.contains("!self.shop_transition_active()"));
+        let route = fn_body("fn route_match_input(");
+        assert!(route.contains("self.match_chat_update(ctx)"));
+        assert!(fn_body("fn mute_just(").contains("self.lobby_chat.claims_binding("));
+        assert!(fn_body("fn key_down_event(").contains("self.lobby_chat.note_shortcut("));
+        assert!(fn_body("fn update(&mut self, ctx: &mut Context)").contains("if q && gameplay_input"));
+        let wheel = fn_body("fn mouse_wheel_event(");
+        assert!(wheel.contains("self.text_focus() == Some(TextField::Chat)"));
+        for name in ["fn update_camera(", "fn mouse_wheel_event(", "fn update_presentation("] {
+            assert!(fn_body(name).contains("self.combat_ui_active()"), "{name}");
+        }
+    }
+
     /// 取消确认框、关闭菜单和结束聊天后，同一帧仍由界面消费。
     #[test]
     fn match_overlays_consume_input_before_gameplay() {
@@ -402,7 +421,18 @@ mod source_scan_tests {
         assert!(route.contains("self.steam_pause_try_open(ctx); if self.pause_confirm { return MatchInput::Overlay;"));
 
         let update = fn_body("fn update(&mut self, ctx: &mut Context)").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(update.contains("if gameplay_input && !paused { self.poll_learning(ctx);"));
+        assert!(update.contains("if gameplay_input && !paused { self.poll_shop_ui(ctx);"));
+        let shop = fn_body("fn poll_shop_ui(");
+        for poll in ["poll_learning", "poll_growth_buy", "poll_shop", "learn_dispatch_click"] {
+            assert!(shop.contains(&format!("self.{poll}(ctx);")), "missing shared shop input {poll}");
+            assert!(!update.contains(&format!("self.{poll}(ctx);")), "shop input bypasses overlay guard");
+        }
+        #[cfg(feature = "unified-ffa")]
+        {
+            assert!(update.contains("self.unified_update(ctx, dt, gameplay_input);"));
+            let gui = include_str!("steam/timeline/opening/gui.rs").split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(gui.contains("if gameplay && !self.steam_paused_now() { match phase { Phase::Shopping { .. } => self.poll_shop_ui(ctx), Phase::Battle => self.poll_input(ctx),"));
+        }
         assert!(update.contains("if gameplay_input && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle)"));
         assert!(!update.contains("self.steam_pause_try_open(ctx)"), "shop must not reopen the dialog on its cancel key");
     }

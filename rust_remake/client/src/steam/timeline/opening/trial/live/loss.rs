@@ -36,6 +36,11 @@ pub(super) struct Wire {
 }
 
 impl Wire {
+    pub(super) fn into_inner(self) -> SteamTransport {
+        assert!(self.withhold.is_none());
+        self.inner
+    }
+
     pub(super) fn new(inner: SteamTransport, withhold: Option<(u64, Fault)>) -> Self {
         Self {
             inner,

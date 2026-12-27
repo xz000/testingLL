@@ -17,6 +17,8 @@ mod chat;
 pub(crate) use chat::{verify_chat_file, ChatCapture, RecordedMessage};
 
 const MAGIC: &[u8; 8] = b"CBRPLY01";
+#[cfg(feature = "unified-ffa")]
+pub(crate) const UNIFIED_MAGIC: &[u8; 8] = b"CBRPLY02";
 const SHOP: u8 = 1;
 const FRAME: u8 = 2;
 const END: u8 = 3;
@@ -25,7 +27,6 @@ const CHECK_EVERY: u64 = 60;
 static CAPTURE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static CHAT_CAPTURE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(crate) const CHAT_CAPTURE_LOBBY_KEY: &str = "cb_chat_capture";
-pub(crate) const CHAT_CAPTURE_SEEN_KEY: &str = "cb_chat_capture_seen";
 
 pub(crate) fn set_chat_capture_enabled(enabled: bool) {
     let _ = CHAT_CAPTURE_ENABLED.set(enabled);
@@ -54,7 +55,7 @@ pub(crate) fn meta_hash(meta: &MatchState) -> u64 {
     state_hash_bytes(&normalized.to_bytes())
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
@@ -76,7 +77,7 @@ fn fingerprint(mut input: impl Read) -> io::Result<u64> {
     }
 }
 
-fn write_blob(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_blob(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_BLOB {
         return Err(invalid("replay record exceeds size limit"));
     }
@@ -84,17 +85,17 @@ fn write_blob(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(bytes)
 }
 
-fn read_array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+pub(crate) fn read_array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn read_number(input: &mut impl Read) -> io::Result<u64> {
+pub(crate) fn read_number(input: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_be_bytes(read_array(input)?))
 }
 
-fn read_blob(input: &mut impl Read) -> io::Result<Vec<u8>> {
+pub(crate) fn read_blob(input: &mut impl Read) -> io::Result<Vec<u8>> {
     let length = u32::from_be_bytes(read_array(input)?) as usize;
     if length > MAX_BLOB {
         return Err(invalid("replay record exceeds size limit"));
@@ -236,7 +237,16 @@ fn check_checkpoint(
 }
 
 pub(crate) fn verify_file(path: &Path) -> io::Result<String> {
-    verify(&mut BufReader::new(File::open(path)?), build_fingerprint()?)
+    let mut input = BufReader::new(File::open(path)?);
+    let build = build_fingerprint()?;
+    #[cfg(feature = "unified-ffa")]
+    {
+        use std::io::BufRead;
+        if input.fill_buf()?.starts_with(UNIFIED_MAGIC) {
+            return crate::steam::timeline::gui::recording::verify(&mut input, build);
+        }
+    }
+    verify(&mut input, build)
 }
 
 #[cfg(test)]

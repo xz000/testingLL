@@ -27,6 +27,9 @@ use ggez::mint::Point2;
 use ggez::{Context, GameResult};
 
 mod netlink;
+mod shop_input;
+use shop_input::{Offers, ShopOrder};
+use game_core::shop::ShopCommand;
 #[cfg(feature = "bot-lab")]
 mod bot_lab;
 
@@ -279,14 +282,16 @@ const STEAM_COUNTDOWN_LOCK_SECS: f32 = 2.0;
 /// Steam 建房：玩家人数上限允许的最大值（steamworks 支持到 250，这里给竞技场设实际可玩的上限）。
 #[cfg(feature = "steam")]
 const STEAM_MAX_PLAYERS: u8 = 64;
-/// Steam 建房：创建大厅时等待回调的最大拍数（每拍 ≈50ms 内 pump 一次 Steam 回调）。
-/// 500 拍 ≈ 25s，给慢网络/Steam 后端留足时间（此前 200 拍 ≈ 10s 偶发超时）。
+/// SteamSession 的时间预算单位是 1/60 秒，按单调时钟结算，与渲染速度无关。
 #[cfg(feature = "steam")]
-const STEAM_LOBBY_CREATE_BEATS: u32 = 500;
-/// Steam 加入大厅（按 id / 搜索加入）：**单次尝试**等待回调的最大拍数。
-/// 300 拍 ≈ 5s（join_lobby 偶尔 >4s 才回调，旧的 240 拍 ≈4s 会误报超时）。
+const STEAM_LOBBY_CREATE_BEATS: u32 = 25 * 60;
+/// RequestLobbyList 的平台超时为 20 秒。
 #[cfg(feature = "steam")]
-const STEAM_LOBBY_JOIN_BEATS: u32 = 300;
+const STEAM_LOBBY_LIST_BEATS: u32 = 20 * 60;
+#[cfg(feature = "steam")]
+const STEAM_LOBBY_JOIN_BEATS: u32 = 5 * 60;
+#[cfg(feature = "steam")]
+const STEAM_LOBBY_FIND_BEATS: u32 = STEAM_LOBBY_LIST_BEATS + STEAM_LOBBY_JOIN_BEATS;
 /// Steam 按 id 加入：单次超时后的最大尝试次数（含首次）。超时会自动重试，不等同于明确拒绝。
 #[cfg(feature = "steam")]
 const STEAM_LOBBY_JOIN_ATTEMPTS: u32 = 3;
@@ -630,16 +635,6 @@ fn authored_match_cfg(
 /// Steam 对大厅搜索接口有限速（Steam 官方建议每秒至多一次）；频繁触发会拿到空/陈旧结果（今实测 `1->0->1` 漂忽）。
 #[cfg(feature = "steam")]
 const LOBBY_REFRESH_COOLDOWN_SECS: f64 = 4.0;
-/// Steam 房间（client）：连续这么多帧收不到 host 的 `RosterReady` 广播，即判定 host 已离开（自动退出房间回主菜单）。约 4 秒。
-#[cfg(feature = "steam")]
-const STEAM_LOBBY_SILENT_TIMEOUT_TICKS: u32 = 240;
-/// A：房主沉默后，等待「Steam 移除断线房主并自动移交 owner」的上限（约 120s）。
-/// Step 0 实测 Steam 约 ~20–94s（波动）才移交；120s 更是保险余量。超时才提示回菜单（保留会话）。
-#[cfg(feature = "steam")]
-const STEAM_LOBBY_HOST_TRANSFER_TIMEOUT_TICKS: u32 = 7200;
-/// Steam 房间（client）：从未收到过 host 广播时的“加入宽限”上限（约 30s）——大 P2P 建立期间不误判“host 已离开”。
-#[cfg(feature = "steam")]
-const STEAM_LOBBY_NEVER_HEARD_TIMEOUT_TICKS: u32 = 1800;
 /// Rich Presence：相同内容的最小重写间隔（秒）。内容变化时立即写，否则节流（Steam 对频繁 set 有限速）。
 #[cfg(feature = "steam")]
 const STEAM_PRESENCE_INTERVAL_SECS: f64 = 3.0;
@@ -1479,6 +1474,12 @@ struct Game {
     /// Steam 联机：host 端帧同步（feature=steam）。
     #[cfg(feature = "steam")]
     steam_host_ls: Option<net::lockstep::HostLockstep<net_steam::SteamTransport>>,
+    #[cfg(feature = "unified-ffa")]
+    unified_gate: steam::timeline::gui::Gate,
+    #[cfg(feature = "unified-ffa")]
+    unified: Option<steam::timeline::gui::Running>,
+    #[cfg(feature = "unified-ffa")]
+    unified_away: Option<steam::timeline::gui::Away>,
     /// Steam 联机：client 端帧同步（feature=steam）。
     #[cfg(feature = "steam")]
     steam_cli_ls: Option<net::lockstep::ClientLockstep<net_steam::SteamTransport>>,
@@ -1548,9 +1549,6 @@ struct Game {
     /// Steam：本机最近一次上报给 host 的就绪值（用于节流打印发送结果/变更）。
     #[cfg(feature = "steam")]
     steam_last_sent_ready: Option<bool>,
-    /// Steam：房间阶段等待满员/就绪的累计帧数（用于节流打印诊断，避免每帧刷屏）。
-    #[cfg(feature = "steam")]
-    steam_lobby_wait_ticks: u32,
     /// Steam（host）：房间阶段是否已经历过「全员就绪」状态（用于倒计时只在真正全员就绪后才开始，避免边界"秒进/永不进"）。
     #[cfg(feature = "steam")]
     steam_was_all_ready: bool,
@@ -1581,29 +1579,19 @@ struct Game {
     /// Steam：房间列表滚动偏移（列表超过可见行数时使用）。
     #[cfg(feature = "steam")]
     steam_list_scroll: usize,
-    /// Steam：是否为房间列表拉取过一次（true=已在加载/已加载，避免反复 request_lobby_list）。
-    #[cfg(feature = "steam")]
-    steam_list_requested: bool,
     /// Steam：房间列表上次刷新的时间戳（秒，用于刷新节流，避免 Steam 搜索限速）。
     #[cfg(feature = "steam")]
     steam_list_last_refresh: f64,
-    /// Steam：房间列表是否正在搜索中（`true`=已发起搜索、结果未回；用于区分「搜索中」与「真无房间」）。
     #[cfg(feature = "steam")]
-    steam_list_searching: bool,
+    steam_search: steam::RoomSearch,
     /// Steam：大厅操作失败提示（加入失败/房间已满等），返回菜单后用红字展示，避免只 eprintln 用户看不到。
     #[cfg(feature = "steam")]
     steam_lobby_error: Option<String>,
-    /// Steam：房主提前离开后的提示覆盖层（`true`=显示「房主已离开」，等待用户按 Q 返回，不再静默 reset）。
     #[cfg(feature = "steam")]
-    steam_host_left_overlay: bool,
-    /// A：大厅等待「Steam 移除断线房主并移交 owner」的帧计数（上限 ~60s）。
-    #[cfg_attr(not(feature = "steam"), allow(dead_code))]
-    steam_host_wait_ticks: u32,
-    /// 大厅孤岛检测：节流计数 + 连续命中次数（自认在大厅但 Steam 成员表已无自己 → 回主菜单）。
-    #[cfg_attr(not(feature = "steam"), allow(dead_code))]
-    steam_lobby_orphan_check: u32,
-    #[cfg_attr(not(feature = "steam"), allow(dead_code))]
-    steam_lobby_orphan_strikes: u32,
+    steam_room_clock: steam::room_time::RoomClock,
+    // Legacy configuration / battle diagnostics only, never a deadline.
+    #[cfg(feature = "steam")]
+    steam_lobby_wait_ticks: u32,
     /// Steam：整个大厅流程持有的一次性 Steam 会话（进入大厅时 init 一次，建房/加入消费之；避免重复 init 单实例 steamworks）。
     #[cfg(feature = "steam")]
     steam_sess: Option<net_steam::session::SteamSession>,
@@ -1628,18 +1616,6 @@ struct Game {
     /// Steam：当前房间是否已锁定（他人不能再加入；host 用 set_lobby_joinable 控制，本端记录状态）。
     #[cfg(feature = "steam")]
     steam_room_locked: bool,
-    /// Steam：host 房间阶段刷新成员名单（roster）的节流计数器（client 加入后 host 才能看到并显示新成员）。
-    #[cfg(feature = "steam")]
-    steam_roster_refresh_ticks: u32,
-    /// Steam：client 连续收不到 host 广播（RosterReady 心跳）的帧数；超过 `STEAM_LOBBY_SILENT_TIMEOUT_TICKS` 判定 host 已离开。
-    #[cfg(feature = "steam")]
-    steam_lobby_silent_ticks: u32,
-    /// 是否已收到过 host 的 `RosterReady`（心跳）：未收到过时不以“沉默”判 host 离开，而走较长宽限。
-    #[cfg_attr(not(feature = "steam"), allow(dead_code))]
-    steam_lobby_heard_host: bool,
-    /// 进入大厅后的帧数（用于“从未听到 host”的宽限计时）。
-    #[cfg_attr(not(feature = "steam"), allow(dead_code))]
-    steam_lobby_join_ticks: u32,
     /// Steam：host 上次刷新 roster 看到的成员数（用于检测“有玩家离开”并提示 host，避免误以为卡住）。
     #[cfg(feature = "steam")]
     steam_last_roster_len: usize,
@@ -1770,15 +1746,8 @@ struct Game {
     /// H2：归队提示的附加说明（如“上一局版本不同，无法连回”）；无则 None。
     #[cfg(feature = "steam")]
     steam_rejoin_note: Option<String>,
-    /// H4：归队探活——正在探测的大厅 id（None=未进行中）。
     #[cfg(feature = "steam")]
-    steam_rejoin_probe: Option<u64>,
-    /// H4：探活已等帧数（超时保护）。
-    #[cfg(feature = "steam")]
-    steam_rejoin_probe_ticks: u32,
-    /// H4：下次可探活的帧号（节流 ~10s；用 `frame`，因为它在大菜单也递增）。
-    #[cfg(feature = "steam")]
-    steam_rejoin_next_probe: u64,
+    steam_rejoin_probe: steam::room_time::RejoinProbe,
     /// R5c：玩家确认归队时暂存的目标（进房成功后据此走归队而非新开局）。
     #[cfg(feature = "steam")]
     steam_rejoin_target: Option<rejoin::RejoinSession>,
@@ -2030,7 +1999,7 @@ impl Game {
                     .map_err(ggez::GameError::from)?;
                 match lobby_id {
                     Some(id) => sess.start_join_by_id(id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS),
-                    None => sess.start_find_and_join(240),
+                    None => sess.start_find_and_join(STEAM_LOBBY_FIND_BEATS),
                 }
                 .map_err(ggez::GameError::from)?;
                 steam_sess = Some(sess);
@@ -2285,8 +2254,6 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_countdown: 0.0,
             #[cfg(feature = "steam")]
-            steam_lobby_wait_ticks: 0,
-            #[cfg(feature = "steam")]
             steam_last_sent_ready: None,
             #[cfg(feature = "steam")]
             steam_in_lobby: false,
@@ -2321,18 +2288,15 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_list_scroll: 0,
             #[cfg(feature = "steam")]
-            steam_list_requested: false,
-            #[cfg(feature = "steam")]
             steam_list_last_refresh: -999.0,
             #[cfg(feature = "steam")]
-            steam_list_searching: false,
+            steam_search: steam::RoomSearch::Idle,
             #[cfg(feature = "steam")]
             steam_lobby_error: None,
             #[cfg(feature = "steam")]
-            steam_host_left_overlay: false,
-            steam_host_wait_ticks: 0,
-            steam_lobby_orphan_check: 0,
-            steam_lobby_orphan_strikes: 0,
+            steam_room_clock: Default::default(),
+            #[cfg(feature = "steam")]
+            steam_lobby_wait_ticks: 0,
             #[cfg(feature = "steam")]
             steam_sess,
             #[cfg(feature = "steam")]
@@ -2349,12 +2313,6 @@ impl Game {
             lobby_chat: Default::default(),
             #[cfg(feature = "steam")]
             steam_room_locked: false,
-            #[cfg(feature = "steam")]
-            steam_roster_refresh_ticks: 0,
-            #[cfg(feature = "steam")]
-            steam_lobby_silent_ticks: 0,
-            steam_lobby_heard_host: false,
-            steam_lobby_join_ticks: 0,
             #[cfg(feature = "steam")]
             steam_last_roster_len: 0,
             #[cfg(feature = "steam")]
@@ -2382,11 +2340,7 @@ impl Game {
             #[cfg(feature = "steam")]
             steam_rejoin_note: rejoin_note,
             #[cfg(feature = "steam")]
-            steam_rejoin_probe: None,
-            #[cfg(feature = "steam")]
-            steam_rejoin_probe_ticks: 0,
-            #[cfg(feature = "steam")]
-            steam_rejoin_next_probe: 0,
+            steam_rejoin_probe: Default::default(),
             #[cfg(feature = "steam")]
             steam_rejoin_target: None,
             #[cfg(feature = "steam")]
@@ -2405,6 +2359,12 @@ impl Game {
             steam_session_tried: false,
             #[cfg(feature = "steam")]
             steam_cfg_wait_since: 0.0,
+            #[cfg(feature = "unified-ffa")]
+            unified_gate: Default::default(),
+            #[cfg(feature = "unified-ffa")]
+            unified: None,
+            #[cfg(feature = "unified-ffa")]
+            unified_away: None,
             #[cfg(feature = "steam")]
             steam_cfg_pause_time: ShopPauseTime::default(),
             #[cfg(feature = "steam")]
@@ -2525,9 +2485,11 @@ impl Game {
         if self.escape_menu || self.editing_text() {
             self.pan_drag = None;
             self.wheel = 0.0;
-        // 学习/整场配置阶段：相机锁定在场地中心（方向键此时用于商店滚动，不能平移）。
-        } else if self.pre_game_config {
-            self.cam = Point2 { x: 0.0, y: 0.0 };
+        // 首购居中。局间商店与过渡保留原视角，数字键、方向键和滚轮只交给商店。
+        } else if !self.combat_ui_active() {
+            if self.pre_game_config {
+                self.cam = Point2 { x: 0.0, y: 0.0 };
+            }
             self.pan_drag = None;
             self.wheel = 0.0;
         } else {
@@ -2691,103 +2653,23 @@ impl Game {
             || ctx.keyboard.is_logical_key_pressed(&Key::Character(s.to_uppercase().into()))
     }
 
-    /// 升级当前选中键绑定的技能（与 `=` 键等价）：计算乔丹上限后 `upgrade_skill`。
-    /// 抽成方法以便 `=` 键与 `LearnAction::Upgrade` 点击共用，避免两套逻辑分叉。
-    fn upgrade_selected_skill(&mut self) {
-        let me = self.self_index();
-        let Some(key) = self.learn_tree_key else { return };
-        let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) else {
-            return;
-        };
-        let Some(skill) = profile.bound_skill(key) else { return };
-        // 098c：F 槽（S001/S020/S021）是原生/角色技能，不可商店升级。
-        if !key.tree().is_purchasable() {
-            return;
-        }
-        // 升级上限 = 098c 基础档数 + 技能上限突破（乔丹原生购买项）；upgrade_skill 内部亦校验。
-        let lv = profile.skill_level(skill);
-        let cap = game_core::skill::DefTable::max_level(skill) + profile.cap_bonus_for_skill(skill);
-        if lv >= cap {
-            return;
-        }
-        // 098c：升级价 = 基础升级价 + 涨价档数 × glvl（买第 3/4/5 个法术各触发一次 `Jf`）。
-        let cost = profile.upgrade_cost_escalated(skill);
-        let ok = profile.upgrade_skill(skill, cost);
-        if ok {
-            // 098c：学习/升级完成播 `ResearchComplete`（仅本机；见 `AUDIO_PLAN.md` §1.4）。
-            self.audio.play(audio::AudioCue::AnnResearch);
+    fn selected_shop_skill(&self) -> Option<SkillId> {
+        self.learn_tree_key?.tree().skills_in_tree().get(self.learn_skill_index?).copied()
+    }
+
+    /// 学习期的鼠标点击采用上一次绘制时记录的操作。
+    fn poll_shop_ui(&mut self, ctx: &Context) {
+        self.poll_learning(ctx);
+        self.poll_growth_buy(ctx);
+        self.poll_shop(ctx);
+        if ctx.mouse.button_just_pressed(ggez::input::mouse::MouseButton::Left) {
+            self.learn_dispatch_click(ctx);
         }
     }
 
-    /// 购买/升级当前选中的技能（详情面板按钮与 `=` 键共用）：
-    /// 未购买 → 花钱购买（置 1 级）；已购买 → 升级一级。即"第一次升级就是购买"。
-    fn buy_or_upgrade_selected(&mut self) {
-        let me = self.self_index();
-        let Some(key) = self.learn_tree_key else { return };
-        let Some(i) = self.learn_skill_index else { return };
-        let Some(&skill) = key.tree().skills_in_tree().get(i) else {
-            return;
-        };
-        // 098c：F 槽不可购买/升级。
-        if !key.tree().is_purchasable() {
-            return;
-        }
-        // 先只读判断该技能是否已购买（借用随即结束，避免与后续 &mut 借用冲突）
-        let owned = self
-            .meta
-            .profiles
-            .iter()
-            .find(|pr| pr.player_id == me)
-            .and_then(|pr| pr.bound_skill(key))
-            == Some(skill);
-        if owned {
-            // 已满级且该槽尚未用乔丹之石突破 → 走突破（首次扣 5 金、之后各槽免费）；
-            // 否则升到下一级（上限/金币由 upgrade_skill 判断）。
-            // 注：此处是键盘 `=` / 回车 的入口，必须与详情页按钮行为一致（曾漏掉导致按键无反应）。
-            let break_done = self
-                .meta
-                .profiles
-                .iter_mut()
-                .find(|pr| pr.player_id == me)
-                .map(|profile| {
-                    let lv = profile.skill_level(skill);
-                    let cap = game_core::skill::DefTable::max_level(skill) + profile.cap_bonus_for_skill(skill);
-                    if lv >= cap && profile.break_cap_for(skill) {
-                        eprintln!("[learn] 乔丹之石：{skill:?} 所在槽上限 +2（金 {}）", profile.gold);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if break_done {
-                self.audio.play(audio::AudioCue::AnnResearch);
-                return;
-            }
-            self.upgrade_selected_skill();
-        } else {
-            // 未购买 → 购买（同树已锁或金币不足时内部失败，不扣金）
-            let ok = self
-                .meta
-                .profiles
-                .iter_mut()
-                .find(|pr| pr.player_id == me)
-                .map(|profile| profile.purchase_skill(key, skill))
-                .unwrap_or(false);
-            if ok {
-                self.audio.play(audio::AudioCue::AnnResearch);
-            }
-        }
-    }
-
-    /// 学习界面左键命中派发（U2/U3）：按 LearnAction 执行与键盘等价的操作。
-    ///
-    /// U3 补齐此前**只能键盘**的动作：商店大类 `Category`、成长属性 `Attribute`、
-    /// 购买/升级 `BuySelected`。
     fn learn_dispatch_click(&mut self, ctx: &Context) {
         let m = ui::mouse_design(ctx);
         let hits = self.learn_hitboxes.hits_at(m);
-        let me = self.self_index();
         for action in hits {
             match action {
                 LearnAction::Page(i) => {
@@ -2802,54 +2684,20 @@ impl Game {
                     // 点击技能名称 = 选中查看详情（不直接购买）：先看描述/二形态再决定买不买
                     self.learn_skill_index = Some(i);
                 }
-                LearnAction::Form(skill) => {
-                    if let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) {
-                        let idx = skill.as_u32() as usize;
-                        if let Some(f) = profile.forms.get_mut(idx) {
-                            *f = !*f;
-                            if let Some(wp) = self.world.players.get_mut(me as usize) {
-                                if let Some(wf) = wp.forms.get_mut(idx) {
-                                    *wf = *f;
-                                }
-                            }
-                        }
-                    }
-                }
+                LearnAction::Order(order) => self.submit_shop_order(order),
                 LearnAction::ShopSelect(id) => {
                     // 单击列表行只选中看详情（不直接买卖）；按 `=`/退格 或点详情按钮才执行。
                     self.learn_shop_sel = Some(id);
                 }
-                LearnAction::ShopBuy(id) => {
-                    self.shop_trade(id, ShopTrade::Buy);
-                }
-                LearnAction::ShopSell(id) => {
-                    // 详情区「卖出」按钮：设选中并执行卖出。
-                    self.shop_trade(id, ShopTrade::Sell);
-                }
-                LearnAction::GrowthConfirm => {
-                    self.growth_confirm();
-                }
                 LearnAction::Mastery(kind) => {
                     // 成长页：单击选中；按 `=` 才购买。
                     self.learn_growth_sel = Some(kind);
-                }
-                LearnAction::JordanBreak(skill) => {
-                    // 乔丹之石：突破该技能**所在槽**的上限 +2（098c `Hf`：一颗戒指 5G、用掉即消耗，可反复买）。
-                    let me = self.self_index();
-                    if let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) {
-                        if profile.break_cap_for(skill) {
-                            eprintln!("[learn] 乔丹之石：{skill:?} 所在槽上限 +2");
-                        }
-                    }
                 }
                 LearnAction::Category(cat) => {
                     self.shop_category = cat;
                     self.shop_scroll = 0;
                     // 清掉选中：换分类后原选中行可能已不在列表里，留着会让「确认」作用到看不见的行。
                     self.learn_shop_sel = None;
-                }
-                LearnAction::BuySelected => {
-                    self.buy_or_upgrade_selected();
                 }
             }
         }
@@ -2914,47 +2762,21 @@ impl Game {
             }
         }
 
-        // `=` 键：购买/升级当前选中的技能（第一次=购买，之后=升级）
-        // `=` 键 / 回车：购买/升级当前选中的技能（第一次=购买，之后=升级，满级=乔丹之石突破）。
-        // 三个页签（技能/商店/成长）的确认键必须一致——按钮文案写的是 `[= / 回车]`，
-        // 此前技能页只接了 `=`，回车无反应（与文案不符）。
+        // Both shortcuts use the same offers as the buttons. A form change
+        // targets a specific form, so a duplicate cannot toggle it back.
+        let Some(skill) = self.selected_shop_skill() else { return };
         if self.confirm_just(ctx) {
-            eprintln!("[learn] confirm (='/'Enter'), learn_tree_key={learn_key:?} idx={:?}", self.learn_skill_index);
-            self.buy_or_upgrade_selected();
+            if let Some(order) = Offers::for_player(&self.meta, me).and_then(|o| o.skill(skill)) {
+                self.submit_shop_order(order);
+            }
         }
-
-        // 形态切换（098c sC，B4/D13 #7）：默认 `B`（可在「按键设置」改）= 把「当前选中」技能切到另一形态。
-        // 跟随数字键选中的技能（learn_skill_index），不再只看已绑定技能——这样选中但未购买的技能也能切形态。
         if self.bind_just(ctx, local_settings::BindAction::FormSwitch) {
-            if let Some(key) = learn_key {
-                if let Some(i) = self.learn_skill_index {
-                    if let Some(&skill) = key.tree().skills_in_tree().get(i) {
-                        if game_core::skill::DefTable::has_alt(skill) {
-                            let idx = skill.as_u32() as usize;
-                            if let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) {
-                                if let Some(f) = profile.forms.get_mut(idx) {
-                                    *f = !*f;
-                                }
-                                let new_name = game_core::skill::DefTable::def_for(skill, profile.forms[idx]).name;
-                                eprintln!("[learn] 形态切换 -> {new_name}");
-                                if let Some(wp) = self.world.players.get_mut(me as usize) {
-                                    if let Some(f) = wp.forms.get_mut(idx) {
-                                        *f = profile.forms[idx];
-                                    }
-                                }
-                            }
-                        } else {
-                            eprintln!("[learn] {} 无第二形态", game_core::skill::DefTable::def(skill).name);
-                        }
-                    }
-                }
+            if let Some(order) = Offers::for_player(&self.meta, me).and_then(|o| o.form(skill)) {
+                self.submit_shop_order(order);
             }
         }
     }
 
-    /// 4.6b 成长点/属性购买输入：
-    /// - `Z`：用金币换 1 成长点。
-    /// - `H`=Hp、`J`=Speed、`K`=Armor、`L`=法抗、`;`=击退。（U/I 蓝量键已随无蓝量系统移除）
     fn poll_growth_buy(&mut self, ctx: &Context) {
         // 成长页：数字 1-4 **只选中**（看详情）；`=`/回车 才确认购买（与技能页一致）。
         // 注：这里**不接** `U` —— `U` 是大厅的「就绪」键（见 draw_steam_lobby 一带），
@@ -2964,19 +2786,17 @@ impl Game {
         }
         use ggez::input::keyboard::Key;
         let me = self.self_index();
-        const MASTERY: [(&str, usize); 4] =
-            [("生命精通", 0), ("范围精通", 1), ("射程精通", 2), ("背包研究", 3)];
-        for (i, _) in MASTERY.iter().enumerate() {
+        for i in 0..game_core::shop::MasteryKind::ALL.len() {
             let digit = char::from(b'1' + i as u8).to_string();
             if ctx.keyboard.is_logical_key_just_pressed(&Key::Character(digit.into())) {
                 self.learn_growth_sel = Some(i);
             }
         }
-        let confirm = self.confirm_just(ctx);
-        if confirm {
-            self.growth_confirm();
+        if self.confirm_just(ctx) {
+            if let Some(order) = self.learn_growth_sel.and_then(|i| Offers::for_player(&self.meta, me)?.research(i)) {
+                self.submit_shop_order(order);
+            }
         }
-        let _ = (me, MASTERY);
     }
 
     /// 商店页行列表（**每家族/单体一行**，受左栏分类筛选）。
@@ -3038,80 +2858,9 @@ impl Game {
         rows.iter().find(|row| row.contains(selected)).and_then(|row| row.sell)
     }
 
-    fn shop_trade(&mut self, id: game_core::item::ItemId, trade: ShopTrade) {
-        // Clicks use the previous draw's hitboxes. If a keyboard action already
-        // reached the shop this update, the click may refer to an outdated offer.
-        if self.shop_trade_frame == Some(self.frame) {
-            #[cfg(feature = "steam")]
-            if self.net_diag {
-                eprintln!("[shop] ignored second trade in update {}: {trade:?} {id:?}", self.frame);
-            }
-            return;
-        }
-        self.shop_trade_frame = Some(self.frame);
-        self.learn_shop_sel = Some(id);
-        let me = self.self_index();
-        let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) else { return };
-        let mut changed = false;
-        let mut cue: Option<audio::AudioCue> = None;
-        if trade == ShopTrade::Sell {
-            if profile.sell_item(id) {
-                eprintln!("[shop] 卖出 {}（+{} 金，余 {}）", id.def().name, id.def().sell, profile.gold);
-                changed = true;
-                cue = Some(audio::AudioCue::ShopSell);
-            }
-        } else {
-            let slots = profile.inventory_slots();
-            let owned = profile.items.iter().any(|it| it.def().family == id.def().family);
-            if !owned && profile.items.len() >= slots {
-                eprintln!("[shop] 物品格已满（{slots}，背包研究可扩容）");
-                cue = Some(audio::AudioCue::UiError);
-            } else if profile.buy_item(id) {
-                eprintln!("[shop] 购买 {}（-{} 金，余 {}）", id.def().name, id.def().cost, profile.gold);
-                changed = true;
-                cue = Some(audio::AudioCue::ShopBuy);
-            } else {
-                eprintln!("[shop] {} 不可购买（需 {} 金，现有 {}）", id.def().name, id.def().cost, profile.gold);
-                cue = Some(audio::AudioCue::UiError);
-            }
-        }
-        if let Some(c) = cue {
-            self.audio.play(c);
-        }
-        if changed {
-            if let Some(p) = self.world.players.get_mut(me as usize) {
-                p.set_items(&profile.items);
-                p.refresh_derived();
-            }
-        }
-    }
-
-    /// 成长「确认」：购买当前选中的精通（键盘 `=`/回车 与点击按钮共用）。
-    /// 注：技能上限突破**不在**成长页（098c 是「乔丹之石戒指」：一颗 5G 只换一次 +2，可反复购买）。
-    /// 入口在**技能详情**的「突破上限 +2」按钮（`LearnAction::JordanBreak`）。
-    fn growth_confirm(&mut self) {
-        let me = self.self_index();
-        let Some(sel) = self.learn_growth_sel else { return };
-        let Some(profile) = self.meta.profiles.iter_mut().find(|pr| pr.player_id == me) else { return };
-        let ok = profile.buy_mastery(sel);
-        if ok {
-            eprintln!("[learn] 精通 {sel} 已升级");
-            if let Some(wp) = self.world.players.get_mut(me as usize) {
-                wp.mastery = [profile.mastery.life, profile.mastery.range, profile.mastery.time];
-            }
-        } else {
-            eprintln!(
-                "[learn] 精通 {sel} 需要 {} 金或已达上限 {}",
-                profile.mastery_cost(sel),
-                game_core::meta::Mastery::CAPS[sel]
-            );
-        }
-        self.audio.play(if ok { audio::AudioCue::ShopUpgrade } else { audio::AudioCue::UiError });
-    }
-
     /// 成长页：某精通当前等级。
     fn mastery_level(me: &game_core::meta::PlayerProfile, kind: usize) -> u8 {
-        [me.mastery.life, me.mastery.range, me.mastery.time, me.mastery.backpack][kind]
+        game_core::shop::MasteryKind::ALL[kind].level(me)
     }
 
     /// 不能购买该精通的原因；`None` = 可购买。绘制时据此把按钮置灰并写明原因。
@@ -3183,7 +2932,9 @@ impl Game {
             match Self::shop_sell_target(&rows, self.learn_shop_sel) {
                 Some(sid) => {
                     eprintln!("[shop] 退格：卖出 {}", sid.def().name);
-                    self.shop_trade(sid, ShopTrade::Sell);
+                    if let Some(offers) = Offers::for_player(&self.meta, me) {
+                        self.submit_shop_order(offers.order(ShopCommand::SellItem(sid)));
+                    }
                 }
                 None => {
                     eprintln!("[shop] 未卖出：请先选中已持有的物品");
@@ -3197,7 +2948,9 @@ impl Game {
                 .and_then(|sel| rows.iter().find(|r| r.contains(sel)));
             match row.and_then(|r| r.buy) {
                 Some(t) => {
-                    self.shop_trade(t, ShopTrade::Buy);
+                    if let Some(offers) = Offers::for_player(&self.meta, me) {
+                        self.submit_shop_order(offers.order(ShopCommand::BuyItem(t)));
+                    }
                 }
                 None => eprintln!("[shop] 该物品已满级，无法购买（按退格可卖出）"),
             }
@@ -3458,6 +3211,31 @@ impl Game {
         {
             false
         }
+    }
+
+    #[cfg(feature = "steam")]
+    fn unified_active(&self) -> bool {
+        #[cfg(feature = "unified-ffa")]
+        { self.unified.is_some() || (self.steam_rejoin_handshaking && self.unified_away.is_some()) }
+        #[cfg(not(feature = "unified-ffa"))]
+        { false }
+    }
+
+    // World 和档案在购物截止时已准备好，但战斗输入与 HUD 还要等过渡结束。
+    fn shop_transition_active(&self) -> bool {
+        self.steam_active()
+            && (self.net_cfg != NetCfgSync::Idle || self.unified_transition_seconds().is_some())
+    }
+
+    fn combat_ui_active(&self) -> bool {
+        self.meta.phase == MatchPhase::Fighting && !self.shop_transition_active()
+    }
+
+    fn unified_transition_seconds(&self) -> Option<f64> {
+        #[cfg(feature = "unified-ffa")]
+        { self.unified.as_ref()?.transition_seconds(&self.meta) }
+        #[cfg(not(feature = "unified-ffa"))]
+        { None }
     }
 
     /// 本机玩家在该次对局中的序号：单机/host 恒为 0，加入者为握手分配到的 `my_index`；Steam 用大厅槽位。
@@ -4522,7 +4300,12 @@ impl Game {
                 Color::from_rgba(160, 30, 30, 210),
             )?;
             canvas.draw(&bg, graphics::DrawParam::new());
-            draw_text(&mut canvas, ctx, "检测到帧同步分歧(desync)：本端状态与房主不一致，请退出重连", 18.0, Color::WHITE, Point2 { x: cx, y: 8.0 }, true)?;
+            let warning = "检测到帧同步分歧(desync)：本端状态与房主不一致，请退出重连";
+            #[cfg(feature = "unified-ffa")]
+            let warning = if self.unified.is_some() {
+                "本局检测到游戏状态与房主不一致，游戏将继续"
+            } else { warning };
+            draw_text(&mut canvas, ctx, warning, 18.0, Color::WHITE, Point2 { x: cx, y: 8.0 }, true)?;
         }
 
         // 对局内 HUD（D9 UI 批次2）：物品栏（容量随背包研究 1~10）+ 金币。仅对战/学习阶段显示。
@@ -4692,7 +4475,7 @@ impl Game {
         }
 
         // 视角提示（仅对战阶段显示）：键位跟随自定义绑定；跟随时换成状态提示。
-        if !self.pre_game_config {
+        if self.combat_ui_active() {
             let (_, sh) = ui::view_size(ctx);
             let key = |a: local_settings::BindAction| self.local_settings.bind_key(a).label();
             let hint = if self.cam_follow {
@@ -4714,7 +4497,7 @@ impl Game {
         }
 
         #[cfg(feature = "steam")]
-        if self.combat_chat_available() && !self.escape_menu && !self.pause_confirm {
+        if self.chat_input_available() {
             self.draw_room_chat(&mut canvas, ctx)?;
         }
         // 对局内 Esc 菜单（最上层覆盖）。
@@ -5180,7 +4963,16 @@ impl Game {
             draw_text(canvas, ctx, &i18n::tf("备注：{note}", &[("note", rnote.clone())]), 18.0, Color::from_rgb(170, 180, 195), Point2 { x: cx, y: sh * 0.18 + 66.0 }, true)?;
         }
         let flow_y = if rnote.is_empty() { sh * 0.18 + 66.0 } else { sh * 0.18 + 92.0 };
-        draw_text(canvas, ctx, "流程：全员就绪 → 倒计时 → 技能配置 → 配好后自动开战", 18.0, Color::from_rgb(160, 172, 190), Point2 { x: cx, y: flow_y }, true)?;
+        #[cfg(feature = "unified-ffa")]
+        let cancelled = self.unified_gate.cancelled;
+        #[cfg(not(feature = "unified-ffa"))]
+        let cancelled = false;
+        let (flow, color) = if cancelled {
+            ("开局已取消，请重新核对房间成员、设置和准备状态", Color::from_rgb(255, 220, 120))
+        } else {
+            ("流程：全员就绪 → 倒计时 → 技能配置 → 配好后自动开战", Color::from_rgb(160, 172, 190))
+        };
+        draw_text(canvas, ctx, flow, 18.0, color, Point2 { x: cx, y: flow_y }, true)?;
         // 主操作行（flow_y+48）画成可点击按钮：等效键盘 U（就绪/取消）或房主回车（开始倒计时）。
         // 倒计时锁定窗口内不可点（与键盘 U 一致）。
         let by = flow_y + 48.0;
@@ -5214,7 +5006,8 @@ impl Game {
             let hint = if secs <= STEAM_COUNTDOWN_LOCK_SECS { "即将开始（不可取消）" } else { "按 U 可取消" };
             draw_text(canvas, ctx, &i18n::tf("人数不足（已入 {n}）：房主已确认，{secs} 秒后进配置（{hint}）", &[("n", n_in.to_string()), ("secs", format!("{secs:.0}")), ("hint", i18n::t(hint).to_string())]), 26.0, Color::from_rgb(90, 220, 130), Point2 { x: cx, y: flow_y + 48.0 }, true)?;
         } else if self.steam_all_ready {
-            draw_text(canvas, ctx, &i18n::tf("全员就绪：{secs} 秒后进配置（结束前按 U 可取消）", &[("secs", format!("{:.0}", self.steam_countdown.max(0.0)))]), 28.0, Color::from_rgb(90, 220, 130), Point2 { x: cx, y: flow_y + 48.0 }, true)?;
+            let hint = if countdown_locked { "即将开始（不可取消）" } else { "按 U 可取消" };
+            draw_text(canvas, ctx, &i18n::tf("全员就绪：{secs} 秒后进配置（{hint}）", &[("secs", format!("{:.0}", self.steam_countdown.max(0.0))), ("hint", i18n::t(hint).to_string())]), 28.0, Color::from_rgb(90, 220, 130), Point2 { x: cx, y: flow_y + 48.0 }, true)?;
         } else if self.steam_host_ls.is_some() && self.steam_manual_start_pending {
             // 不满员但在线者都就绪：不自动倒计时，由 host 按回车确认后才开始倒计时。
             draw_text(canvas, ctx, &i18n::tf("人数不足（已入 {n}）：当前全员就绪，按回车 开始倒计时", &[("n", n_in.to_string())]), 26.0, Color::from_rgb(255, 220, 120), Point2 { x: cx, y: flow_y + 48.0 }, true)?;
@@ -5460,7 +5253,7 @@ impl Game {
         #[cfg(feature = "steam")]
         {
             // Always drain chat messages; an open overlay already prevents chat from taking input.
-            let chat_used = self.combat_chat_update(ctx);
+            let chat_used = self.match_chat_update(ctx);
             if self.pause_confirm {
                 self.pause_confirm_update(ctx, keys);
                 return MatchInput::Overlay;
@@ -5592,13 +5385,17 @@ impl Game {
             return;
         }
         self.persist_rejoin_session();
-        // 学习期离开：先把当前购买/绑定发给 host（否则配置同步会用它为默认 → 重连回来丢技能）。
-        let cfg = self.local_player_cfg();
-        let round = self.steam_config_round();
-        if !cfg.is_empty() {
-            if let Some(c) = self.steam_cli_ls.as_mut() {
-                c.set_config_round(round);
-                let _ = c.send_cfg(&cfg);
+        #[cfg(feature = "unified-ffa")]
+        self.save_unified_checkpoint(true);
+        // Only legacy shops upload profiles. Unified orders already took effect in frames.
+        if !self.unified_active() {
+            let cfg = self.local_player_cfg();
+            let round = self.steam_config_round();
+            if !cfg.is_empty() {
+                if let Some(c) = self.steam_cli_ls.as_mut() {
+                    c.set_config_round(round);
+                    let _ = c.send_cfg(&cfg);
+                }
             }
         }
         if let Some(h) = self.steam_host_ls.as_mut() {
@@ -6037,13 +5834,25 @@ impl Game {
             Color::from_rgba(8, 8, 12, 200),
         )?;
         canvas.draw(&dim, graphics::DrawParam::new());
-        let secs_s = format!("{:.0}", self.steam_migrate_ticks as f64 / 60.0);
+        let elapsed = self.steam_migrate_ticks as f64 / 60.0;
+        #[cfg(feature = "unified-ffa")]
+        let elapsed = {
+            let now = ctx.time.time_since_start().as_secs_f64();
+            if self.steam_rejoin_handshaking && self.unified_away.is_some() {
+                now - self.steam_rejoin_started_at
+            } else {
+                self.unified.as_ref().and_then(|r| r.migration_elapsed(now)).unwrap_or(elapsed)
+            }
+        };
+        let secs_s = format!("{elapsed:.0}");
         let status = if self.steam_rejoin_handshaking {
             if self.steam_new_host_id != 0 {
                 i18n::tf("你已被接管，正在重新加入…（{secs}s）", &[("secs", secs_s.clone())])
             } else {
                 i18n::tf("正在重新加入上一局…（{secs}s）", &[("secs", secs_s.clone())])
             }
+        } else if self.unified_active() {
+            i18n::tf("正在恢复对局…（{secs}s）", &[("secs", secs_s.clone())])
         } else if self.steam_new_host_id == 0 {
             i18n::tf("正在尝试重新连回房主…（{secs}s）", &[("secs", secs_s.clone())])
         } else if self.steam_new_host_id == self.steam_my_id {
@@ -6082,10 +5891,7 @@ impl Game {
     fn draw_meta_overlay(&mut self, canvas: &mut Canvas, ctx: &Context) -> GameResult {
         let (sw, sh) = ui::view_size(ctx);
 
-        #[cfg(feature = "steam")]
-        let shop_transition = self.steam_active() && self.net_cfg != NetCfgSync::Idle;
-        #[cfg(not(feature = "steam"))]
-        let shop_transition = false;
+        let shop_transition = self.shop_transition_active();
         match if shop_transition { MatchPhase::Learning } else { self.meta.phase } {
             MatchPhase::Fighting => {
                 // 延迟指示（Steam 联机才有 ping；没测出来显示“--”）。
@@ -6278,6 +6084,16 @@ impl Game {
 
                 let mouse = ui::mouse_design(ctx);
                 self.learn_hitboxes.clear();
+                let offers = Offers::for_player(&self.meta, self.self_index());
+                let order_state = |rect: graphics::Rect, enabled: bool| {
+                    if shop_transition || !enabled {
+                        ui::RowState::Disabled
+                    } else if rect.contains(mouse) {
+                        ui::RowState::Hover
+                    } else {
+                        ui::RowState::Normal
+                    }
+                };
 
                 // 标题 + 剩余时间（右上）
                 let title = if shop_transition {
@@ -6294,6 +6110,9 @@ impl Game {
                 // 单机试验场不计时 → 不显示倒计时，改提示手动开始方式。
                 #[cfg(feature = "steam")]
                 let transition_note = || {
+                    if let Some(seconds) = self.unified_transition_seconds() {
+                        return i18n::tf("{secs}s 后开战", &[("secs", format!("{:.0}", seconds.ceil()))]);
+                    }
                     let now = ctx.time.time_since_start().as_secs_f64();
                     let remaining = STEAM_SHOP_TRANSITION_SECS - (now - self.steam_cfg_wait_since);
                     if self.steam_cfg_wait_since > 0.0 && remaining > 0.0 {
@@ -6309,7 +6128,7 @@ impl Game {
                 } else if self.app == AppState::Solo || self.world.sandbox {
                     i18n::t("自由配置 · 空格 / P 开始").to_string()
                 } else {
-                    i18n::tf("剩余 {secs}s", &[("secs", format!("{:.0}", self.meta.learn_remaining.max(0.0)))])
+                    i18n::tf("剩余 {secs}s", &[("secs", format!("{:.0}", self.meta.learn_remaining.max(0.0).ceil()))])
                 };
                 ui::text_right(canvas, ctx, &learn_note, 20.0, ui::theme::ok(), sw - 16.0, sh * 0.055)?;
 
@@ -6347,7 +6166,7 @@ impl Game {
                 for (label, pi) in pages {
                     let active = self.learn_page == pi;
                     let r = graphics::Rect::new(tx - tab_w / 2.0, tab_y - 16.0, tab_w, 32.0);
-                    let hover = r.contains(mouse);
+                    let hover = !shop_transition && r.contains(mouse);
                     let fill = Mesh::new_rectangle(
                         &ctx.gfx, DrawMode::fill(), r,
                         if active { ui::theme::row_selected() } else if hover { ui::theme::row_hover() } else { ui::theme::row_bg() },
@@ -6389,7 +6208,7 @@ impl Game {
                     };
                     let sel = self.learn_tree_key == Some(key);
                     let r = graphics::Rect::new(left_x + 4.0, ly, left_w - 8.0, ui::theme::ROW_H);
-                    let hover = r.contains(mouse);
+                    let hover = !shop_transition && r.contains(mouse);
                     let st = if sel {
                         ui::RowState::Selected
                     } else if hover {
@@ -6483,7 +6302,7 @@ impl Game {
                                     let bound_here = me.bound_skill(key) == Some(*skill);
                                     let selected = self.learn_skill_index == Some(i);
                                     let r = graphics::Rect::new(rx, ry, content_w, ui::theme::ROW_H);
-                                    let hover = r.contains(mouse);
+                                    let hover = !shop_transition && r.contains(mouse);
                                     let purchasable = key.tree().is_purchasable();
                                     let cost = me.purchase_cost(*skill);
                                     let affordable = me.gold >= cost;
@@ -6584,13 +6403,15 @@ impl Game {
                                             )?;
                                             ry += 22.0;
                                             let fr = graphics::Rect::new(rx, ry, content_w, ui::theme::ROW_H);
-                                            let fst = if fr.contains(mouse) { ui::RowState::Hover } else { ui::RowState::Normal };
+                                            let fst = order_state(fr, true);
                                             ui::row(
                                                 canvas, ctx, fr,
                                                 &i18n::tf("切换为 {name}  (B)", &[("name", i18n::t(if on { a } else { b }).to_string())]),
                                                 ui::theme::BODY, fst,
                                             )?;
-                                            self.learn_hitboxes.push((fr, LearnAction::Form(skill)));
+                                            if let Some(order) = offers.and_then(|o| o.form(skill)) {
+                                                self.learn_hitboxes.push((fr, LearnAction::Order(order)));
+                                            }
                                             ry += ui::theme::ROW_H + 6.0;
                                         } else {
                                             ui::text_left(canvas, ctx, "二形态：无", ui::theme::SMALL, ui::theme::text_dim(), rx, ry)?;
@@ -6638,20 +6459,12 @@ impl Game {
                                             (i18n::tf("购买 ({cost}G) — 金币不足", &[("cost", cost.to_string())]), false)
                                         };
                                         let br = graphics::Rect::new(rx, ry, content_w, ui::theme::ROW_H);
-                                        let bst = if enabled {
-                                            if br.contains(mouse) { ui::RowState::Hover } else { ui::RowState::Normal }
-                                        } else {
-                                            ui::RowState::Disabled
-                                        };
+                                        let bst = order_state(br, enabled);
                                         ui::row(canvas, ctx, br, &label, ui::theme::BODY, bst)?;
                                         if enabled {
-                                            // 与鼠标共用：点「突破上限」= 乔丹之石支线（每次扣 5G）；否则走购买/升级。
-                                            let act = if can_break {
-                                                LearnAction::JordanBreak(skill)
-                                            } else {
-                                                LearnAction::BuySelected
-                                            };
-                                            self.learn_hitboxes.push((br, act));
+                                            if let Some(order) = offers.and_then(|o| o.skill(skill)) {
+                                                self.learn_hitboxes.push((br, LearnAction::Order(order)));
+                                            }
                                         }
                                     }
                                 } else {
@@ -6680,7 +6493,7 @@ impl Game {
                         for (ci, name) in game_core::item::SHOP_CATEGORIES.iter().enumerate() {
                             let sel = ci as u8 == self.shop_category;
                             let r = graphics::Rect::new(rx + ci as f32 * (cat_w + 9.0), cy, cat_w, ui::theme::ROW_H);
-                            let hover = r.contains(mouse);
+                            let hover = !shop_transition && r.contains(mouse);
                             let st = if sel {
                                 ui::RowState::Selected
                             } else if hover {
@@ -6712,7 +6525,7 @@ impl Game {
                         for (ni, row) in rows.iter().enumerate().take(end).skip(start) {
                             let key = keys.get(ni - start).copied().unwrap_or("");
                             let r = graphics::Rect::new(rx, iy, content_w, ui::theme::ROW_H);
-                            let hover = r.contains(mouse);
+                            let hover = !shop_transition && r.contains(mouse);
                             // 高亮与详情区用**同一判定**（`shop_row_selected`）：升级后选中值变成
                             // “已持有”那件，只比买入目标会让同一行不再高亮（视觉上像丢了选中）。
                             let selected = Self::shop_row_selected(row, self.learn_shop_sel);
@@ -6760,15 +6573,14 @@ impl Game {
                                     (None, _) => (i18n::tf("{hint} 购买 — 已满级", &[("hint", self.confirm_hint().to_string())]), false),
                                 };
                                 let br = graphics::Rect::new(rx, iy, content_w, ui::theme::ROW_H);
-                                let bst = if buy_ok {
-                                    if br.contains(mouse) { ui::RowState::Hover } else { ui::RowState::Normal }
-                                } else {
-                                    ui::RowState::Disabled
-                                };
+                                let bst = order_state(br, buy_ok);
                                 ui::row(canvas, ctx, br, &buy_label, ui::theme::BODY, bst)?;
                                 if buy_ok {
                                     if let Some(t) = row.buy {
-                                        self.learn_hitboxes.push((br, LearnAction::ShopBuy(t)));
+                                        if let Some(o) = offers {
+                                            let order = o.order(ShopCommand::BuyItem(t));
+                                            self.learn_hitboxes.push((br, LearnAction::Order(order)));
+                                        }
                                     }
                                 }
                                 iy += ui::theme::ROW_H + 4.0;
@@ -6778,15 +6590,14 @@ impl Game {
                                     None => (i18n::tf("{hint} 卖出 — 未持有该物品", &[("hint", self.sell_hint().to_string())]), false),
                                 };
                                 let sr = graphics::Rect::new(rx, iy, content_w, ui::theme::ROW_H);
-                                let sst = if sell_ok {
-                                    if sr.contains(mouse) { ui::RowState::Hover } else { ui::RowState::Normal }
-                                } else {
-                                    ui::RowState::Disabled
-                                };
+                                let sst = order_state(sr, sell_ok);
                                 ui::row(canvas, ctx, sr, &sell_label, ui::theme::BODY, sst)?;
                                 if sell_ok {
                                     if let Some(sid) = row.sell {
-                                        self.learn_hitboxes.push((sr, LearnAction::ShopSell(sid)));
+                                        if let Some(o) = offers {
+                                            let order = o.order(ShopCommand::SellItem(sid));
+                                            self.learn_hitboxes.push((sr, LearnAction::Order(order)));
+                                        }
                                     }
                                 }
                             }
@@ -6813,7 +6624,7 @@ impl Game {
                         for (kind, (name, _)) in MASTERY_INFO.iter().enumerate() {
                             let lv = Self::mastery_level(me, kind);
                             let r = graphics::Rect::new(rx, ay, content_w, ui::theme::ROW_H);
-                            let hover = r.contains(mouse);
+                            let hover = !shop_transition && r.contains(mouse);
                             let st = if self.learn_growth_sel == Some(kind) {
                                 ui::RowState::Selected
                             } else if hover {
@@ -6844,14 +6655,12 @@ impl Game {
                                     Some(reason) => (i18n::tf("{hint} 购买（{cost}G）— {reason}", &[("hint", self.confirm_hint().to_string()), ("cost", cost.to_string()), ("reason", i18n::t(reason).to_string())]), false),
                                 };
                                 let br = graphics::Rect::new(rx, ay, content_w, ui::theme::ROW_H);
-                                let bst = if enabled {
-                                    if br.contains(mouse) { ui::RowState::Hover } else { ui::RowState::Normal }
-                                } else {
-                                    ui::RowState::Disabled
-                                };
+                                let bst = order_state(br, enabled);
                                 ui::row(canvas, ctx, br, &label, ui::theme::BODY, bst)?;
                                 if enabled {
-                                    self.learn_hitboxes.push((br, LearnAction::GrowthConfirm));
+                                    if let Some(order) = offers.and_then(|o| o.research(kind)) {
+                                        self.learn_hitboxes.push((br, LearnAction::Order(order)));
+                                    }
                                 }
                             }
                             None => {
@@ -6867,6 +6676,12 @@ impl Game {
                             ui::theme::SMALL, ui::theme::text_dim(), rx, bot_edge - 22.0,
                         )?;
                     }
+                }
+
+                // 留下配装与金币供检查，截止后不再显示快捷键提示或保留可点击区域。
+                if shop_transition {
+                    self.learn_hitboxes.clear();
+                    return Ok(());
                 }
 
                 // 底部快捷键提示（面板之外，避免与商店滚动指示重叠）：**按当前页给出**，
@@ -7007,9 +6822,7 @@ impl Game {
             self.reseed_round_presentation();
             return;
         }
-        let in_fight = self.meta.phase == MatchPhase::Fighting
-            && (!self.steam_active() || self.net_cfg == NetCfgSync::Idle);
-        if !in_fight {
+        if !self.combat_ui_active() {
             // 非对局阶段只同步采样（进对局第一帧不误报）。
             for i in 0..n {
                 self.present_prev_hp[i] = self.world.players[i].hp.to_num::<f32>();
@@ -7496,7 +7309,7 @@ impl Game {
         }
 
         // P5: shrink countdown only（收缩期间不再显示文字） + own out-of-bounds vignette.
-        if self.meta.phase == game_core::meta::MatchPhase::Fighting {
+        if self.combat_ui_active() {
             let rem = self.world.shrink_remaining_secs();
             if rem > 0.0 && rem <= SHRINK_WARN_SECS[0] {
                 let text = i18n::tf("缩圈倒计时 {secs}s", &[("secs", format!("{rem:.1}"))]);
@@ -7734,12 +7547,14 @@ impl event::EventHandler for Game {
                 // 归队特例（真机 2026-10-17）：按 Y 归队会先清掉提示（`steam_rejoin_prompt=None`）并置
                 // `steam_rejoin_target`；若此时 Esc/Q 取消，**必须把提示/会话恢复**——否则提示再也回不来
                 // （H4 探活只在有提示时跑）→ 玩家表现“无法回连”。
-                // 同时对目标大厅做一次 best-effort 退厅：防“取消后那个 join 其实成功了 → 本端静默留厅占位”。
-                if let Some(rj) = self.steam_rejoin_target.take() {
-                    if let Some(t) = self.steam_transport() {
-                        t.matchmaking()
-                            .leave_lobby(net_steam::steamworks::LobbyId::from_raw(rj.lobby_id));
+                // 成功可能刚刚派发，也可能在下一次操作之后才到。由会话统一回收。
+                if let Some(sess) = self.steam_sess.as_mut() {
+                    sess.cancel_lobby();
+                    if self.net_diag {
+                        eprintln!("[steam-sess] cancelled pending lobby operation");
                     }
+                }
+                if let Some(rj) = self.steam_rejoin_target.take() {
                     self.refresh_rejoin_prompt();
                     self.menu_hint = i18n::t("已取消连接上一局（可按 Y 重试）").to_string();
                     eprintln!("[steam-rejoin] 用户取消归队尝试（lobby={}）→ 已恢复提示", rj.lobby_id);
@@ -7761,27 +7576,29 @@ impl event::EventHandler for Game {
         }
 
         #[cfg(feature = "steam")]
-        let waiting_during_match = self.steam_in_lobby && self.steam_check_nonparticipant_handoff();
+        let room_now = ctx.time.time_since_start();
+        #[cfg(feature = "steam")]
+        let waiting_during_match = self.steam_in_lobby && self.steam_check_nonparticipant_handoff(room_now);
+        #[cfg(feature = "unified-ffa")]
+        if self.steam_rejoin_handshaking && self.unified_away.is_some() {
+            self.poll_unified_return(ctx);
+            return Ok(());
+        }
         #[cfg(feature = "steam")]
         if waiting_during_match {
             // An active match has its own HostLockstep. A waiting member must
             // never promote itself into the pre-game host for that lobby.
-            self.steam_host_left_overlay = false;
+            self.steam_room_clock.heard(room_now);
         }
-        // 房主提前离开后的提示覆盖层：暂停房间输入，等用户按 Q/回车/Esc 返回主菜单（不再静默 reset）。
         #[cfg(feature = "steam")]
-        if self.steam_host_left_overlay {
-            // A：房主沉默后**不退出房间**，等 Steam 移除断线房主并自动移交 owner（Step 0 实测约 ~40s）。
-            self.steam_host_wait_ticks = self.steam_host_wait_ticks.saturating_add(1);
-            if self.steam_cli_ls.is_some() && self.steam_lobby_try_adopt_new_owner() {
-                // 已接管/重定向 → 结束等待，继续正常大厅流程。
-                self.steam_host_left_overlay = false;
-                self.steam_host_wait_ticks = 0;
-                self.steam_lobby_silent_ticks = 0;
+        if self.steam_room_clock.waiting() {
+            let waited = self.steam_room_clock.waited(room_now);
+            if self.steam_lobby_check_owner(waited.as_secs_f64()) {
+                self.steam_room_clock = steam::room_time::RoomClock::enter(room_now);
                 self.accumulator = 0.0;
                 return Ok(());
             }
-            if self.steam_host_wait_ticks < STEAM_LOBBY_HOST_TRANSFER_TIMEOUT_TICKS {
+            if !self.steam_room_clock.remaining(room_now).is_zero() {
                 // 仍在等待（覆盖层显示“正在等待 Steam 移交房主…”）。
                 self.accumulator = 0.0;
                 return Ok(());
@@ -7795,8 +7612,6 @@ impl event::EventHandler for Game {
                     .keyboard
                     .is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(winit::keyboard::NamedKey::Enter));
             if dismiss {
-                self.steam_host_left_overlay = false;
-                self.steam_host_wait_ticks = 0;
                 self.steam_leave_room();
                 self.accumulator = 0.0;
                 return Ok(());
@@ -7819,7 +7634,7 @@ impl event::EventHandler for Game {
                 self.steam_ensure_session();
                 self.steam_poll_join_requests(ctx);
                 // H4：对“提示中的上一局”做大厅探活（节流；不在列表 → 标 ended 并撤下提示）。
-                self.steam_rejoin_probe_tick();
+                self.steam_rejoin_probe_tick(room_now);
                 // 会话就绪后读取 Steam 语言并应用（`Auto` 偏好时生效；手动固定不受影响）。
                 self.steam_sync_language();
                 // 被邀请进房后本帧不再处理菜单输入。
@@ -7837,6 +7652,13 @@ impl event::EventHandler for Game {
             #[cfg(feature = "steam")]
             if let Some(rj) = self.steam_rejoin_prompt.clone() {
                 if just('y') || just('Y') {
+                    #[cfg(feature = "unified-ffa")]
+                    if self.unified_away.is_some()
+                        && !rj.is_fresh(unix_now(), self.local_settings.rejoin_window.secs())
+                    {
+                        self.refresh_rejoin_prompt();
+                        return Ok(());
+                    }
                     // 冷却：避免连按 Y 造成 `JoinLobby` 突发（Steam 对大厅加入有速率限制，
                     // 连发可能适得其反 → 直接被拒）。
                     let now = ctx.time.time_since_start().as_secs_f64();
@@ -7860,6 +7682,8 @@ impl event::EventHandler for Game {
                 } else if just_named(NamedKey::Delete) {
                     // H1/H2：用户忽略 → 标“已结束”（不删历史，也不再提示）。用 Delete 而非 Esc（防空误触）。
                     rejoin::mark_ended(&rejoin::default_path(), rj.lobby_id);
+                    #[cfg(feature = "unified-ffa")]
+                    self.forget_unified_return(rj.lobby_id);
                     self.steam_rejoin_prompt = None;
                     self.accumulator = 0.0;
                     return Ok(());
@@ -8059,11 +7883,21 @@ impl event::EventHandler for Game {
             // #4 诊断：暂停状态变化时打一行日志（便于把暂停与其它行为关联分析）。
             self.steam_pause_log_tick();
             // H1.2：**对局中**每 ~10s 刷新一次归队会话（记录轮次/参与者；崩溃也能保住最近一局）。
-            if self.steam_active() && !self.steam_in_lobby && self.steam_net_ticks % 600 == 1 {
-                self.persist_rejoin_session();
+            #[cfg(feature = "unified-ffa")]
+            if self.unified.is_some() {
+                if self.meta.phase != MatchPhase::Finished {
+                    self.unified_update(ctx, dt, gameplay_input);
+                    return Ok(());
+                }
+                self.unified_service_results();
             }
-            self.steam_takeover_finished_if_owner()?;
-            service_finished_steam_recovery(self.meta.phase, self.steam_host_ls.as_mut());
+            if !self.unified_active() {
+                if self.steam_active() && !self.steam_in_lobby && self.steam_net_ticks % 600 == 1 {
+                    self.persist_rejoin_session();
+                }
+                self.steam_takeover_finished_if_owner()?;
+                service_finished_steam_recovery(self.meta.phase, self.steam_host_ls.as_mut());
+            }
         }
 
         match self.meta.phase {
@@ -8079,7 +7913,7 @@ impl event::EventHandler for Game {
                 }
                 // Steam：整场结束上报一次战绩（统计 + 成就 + 排行榜），内部有“只上报一次”保护。
                 #[cfg(feature = "steam")]
-                if self.steam_active() {
+                if self.steam_active() && !self.unified_active() {
                     self.steam_record_match_result(ctx.time.time_since_start().as_secs_f64());
                 }
                 // 允许回主菜单：按 Q。
@@ -8108,13 +7942,7 @@ impl event::EventHandler for Game {
                     }
                 };
                 if gameplay_input && !paused {
-                    self.poll_learning(ctx);
-                    self.poll_growth_buy(ctx);
-                    self.poll_shop(ctx);
-                    // 鼠标点击派发（U2）：命中上一帧绘制时记录的元素
-                    if ctx.mouse.button_just_pressed(ggez::input::mouse::MouseButton::Left) {
-                        self.learn_dispatch_click(ctx);
-                    }
+                    self.poll_shop_ui(ctx);
                 }
                 // Steam 联机：学习期轻量网络节拍（心跳 + 静态快照 + 掉线判定 + 归队握手）。
                 #[cfg(feature = "steam")]
@@ -9150,9 +8978,13 @@ impl event::EventHandler for Game {
             }
         }
         let mods = input.mods;
+        #[cfg(feature = "steam")]
+        if !repeated && !self.editing_text() && self.chat_input_available() {
+            self.lobby_chat.note_shortcut(self.frame, &input.event.logical_key, mods.shift_key());
+        }
         if !repeated && !self.editing_text() && !mods.control_key() && !mods.alt_key() && !mods.super_key() {
             if let Some(binding) = ime_shortcut_binding(&input.event.logical_key, input.event.physical_key) {
-                let combat = self.meta.phase == MatchPhase::Fighting && !self.escape_menu;
+                let combat = self.combat_ui_active() && !self.escape_menu;
                 #[cfg(feature = "steam")]
                 let combat = combat && !self.steam_in_lobby;
                 let stop = if combat {
@@ -9175,6 +9007,8 @@ impl event::EventHandler for Game {
 
     fn focus_event(&mut self, _ctx: &mut Context, gained: bool) -> GameResult {
         if !gained {
+            #[cfg(feature = "steam")]
+            self.lobby_chat.cancel_shortcut();
             self.ime_shortcuts = ImeShortcutInput::default();
             self.match_menu_keys = MatchMenuKeys::default();
         }
@@ -9187,6 +9021,10 @@ impl event::EventHandler for Game {
     /// winit 循环已在 main.rs:5842 把 `MouseWheel` 转发到此。
     fn mouse_wheel_event(&mut self, _ctx: &mut Context, _x: f32, y: f32) -> GameResult {
         use game_core::meta::MatchPhase;
+        #[cfg(feature = "steam")]
+        if self.text_focus() == Some(TextField::Chat) {
+            return Ok(());
+        }
         // 对局内 Esc 菜单：滚轮上/下移动选择（与 ↑/↓ 同义），并**不**驱动相机缩放。
         if y != 0.0 && self.escape_menu {
             let up = y > 0.0;
@@ -9253,12 +9091,12 @@ impl event::EventHandler for Game {
             return Ok(());
         }
         // 对战阶段：滚轮交给 `update_camera` 做光标锚点缩放（行/像素增量归一化，避免像素滚轮一下跳满）。
-        if !self.pre_game_config {
+        if self.combat_ui_active() {
             let n = if y.abs() > 5.0 { y / 100.0 } else { y };
             self.wheel += n;
             return Ok(());
         }
-        if self.meta.phase != MatchPhase::Learning || self.learn_page != 1 {
+        if self.shop_transition_active() || self.meta.phase != MatchPhase::Learning || self.learn_page != 1 {
             return Ok(());
         }
         let owned_items: Vec<game_core::item::ItemId> = self
@@ -9287,9 +9125,8 @@ impl event::EventHandler for Game {
         if self.steam_lobby_pending.is_some() {
             return self.draw_steam_connecting(ctx);
         }
-        // 房主已离开覆盖层：盖在一切之上，等用户确认返回。
         #[cfg(feature = "steam")]
-        if self.steam_host_left_overlay {
+        if self.steam_room_clock.waiting() {
             return self.draw_steam_host_left_overlay(ctx);
         }
         if self.app == AppState::MainMenu {
@@ -9303,7 +9140,7 @@ impl Game {
     /// 当前文本输入焦点；`None` = 非文本态（字母快捷键生效）。见 `TextField`。
     #[cfg(feature = "steam")]
     fn text_focus(&self) -> Option<TextField> {
-        if (self.steam_in_lobby || self.combat_chat_available()) && self.lobby_chat.draft.is_some() {
+        if self.lobby_chat.draft.is_some() && self.chat_input_available() {
             return Some(TextField::Chat);
         }
         if self.room_cfg_edit {
@@ -9388,6 +9225,17 @@ impl Game {
     /// - `false`（对局结束/干净退出房间）→ 清会话与提示。
     #[cfg_attr(not(feature = "steam"), allow(unused_variables))]
     fn reset_to_main_menu(&mut self, keep_rejoin: bool) {
+        #[cfg(feature = "unified-ffa")]
+        {
+            if self.unified.is_some() {
+                if !keep_rejoin {
+                    self.discard_unified_checkpoint();
+                }
+                self.unified_away = if keep_rejoin { self.remember_unified_return() } else { None };
+            }
+            self.unified = None;
+            self.unified_gate = Default::default();
+        }
         #[cfg(feature = "steam")]
         {
             self.discard_room_cfg();
@@ -9456,14 +9304,7 @@ impl Game {
             self.steam_in_lobby = false;
             self.steam_active = false;
             self.steam_local_ready = false;
-            self.steam_was_all_ready = false;
-            self.steam_countdown = 0.0;
-            self.steam_manual_start_pending = false;
-            self.steam_manual_countdown = false;
-            self.steam_manual_ms = 0;
-            self.steam_roster_ready = Vec::new();
-            self.steam_roster_all_ready = false;
-            self.steam_all_ready = false;
+            self.clear_room_ready_view();
             self.steam_roster = Vec::new();
             self.steam_room_locked = false;
             self.steam_lobby_menu = false;
@@ -9471,11 +9312,12 @@ impl Game {
             self.steam_lobby_list = false;
             self.steam_lobby_pending = None;
             self.steam_lobby_pending_since = None;
-            self.steam_host_left_overlay = false;
-            self.steam_list_requested = false;
+            self.steam_room_clock = Default::default();
+            self.steam_rejoin_probe = Default::default();
+            self.steam_search = steam::RoomSearch::Idle;
             self.steam_list_lobbies = Vec::new();
+            self.steam_list_all.clear();
             self.steam_join_lobby_id = None;
-            self.steam_roster_refresh_ticks = 0;
             self.steam_cli_stale_ticks = 0;
             self.steam_last_host_pkt_at = 0.0;
             self.steam_last_online_bcast_at = 0.0;
@@ -9537,6 +9379,9 @@ impl Game {
         self.bot_rngs = Vec::new();
         self.bot_retarget = Vec::new();
         self.bot_cast_wait.clear();
+        // A new match can reuse both the same slot and shop round one.
+        self.learn_hitboxes.clear();
+        self.shop_trade_frame = None;
         self.clear_match_transient_input();
         self.accumulator = 0.0;
     }
@@ -9623,6 +9468,15 @@ impl Game {
 
     #[cfg(feature = "steam")]
     fn refresh_rejoin_prompt(&mut self) {
+        #[cfg(feature = "unified-ffa")]
+        if let Some(ticket) = &self.unified_away {
+            if ticket.history.is_fresh(unix_now(), self.local_settings.rejoin_window.secs()) {
+                self.steam_rejoin_prompt = Some(ticket.history.clone());
+                self.steam_rejoin_note = None;
+                return;
+            }
+            self.unified_away = None;
+        }
         (self.steam_rejoin_prompt, self.steam_rejoin_note) =
             Self::load_rejoin_prompt(self.local_settings.rejoin_window);
     }
@@ -9650,77 +9504,49 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
-    fn steam_rejoin_probe_tick(&mut self) {
-        // 启动宽限（~3s）：刚进主菜单时 Steam 会话可能尚未就绪。
-        if self.frame < 180 {
-            return;
-        }
-        if self.steam_rejoin_prompt.is_none() {
-            self.steam_rejoin_probe = None;
-            self.steam_rejoin_probe_ticks = 0;
-            return;
-        }
-        // 先看回调记录里是否已有“本端目标大厅”的应答（先取出来，避免借用冲突）。
-        let updates = self
-            .steam_sess
-            .as_ref()
-            .map(|s| s.take_lobby_data_updates())
-            .unwrap_or_default();
-        for (lid, ok) in updates {
-            let target = self.steam_rejoin_probe.unwrap_or(0);
-            if target == 0 || lid != target {
-                continue;
+    fn steam_rejoin_probe_tick(&mut self, now: std::time::Duration) {
+        use steam::room_time::Probe;
+        let target = self.steam_rejoin_prompt.as_ref().map(|rj| rj.lobby_id);
+        let updates = self.steam_sess.as_ref()
+            .map(|s| s.take_lobby_data_updates()).unwrap_or_default();
+        let (lid, ok) = match self.steam_rejoin_probe.poll(now, target, &updates) {
+            Probe::Idle => return,
+            Probe::Query(id) => {
+                if self.steam_transport().is_some_and(|t| t.servers_online() && t.request_lobby_data(id)) {
+                    eprintln!("[steam-rejoin] H4 探活：RequestLobbyData(lobby={id}) ...");
+                } else {
+                    self.steam_rejoin_probe.cooldown(now);
+                }
+                return;
             }
-            self.steam_rejoin_probe = None;
-            self.steam_rejoin_probe_ticks = 0;
-            self.steam_rejoin_next_probe = self.frame.saturating_add(600);
-            let alive = ok
-                && self
-                    .steam_transport()
-                    .and_then(|t| {
-                        t.matchmaking().lobby_data(
-                            net_steam::steamworks::LobbyId::from_raw(lid),
-                            net_steam::session::MATCH_KEY,
-                        )
-                    })
-                    .as_deref()
-                    == Some(net_steam::session::MATCH_VALUE);
-            if alive {
-                let note = self.steam_lobby_membership_note(lid);
-                eprintln!("[steam-rejoin] H4 探活：大厅 {lid} 仍在（success + matchkey 匹配） {note}");
-            } else {
-                eprintln!(
-                    "[steam-rejoin] H4 探活：大厅 {lid} 已不存在/不匹配（success={ok}）→ 标已结束"
-                );
-                rejoin::mark_ended(&rejoin::default_path(), lid);
-                self.refresh_rejoin_prompt();
+            Probe::TimedOut => {
+                eprintln!("[steam-rejoin] H4 探活：等待应答超时 → 保守保留提示（不判已结束）");
+                return;
             }
-            return;
-        }
-        if self.steam_rejoin_probe.is_none() {
-            if self.frame < self.steam_rejoin_next_probe {
-                return; // 冷却中
-            }
-            let target = self.steam_rejoin_prompt.as_ref().map(|rj| rj.lobby_id).unwrap_or(0);
-            let started = target != 0
-                && self
-                    .steam_transport()
-                    .map(|t| t.request_lobby_data(target))
-                    .unwrap_or(false);
-            if started {
-                eprintln!("[steam-rejoin] H4 探活：RequestLobbyData(lobby={target}) ...");
-                self.steam_rejoin_probe = Some(target);
-                self.steam_rejoin_probe_ticks = 0;
-            }
-            return;
-        }
-        // 等待应答；超时（~3s）→ 保守保留。
-        self.steam_rejoin_probe_ticks = self.steam_rejoin_probe_ticks.saturating_add(1);
-        if self.steam_rejoin_probe_ticks >= 180 {
-            eprintln!("[steam-rejoin] H4 探活：等待应答超时 → 保守保留提示（不判已结束）");
-            self.steam_rejoin_probe = None;
-            self.steam_rejoin_probe_ticks = 0;
-            self.steam_rejoin_next_probe = self.frame.saturating_add(600);
+            Probe::Reply(lid, ok) => (lid, ok),
+        };
+        let alive = ok
+            && self
+                .steam_transport()
+                .and_then(|t| {
+                    t.matchmaking().lobby_data(
+                        net_steam::steamworks::LobbyId::from_raw(lid),
+                        net_steam::session::MATCH_KEY,
+                    )
+                })
+                .as_deref()
+                == Some(net_steam::session::MATCH_VALUE);
+        if alive {
+            let note = self.steam_lobby_membership_note(lid);
+            eprintln!("[steam-rejoin] H4 探活：大厅 {lid} 仍在（success + matchkey 匹配） {note}");
+        } else {
+            eprintln!(
+                "[steam-rejoin] H4 探活：大厅 {lid} 已不存在/不匹配（success={ok}）→ 标已结束"
+            );
+            rejoin::mark_ended(&rejoin::default_path(), lid);
+            #[cfg(feature = "unified-ffa")]
+            self.forget_unified_return(lid);
+            self.refresh_rejoin_prompt();
         }
     }
 
@@ -9887,11 +9713,13 @@ impl Game {
             || self.steam_paused_now() // R7e：手动/仲裁暂停也冻结学习倒计时
     }
 
-    /// A：大厅阶段房主沉默后，**等待 Steam 移除断线房主并自动移交 owner**。
-    /// 返回 `true` = 已检测到移交并完成接管/重定向（调用方应清除等待状态）。
-    /// 依据（Step 0 真机）：owner 在场时成员改不了 owner；Steam 约 ~40s 后把断线房主移出大厅并把 owner 交给某成员。
+    /// During a room stall only Steam can select a replacement. If the same owner
+    /// is still in the room, keep dispatching without consuming the resume packet.
     #[cfg(feature = "steam")]
-    fn steam_lobby_try_adopt_new_owner(&mut self) -> bool {
+    fn steam_lobby_check_owner(&mut self, waited: f64) -> bool {
+        if !self.steam_servers_online() {
+            return false;
+        }
         let Some(lid) = self.steam_lobby_id else { return false };
         let Some(t) = self.steam_cli_ls.as_ref().map(|c| c.transport_ref()) else {
             return false;
@@ -9901,7 +9729,8 @@ impl Game {
             return false;
         }
         // owner 必须已经是个“仍在成员表里的在线成员”（否则仍是旧 host / 无效）。
-        if !net_steam::session::lobby_member_ids(t, lid).contains(&owner) {
+        let members = net_steam::session::lobby_member_ids(t, lid);
+        if !members.contains(&owner) || !members.contains(&self.steam_my_id) {
             return false;
         }
         let my_host_id = match self.steam_cli_ls.as_ref().map(|c| c.host_peer()) {
@@ -9909,30 +9738,38 @@ impl Game {
             _ => 0,
         };
         if owner == my_host_id {
-            return false; // 还是旧 host，继续等 Steam 移交
+            let mut buf = [0u8; 256 * 1024];
+            let resumed = self.steam_cli_ls.as_mut().is_some_and(|cli| {
+                cli.poll_room_activity(&mut buf).unwrap_or(false)
+            });
+            if resumed {
+                eprintln!("[steam-client] lobby heartbeat resumed from owner={owner} after {waited:.3}s");
+            }
+            return resumed;
         }
+        // Steam 已确认更换房主。保留我自己的准备选择，不继承旧房主的锁定或倒计时。
+        #[cfg(feature = "unified-ffa")]
+        if self.steam_was_all_ready || self.steam_manual_ms > 0 {
+            self.unified_gate.cancelled = true;
+        }
+        self.clear_room_ready_view();
         if owner == self.steam_my_id {
-            // Steam 把 owner 移交给了我 → 接管大厅 host。
-            return self.steam_lobby_become_host();
+            return self.steam_lobby_become_host(waited);
         }
         // 移交给别的成员 → 重定向到新 owner。
         if let Some(cli) = self.steam_cli_ls.as_mut() {
             cli.retarget_host(net::transport::Peer::Steam { id: owner, conn: None });
         }
-        eprintln!(
-            "[steam-client] A: Steam 已移交 owner={owner} → 重定向到新 host（本次自 host 沉默起等了 {} ticks ≈ {:.1}s；旧host={my_host_id}）",
-            self.steam_host_wait_ticks,
-            self.steam_host_wait_ticks as f64 / 60.0
-        );
+        eprintln!("[steam-client] A: Steam 已移交 owner={owner} → 重定向到新 host（等待 {waited:.1}s；旧host={my_host_id}）");
         true
     }
 
     /// A：在大厅阶段从 client 切换为 host（Steam 把 owner 移交给了我）。
     #[cfg(feature = "steam")]
-    fn steam_lobby_become_host(&mut self) -> bool {
+    fn steam_lobby_become_host(&mut self, waited: f64) -> bool {
         let Some(cli) = self.steam_cli_ls.take() else { return false };
         let transport = cli.into_transport();
-        let n = self.steam_roster.len().max(2);
+        let n = steam::room_edit::room_capacity(self.room_meta.player_limit, self.steam_roster.len());
         let mut host = net::lockstep::HostLockstep::new(transport, n, true);
         let ids: Vec<Option<u64>> = self
             .steam_roster
@@ -9945,11 +9782,7 @@ impl Game {
         self.steam_host_ls = Some(host);
         self.steam_cli_ls = None;
         self.steam_my_index = 0;
-        eprintln!(
-            "[steam-client] A: Steam 已把 owner 移交给我 → 接管大厅 host（本次自 host 沉默起等了 {} ticks ≈ {:.1}s）",
-            self.steam_host_wait_ticks,
-            self.steam_host_wait_ticks as f64 / 60.0
-        );
+        eprintln!("[steam-client] A: Steam 已把 owner 移交给我 → 接管大厅 host（等待 {waited:.1}s）");
         true
     }
 
@@ -9957,45 +9790,25 @@ impl Game {
     #[cfg(feature = "steam")]
     fn steam_lobby_update(&mut self, ctx: &Context, dt: f64, waiting_during_match: bool) -> GameResult {
         use ggez::input::mouse::MouseButton;
-        // 孤岛检测：自认在大厅里，但 Steam 成员表已无自己（被移出，如断网超时被踢）→ 回主菜单（保留会话）。
-        // 每 ~0.5s 查一次，连续 4 次（~2s）才判定，避免建房/瞬断的假阳性。
-        self.steam_lobby_orphan_check = self.steam_lobby_orphan_check.wrapping_add(1);
-        if self.steam_lobby_orphan_check % 30 == 0 {
-            // S3：仅在本端与 Steam 服务器**在线**时才判“被移出”（离线时成员表为空是假阳性）。
-            let orphaned = self.steam_servers_online()
-                && match self.steam_lobby_id {
-                Some(lid) => {
-                    let t = self
-                        .steam_host_ls
-                        .as_ref()
-                        .map(|h| h.transport_ref())
-                        .or_else(|| self.steam_cli_ls.as_ref().map(|c| c.transport_ref()));
-                    match t {
-                        Some(t) => !net_steam::session::lobby_member_ids(t, lid).contains(&self.steam_my_id),
-                        None => false,
-                    }
-                }
-                None => false,
-            };
-            if orphaned {
-                self.steam_lobby_orphan_strikes = self.steam_lobby_orphan_strikes.saturating_add(1);
-            } else {
-                self.steam_lobby_orphan_strikes = 0;
-            }
-            if self.steam_lobby_orphan_strikes >= 4 {
-                eprintln!("[steam-lobby] 已被移出大厅（成员表无自己）→ 回主菜单（保留会话）");
-                self.steam_lobby_orphan_strikes = 0;
-                self.steam_lobby_orphan_check = 0;
-                self.reset_to_main_menu(true);
-                self.menu_hint = i18n::t("你已被移出房间，已返回主菜单").to_string();
-                self.accumulator = 0.0;
-                return Ok(());
-            }
+        let room_now = ctx.time.time_since_start();
+        // Never turn a single slow frame into four missed membership observations.
+        let online = self.steam_servers_online();
+        if self.steam_room_clock.removed(room_now, || {
+            let Some(lid) = self.steam_lobby_id.filter(|_| online) else { return false };
+            self.steam_host_ls.as_ref().map(|h| h.transport_ref())
+                .or_else(|| self.steam_cli_ls.as_ref().map(|c| c.transport_ref()))
+                .is_some_and(|t| !net_steam::session::lobby_member_ids(t, lid).contains(&self.steam_my_id))
+        }) {
+            eprintln!("[steam-lobby] 已被移出大厅（成员表无自己）→ 回主菜单（保留会话）");
+            self.reset_to_main_menu(true);
+            self.menu_hint = i18n::t("你已被移出房间，已返回主菜单").to_string();
+            self.accumulator = 0.0;
+            return Ok(());
         }
         // 「邀请好友」面板展开时由面板优先吃键（I/Q 收起、↑↓ 选择、回车 邀请、A 开 Steam 邀请窗口、R 刷新）。
         // 面板是**非模态**的：下面房间的网络逻辑（上行/广播/倒计时）照常每帧跑，
         // 否则 host 打开面板挑人时 client 会因收不到 host 心跳而判定「host 已离开」自动退房。
-        let chat_used = self.room_chat_update(ctx, None);
+        let chat_used = self.room_chat_update(ctx);
         let panel_open = self.steam_friend_list;
         // I：展开/收起「邀请好友」面板（展开时拉一次好友列表）。
         let i_pressed = self.char_just(ctx, "i");
@@ -10021,9 +9834,8 @@ impl Game {
         }
         // `E` **已退休**：房间名/备注并入设置编辑器的 `[A]房间` 分组（按 `O` 打开）。
         // 这里不再读取 `E`，该键在本界面为空闲。
-        // 倒计时锁定窗口：仅 host 端维护 `steam_was_all_ready`/`steam_countdown`；client 端恒为 false/0 → locked=false。
-        // 锁定窗口内忽略「按 U 取消就绪」（防止有人卡在最后两秒取消导致不同步）。
-        // client 端不满员手动倒计时用 host 广播的 manual_ms 判锁定，最后 LOCK 秒内不可按 U 取消（与 host 端一致）。
+        // 满员看本地倒计时，不满员客户端使用房主广播的 manual_ms。
+        // 锁定只拦本地操作，房主因人员变动撤销开局仍然生效。
         let locked = self.room_countdown_locked();
         // 锁房：`L`（就绪界面没有文本框，不会与输入冲突；原在房间信息界面，因抢键而搬来）。
         if self.steam_host_ls.is_some()
@@ -10080,7 +9892,7 @@ impl Game {
 
         // ── 房间设置变更 → 取消全员准备（第 5 步）──
         // 依据：设置整串（`MatchConfig::to_meta_string`）是否变化。host 读自己的配置，
-        // client 读大厅元数据 —— Steam 大厅数据本就对全房共享，因此**无需额外协议**。
+        // client 读大厅元数据。规则与 P2P 准备可能先后到达，统一帧版把准备绑定到已应用的规则。
         // 进房时即建立基线。迟到的首份完整规则也要撤销基于临时值的准备。
         {
             let now = if self.steam_host_ls.is_some() {
@@ -10134,6 +9946,7 @@ impl Game {
             eprintln!("[steam-lobby] ignoring ready-cancel during locked countdown");
         }
         // 鼠标点击主操作按钮：等效键盘 U（就绪/取消）或房主回车（开始倒计时）。
+        let mut manual_click = false;
         if !chat_used && !panel_open {
             let (sw, sh) = ui::view_size(ctx);
             let cx = sw / 2.0;
@@ -10144,10 +9957,7 @@ impl Game {
             let host_start_action = self.steam_host_ls.is_some() && self.steam_manual_start_pending && !self.steam_manual_countdown;
             if ctx.mouse.button_just_pressed(MouseButton::Left) && !self.room_cfg_edit && btn_rect.contains(ui::mouse_design(ctx)) && (host_start_action || !locked) {
                 if host_start_action {
-                    self.steam_manual_countdown = true;
-                    self.steam_was_all_ready = true;
-                    self.steam_countdown = STEAM_READY_COUNTDOWN_SECS;
-                    eprintln!("[steam-host] host confirms underfull start (mouse click) -> {STEAM_READY_COUNTDOWN_SECS}s countdown");
+                    manual_click = true;
                 } else {
                     self.steam_local_ready = !self.steam_local_ready;
                     if !self.steam_local_ready {
@@ -10155,18 +9965,22 @@ impl Game {
                         self.steam_countdown = 0.0;
                     }
                     eprintln!("[steam-lobby] local ready = {} (mouse click)", self.steam_local_ready);
+                    self.accumulator = 0.0;
+                    return Ok(());
                 }
-                self.accumulator = 0.0;
-                return Ok(());
             }
         }
         let mut entered_config = false;
-        // 本机当前输入（房间阶段就用它做「在场信号」，对齐局域网 upload；与对局开始后一致）。
-        let presence_enc = game_core::netcode::encode_player_input(&PlayerInput::default());
         if let Some(cli) = self.steam_cli_ls.as_mut().filter(|_| !waiting_during_match) {
+            #[cfg(feature = "unified-ffa")]
+            let was_counting = self.steam_was_all_ready || self.steam_manual_ms > 0;
             // client：房间阶段用「就绪+在场+配好」合包持续上行（`RoomState`），走已证实可靠的输入在场通道。
             // 房间阶段 build_done 恒为 false（进配置后才置 true）。
-            let room_res = cli.send_room_state(self.steam_local_ready, false, /* build_done 已废弃：本流程用 all_cfgs+倒计时，不再用「配好」确认 */ &presence_enc);
+            #[cfg(feature = "unified-ffa")]
+            let room_res = cli.send_room_ready(self.steam_local_ready, self.room_rules.applied());
+            #[cfg(not(feature = "unified-ffa"))]
+            let room_res = cli.send_room_state(self.steam_local_ready, false,
+                &game_core::netcode::encode_player_input(&PlayerInput::default()));
             if let Err(e) = room_res {
                 if self.steam_last_sent_ready.is_none() {
                     eprintln!("[steam-client] send_room_state failed: {e:?}");
@@ -10177,8 +9991,6 @@ impl Game {
                 self.steam_last_sent_ready = Some(self.steam_local_ready);
             }
             // host 离开检测：每帧先累计“沉默”帧数；收不到 host 广播（RosterReady 心跳）累计，收到即清零。
-            self.steam_lobby_silent_ticks = self.steam_lobby_silent_ticks.saturating_add(1);
-            self.steam_lobby_join_ticks = self.steam_lobby_join_ticks.saturating_add(1);
             // 单次排空读 host 房间入包：StartConfig（进配置）与 RosterReady（界面）一次分类，绝不互吞。
             let mut rcv = [0u8; 256 * 1024];
             if let Ok((got_cfg, roster)) = cli.recv_room_inbox(&mut rcv) {
@@ -10187,8 +9999,7 @@ impl Game {
                     entered_config = true;
                 }
                 if let Some((entries, manual_ms)) = roster {
-                    self.steam_lobby_silent_ticks = 0; // 收到 host 广播 → 心跳正常。
-                    self.steam_lobby_heard_host = true;
+                    self.steam_room_clock.heard(room_now);
                     self.steam_roster_ready = entries.clone();
                     // 持久记录 host 广播的手动倒计时剩余毫秒（仅收到新快照时更新，避免没收到包的帧回退闪烁）。
                     self.steam_manual_ms = manual_ms;
@@ -10199,34 +10010,54 @@ impl Game {
                         entries.len() >= roster_cnt && entries.iter().all(|(_, r)| *r);
                 }
             }
-            let roster_all_ready = self.steam_roster_all_ready;
-            // client 端就绪倒计时：与 host 一致的缓冲，避免“一看到全员就绪就抢先进配置”。
-            // 正常路径由 host 倒计时归零广播 StartConfig（got_cfg）触发；此处兜底：若 StartConfig 小包被丢，
-            // 用可靠 RosterReady 启动同样长度的倒计时，归零后同样进配置，保证两端同时开始。
-            // 不满员手动倒计时期间 client 用 host 广播的 manual_ms 判锁定（最后 LOCK 秒内不可按 U 取消），
-            // 与 host 端锁定窗口一致，防止最后两秒有人取消导致两端不同步。
-            let locked = self.room_countdown_locked();
-            if !roster_all_ready && !locked {
-                self.steam_was_all_ready = false;
-                self.steam_countdown = 0.0;
-            } else if roster_all_ready && !self.steam_was_all_ready {
-                self.steam_was_all_ready = true;
-                self.steam_countdown = STEAM_READY_COUNTDOWN_SECS;
-                eprintln!("[steam-client] all ready -> countdown {}", self.steam_countdown);
+            #[cfg(feature = "unified-ffa")]
+            if !entered_config && cli.pending_len() > 0 {
+                return self.poll_unified_opening(ctx, &mut rcv);
             }
-            self.steam_all_ready = roster_all_ready || locked;
-            if self.steam_was_all_ready {
-                self.steam_countdown = (self.steam_countdown - dt.min(0.25) as f32).max(0.0);
-                if self.steam_countdown <= 0.0 {
-                    eprintln!("[steam-client] ready countdown zero -> config menu (StartConfig fallback)");
-                    entered_config = true;
+            let previous = self.steam_was_all_ready.then_some(self.steam_countdown);
+            let unified = cfg!(feature = "unified-ffa")
+                && self.match_cfg.game_mode == 1 && self.match_cfg.team_count == 1;
+            let remaining = steam::room_edit::client_full_countdown(
+                previous, self.steam_roster_all_ready, unified, dt,
+            );
+            if previous.is_none() && remaining.is_some() {
+                eprintln!("[steam-client] all ready -> countdown {STEAM_READY_COUNTDOWN_SECS}");
+            }
+            self.steam_was_all_ready = remaining.is_some();
+            self.steam_all_ready = remaining.is_some();
+            self.steam_countdown = remaining.unwrap_or_default();
+            #[cfg(feature = "unified-ffa")]
+            if unified {
+                if remaining.is_some() || self.steam_manual_ms > 0 {
+                    self.unified_gate.cancelled = false;
+                } else if was_counting {
+                    self.unified_gate.cancelled = true;
                 }
+            }
+            if !cfg!(feature = "unified-ffa") && remaining == Some(0.0) {
+                eprintln!("[steam-client] ready countdown zero -> config menu (StartConfig fallback)");
+                entered_config = true;
             }
         } else if let Some(host) = self.steam_host_ls.as_mut() {
             steam::refresh_takeover_authority(host, self.steam_lobby_id);
             // host：每帧 poll 收客户端（持续在场 + PlayerReady）；要求所有 client 在场 && 全体就绪。
             let mut rcv = [0u8; 256 * 1024];
+            #[cfg(feature = "unified-ffa")]
+            host.poll_ready_room(&mut rcv, self.room_rules.applied().unwrap_or_default());
+            #[cfg(not(feature = "unified-ffa"))]
             host.poll(&mut rcv);
+            use winit::keyboard::{Key, NamedKey};
+            let confirm = !chat_used && !panel_open && !self.room_cfg_edit
+                && (manual_click
+                    || ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Enter))
+                    || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("\r".into())));
+            #[cfg(feature = "unified-ffa")]
+            {
+                if self.match_cfg.game_mode == 1 && self.match_cfg.team_count == 1 {
+                    return self.tick_unified_opening(ctx, dt, self.steam_manual_start_pending && confirm);
+                }
+                self.unified_gate = Default::default();
+            }
             let all_present = host.saw_all_clients(); // 所有 expected client 都已上行过输入（满员在场）
             let all_clients_ready = host.all_clients_ready();
             let present = host.present_clients_count();
@@ -10248,16 +10079,11 @@ impl Game {
             // 给其他人一个可见的缓冲，期间任何人按 U 取消就绪都会撤销这次倒计时；
             // 归零后与满员路径共用同一段「set_participants + broadcast_start_config」。
             // 面板展开时回车归面板（邀请好友），这里让位，避免“想邀请却开局”。
-            if underfull_ready && !chat_used && !panel_open && !self.room_cfg_edit && !self.steam_manual_countdown {
-                use winit::keyboard::NamedKey;
-                let enter = ctx.keyboard.is_logical_key_just_pressed(&ggez::input::keyboard::Key::Named(NamedKey::Enter))
-                    || ctx.keyboard.is_logical_key_just_pressed(&ggez::input::keyboard::Key::Character("\r".into()));
-                if enter {
-                    self.steam_manual_countdown = true;
-                    self.steam_was_all_ready = true;
-                    self.steam_countdown = STEAM_READY_COUNTDOWN_SECS;
-                    eprintln!("[steam-host] host confirms underfull start ({present}/{expected} clients) -> {STEAM_READY_COUNTDOWN_SECS}s countdown");
-                }
+            if self.steam_manual_start_pending && confirm {
+                self.steam_manual_countdown = true;
+                self.steam_was_all_ready = true;
+                self.steam_countdown = STEAM_READY_COUNTDOWN_SECS;
+                eprintln!("[steam-host] host confirms underfull start ({present}/{expected} clients) -> {STEAM_READY_COUNTDOWN_SECS}s countdown");
             }
             // 手动倒计时期间有人取消就绪 / 有人离场 → 撤销（最后 LOCK 秒内锁定，忽略取消）。
             if self.steam_manual_countdown && !underfull_ready && !locked {
@@ -10294,8 +10120,7 @@ impl Game {
             }
             if !countdown_active && !locked {
                 // 节流诊断：每 ~120 帧打一次，说明“等了谁”（在场/就绪各几何），便于真机定位 Steam 联机卡点。
-                self.steam_lobby_wait_ticks = self.steam_lobby_wait_ticks.wrapping_add(1);
-                if self.steam_lobby_wait_ticks % 120 == 1 {
+                if self.steam_room_clock.log_due(room_now) {
                     let pres = host.present_clients_count();
                     let rdy = host.ready_clients_count();
                     let alive = host.connected_clients_count();
@@ -10308,25 +10133,16 @@ impl Game {
                 }
             }
         }
-        // client：host 提前离开（超过 N 帧收不到 host 广播）→ 显示「房主已离开」覆盖层，等用户确认再回主菜单
-        // （不再静默 reset_to_main_menu，避免用户一脸懵地回到主菜单）。
-        let host_missing = !waiting_during_match && self.steam_cli_ls.is_some()
-            && ((self.steam_lobby_heard_host
-                && self.steam_lobby_silent_ticks >= STEAM_LOBBY_SILENT_TIMEOUT_TICKS)
-                || (!self.steam_lobby_heard_host
-                    && self.steam_lobby_join_ticks >= STEAM_LOBBY_NEVER_HEARD_TIMEOUT_TICKS));
-        if host_missing {
-            eprintln!(
-                "[steam-client] host left (no heartbeat for {} ticks) -> show overlay",
-                self.steam_lobby_silent_ticks
-            );
-            self.steam_host_left_overlay = true;
+        if !waiting_during_match && !entered_config && self.steam_cli_ls.is_some()
+            && self.steam_room_clock.begin_wait_if_silent(room_now)
+        {
+            eprintln!("[steam-client] waiting for room owner after {:.3}s without heartbeat",
+                self.steam_room_clock.silent_for(room_now).as_secs_f64());
             self.accumulator = 0.0;
             return Ok(());
         }
         // host 与 client 都节流刷新成员名单（读到 lobby 实际成员，后者加入/离开都能看到）。
-        self.steam_roster_refresh_ticks = self.steam_roster_refresh_ticks.wrapping_add(1);
-        if self.steam_roster_refresh_ticks % 30 == 1 {
+        if self.steam_room_clock.roster_due(room_now) {
             self.steam_refresh_roster();
         }
         if entered_config {
@@ -10388,7 +10204,7 @@ impl Game {
             1 => {
                 eprintln!("[menu] Steam -> join lobby list");
                 self.steam_lobby_list = true;
-                self.steam_list_requested = false;
+                self.steam_search = steam::RoomSearch::Idle;
                 self.steam_list_lobbies = Vec::new();
                 self.steam_list_selection = 0;
             }
@@ -10658,6 +10474,19 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
+    fn clear_room_ready_view(&mut self) {
+        self.steam_last_sent_ready = None;
+        self.steam_was_all_ready = false;
+        self.steam_countdown = 0.0;
+        self.steam_manual_start_pending = false;
+        self.steam_manual_countdown = false;
+        self.steam_manual_ms = 0;
+        self.steam_roster_ready.clear();
+        self.steam_roster_all_ready = false;
+        self.steam_all_ready = false;
+    }
+
+    #[cfg(feature = "steam")]
     fn room_countdown_locked(&self) -> bool {
         let manual_ms = if self.steam_cli_ls.is_some() { self.steam_manual_ms } else { 0 };
         steam::room_edit::countdown_locked(self.steam_was_all_ready, self.steam_countdown, manual_ms)
@@ -10808,7 +10637,7 @@ impl Game {
             self.room_cfg_create_mode = false;
             self.room_cfg_edit = false;
             self.room_cfg_hint.clear();
-            self.steam_list_requested = false;
+            self.steam_search = steam::RoomSearch::Idle;
             self.steam_list_lobbies = Vec::new();
             self.steam_list_selection = 0;
             self.enter_steam_mode(ctx, true, players, Some(&name), Some(&note));
@@ -10857,47 +10686,55 @@ impl Game {
                 }
             }
         }
-        // 刷新节流：首次进入刷新一次；按 R 刷新需距上次 ≥ LOBBY_REFRESH_COOLDOWN_SECS（Steam 搜索接口限速，避免列表漂忽 1->0->1）。
-        let first = !self.steam_list_requested;
+        use net_steam::session::LobbyListProgress;
+        use steam::RoomSearch;
         let now = ctx.time.time_since_start().as_secs_f64();
-        let want_refresh = first || just('r') || just('R') || m_refresh;
-        if want_refresh && (first || now - self.steam_list_last_refresh >= LOBBY_REFRESH_COOLDOWN_SECS) {
-            self.steam_list_requested = true;
-            self.steam_list_searching = true;
+        let refresh = just('r') || just('R') || m_refresh;
+        if self.steam_search.should_start(refresh, now - self.steam_list_last_refresh) {
             self.steam_list_last_refresh = now;
-            // 发起异步列表拉取（S12：不 sleep，注册回调后返回；结果由下面 tick 推进）。
-            if let Some(sess) = self.steam_sess.as_mut() {
-                if let Err(e) = sess.start_list_lobbies(120) {
-                    eprintln!("[steam-list] start list failed: {e:?}");
-                }
+            self.steam_lobby_error = None;
+            self.steam_list_all.clear();
+            self.steam_apply_list_filter();
+            // Retry a failed Steam init only on an explicit user request.
+            if refresh && self.steam_sess.is_none() {
+                self.steam_session_tried = false;
+                self.steam_ensure_session();
             }
-        } else if want_refresh {
-            eprintln!("[steam-list] 刷新太快（Steam 搜索限速），请几秒后再按 R");
+            let started = self.steam_sess.as_mut()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+                .and_then(|sess| sess.start_list_lobbies(STEAM_LOBBY_LIST_BEATS));
+            self.steam_search = match started {
+                Ok(()) => RoomSearch::Searching,
+                Err(e) => {
+                    eprintln!("[steam-list] start list failed: {e:?}");
+                    RoomSearch::failure(&e)
+                }
+            };
         }
-        // 每帧推进异步列表拉取（无论是否刚刷新都要推进，直到 Done）。
-        if let Some(sess) = self.steam_sess.as_mut() {
-            match sess.tick_lobby_list() {
-                net_steam::session::LobbyListProgress::Done(Ok(mut list)) => {
-                    // 搜索结束：置回非搜索态，区分「搜索中」与「真无房间」。
-                    self.steam_list_searching = false;
+
+        if self.steam_search == RoomSearch::Searching {
+            match self.steam_sess.as_mut().map(|sess| sess.tick_lobby_list()) {
+                Some(LobbyListProgress::Done(Ok(mut list))) => {
+                    self.steam_search = RoomSearch::Complete;
                     list.retain(|lobby| lobby.version == Some(game_core::PROTOCOL_VERSION));
-                    // 人数已满的大厅仍显示但不可选（steamworks 加入会失败）；这里仅排序展示。
                     list.sort_by_key(|l| (l.members >= l.limit, l.members));
                     self.steam_list_all = list;
                     self.steam_apply_list_filter();
                     eprintln!("[steam-list] {} lobbies found", self.steam_list_lobbies.len());
                     if self.net_diag {
+                        eprintln!("[steam-list] elapsed_ms={:.1}", (now - self.steam_list_last_refresh) * 1000.0);
                         let ids: Vec<_> = self.steam_list_lobbies.iter().map(|lobby| lobby.id).collect();
                         eprintln!("[steam-list] visible_ids={ids:?}");
                     }
                 }
-                net_steam::session::LobbyListProgress::Done(Err(e)) => {
-                    self.steam_list_searching = false;
+                Some(LobbyListProgress::Done(Err(e))) => {
                     eprintln!("[steam-list] list failed: {e:?}");
-                    self.steam_list_all = Vec::new();
-                    self.steam_list_lobbies = Vec::new();
+                    self.steam_search = RoomSearch::failure(&e);
                 }
-                net_steam::session::LobbyListProgress::Pending | net_steam::session::LobbyListProgress::Idle => {}
+                Some(LobbyListProgress::Pending) => {}
+                Some(LobbyListProgress::Idle) | None => {
+                    self.steam_search = RoomSearch::Failed("Steam 不可用");
+                }
             }
         }
         if m_back || just('q') || just('Q') {
@@ -10981,6 +10818,10 @@ impl Game {
         if !self.steam_begin_lobby(kind) {
             // 会话缺失/发起失败 → 退回大厅主界面，等待用户重试。
             eprintln!("[steam-menu] enter_steam_mode: 无法发起大厅操作（会话缺失？）");
+            self.steam_lobby_error = Some(i18n::t("Steam 不可用").to_string());
+            if self.steam_rejoin_target.take().is_some() {
+                self.refresh_rejoin_prompt();
+            }
             self.app = AppState::MainMenu;
             self.steam_lobby_menu = true;
             self.steam_lobby_create = false;
@@ -11020,7 +10861,7 @@ impl Game {
                     sess.start_join_by_id(*id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS)
                 }
                 // 按 matchkey 和版本搜索+加入，两阶段共用 8 秒预算。
-                None => sess.start_find_and_join(480),
+                None => sess.start_find_and_join(STEAM_LOBBY_FIND_BEATS),
             },
         };
         match r {
@@ -11092,6 +10933,8 @@ impl Game {
                     } else {
                         // H1/H2：归队尝试失败且大厅已关 ⇒ 该局标 ended（不删历史），并**回退到上一条活跃**。
                         rejoin::mark_ended(&rejoin::default_path(), rj.lobby_id);
+                        #[cfg(feature = "unified-ffa")]
+                        self.forget_unified_return(rj.lobby_id);
                         self.menu_hint = i18n::t("上一局已结束").to_string();
                     }
                     self.refresh_rejoin_prompt();
@@ -11121,11 +10964,12 @@ impl Game {
         self.steam_replay_chat_advertised = false;
         let seed = 20260812u64;
         let res = (|| -> std::io::Result<()> {
-            let mut sess = self
+            let advertise_chat = !cfg!(feature = "unified-ffa") && self.replay_chat_recording_enabled();
+            // Borrow the menu session for all fallible checks. Only transfer it after acceptance.
+            let sess = self
                 .steam_sess
-                .take()
+                .as_mut()
                 .ok_or_else(|| std::io::Error::other("steam 会话丢失"))?;
-            self.steam_lobby_id = Some(lobby.raw());
             let n: usize;
             match kind {
                 SteamLobbyPending::Host { players } => {
@@ -11147,7 +10991,7 @@ impl Game {
                     let rules = self.match_cfg.to_meta_string();
                     sess.host_set_cfg(&rules)?;
                     self.room_rules = steam::room_edit::RoomRules::published(rules);
-                    if self.replay_chat_recording_enabled() {
+                    if advertise_chat {
                         self.steam_replay_chat_advertised = sess.transport.matchmaking()
                             .set_lobby_data(lobby, replay::CHAT_CAPTURE_LOBBY_KEY, "1");
                         if !self.steam_replay_chat_advertised {
@@ -11167,7 +11011,8 @@ impl Game {
                     self.steam_roster = roster;
                     n = players.max(1) as usize;
                     let ids: Vec<Option<u64>> = sess.identities().iter().skip(1).map(|(_, v)| Some(*v)).collect();
-                    let transport = sess.into_transport();
+                    let transport = self.steam_sess.take()
+                        .ok_or_else(|| std::io::Error::other("steam 会话丢失"))?.into_transport();
                     let mut host_ls = net::lockstep::HostLockstep::new(transport, n, true);
                     host_ls.set_client_identities(&ids);
                     self.steam_host_ls = Some(host_ls);
@@ -11185,15 +11030,12 @@ impl Game {
                             game_core::PROTOCOL_VERSION
                         );
                         eprintln!("[steam-join] {msg}");
-                        // 退房，避免以不兼容版本留在房里。
-                        sess.transport.matchmaking().leave_lobby(lobby);
                         return Err(std::io::Error::other(msg));
                     }
                     let lobby_owner = sess.host_steam_id().unwrap_or(0);
                     let host_id = if let Some(history) = rejoin.as_ref() {
                         let members = net_steam::session::lobby_member_ids(&sess.transport, lobby.raw());
                         let Some(target) = history.recovery_host(lobby_owner, &members) else {
-                            sess.transport.matchmaking().leave_lobby(lobby);
                             return Err(std::io::Error::other(i18n::t("无法确定新主机，已返回主菜单").to_string()));
                         };
                         eprintln!("[steam-rejoin] lobby_owner={lobby_owner} recovery_host={target}");
@@ -11215,7 +11057,6 @@ impl Game {
                         ..MatchConfig::default()
                     };
                     self.match_cfg = self.room_rules.join(sess.lobby_cfg(), fallback);
-                    self.sync_room_rule_fields();
                     if self.room_rules.has_rules() {
                         eprintln!("[cfg] 已对齐 host 房间设置（{} 字节）", self.match_cfg.to_meta_string().len());
                     } else {
@@ -11230,21 +11071,22 @@ impl Game {
                         roster.push((slot, name, id));
                     }
                     self.steam_roster = roster;
-                    let transport = sess.into_transport();
+                    let transport = self.steam_sess.take()
+                        .ok_or_else(|| std::io::Error::other("steam 会话丢失"))?.into_transport();
+                    self.sync_room_rule_fields();
                     self.steam_cli_ls = Some(net::lockstep::ClientLockstep::new(
                         transport,
                         my_slot,
                         net::transport::Peer::Steam { id: host_id, conn: None },
                     ));
                     self.steam_host_ls = None;
-                    // 新加入：重置“心跳/宽限”计数（未听到 host 时走较长宽限，避免 P2P 未建立就误判 host 离开）。
-                    self.steam_lobby_silent_ticks = 0;
-                    self.steam_lobby_heard_host = false;
-                    self.steam_lobby_join_ticks = 0;
                     self.app = AppState::SteamJoin { lobby_id: None };
                     n = total.max(2);
                 }
             }
+            // Establish a per-room fallback. Clients refresh the actual limit
+            // from the lobby before advertising presence or taking over.
+            self.room_meta.player_limit = n as u32;
             self.world = game_core::world::World::new(n.max(1) as u32, seed);
             self.world.configure_mode(self.match_mode);
         self.world.configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
@@ -11260,6 +11102,14 @@ impl Game {
         })();
         if let Err(e) = res {
             eprintln!("[steam-menu] failed to enter steam mode: {e:?}");
+            if let Some(sess) = self.steam_sess.as_mut() {
+                sess.reject_lobby();
+            }
+            self.steam_lobby_id = None;
+            self.steam_replay_chat_advertised = false;
+            if rejoin.is_some() {
+                self.refresh_rejoin_prompt();
+            }
             self.steam_lobby_error = Some(i18n::tf("进入房间失败：{err}", &[("err", e.to_string())]));
             self.app = AppState::MainMenu;
             self.steam_lobby_menu = true;
@@ -11272,18 +11122,15 @@ impl Game {
         }
         // 进入房间/就绪界面（无需再手动输入房间号）。
         self.steam_lobby_error = None;
+        self.steam_lobby_id = Some(lobby.raw());
+        self.steam_room_clock = steam::room_time::RoomClock::enter(ctx.time.time_since_start());
+        self.steam_rejoin_probe = Default::default();
+        self.steam_lobby_pending_since = None;
         self.steam_lobby_menu = false;
         self.steam_in_lobby = true;
         self.steam_active = true;
         self.steam_local_ready = false;
-        self.steam_was_all_ready = false;
-        self.steam_manual_start_pending = false;
-        self.steam_manual_countdown = false;
-        self.steam_manual_ms = 0;
-        self.steam_roster_ready = Vec::new();
-        self.steam_roster_all_ready = false;
-        self.steam_all_ready = false;
-        self.steam_countdown = 0.0;
+        self.clear_room_ready_view();
         self.pre_game_config = false; // 由房间就绪 → StartConfig → true
         self.net_cfg = NetCfgSync::Idle;
         self.net_link = None;
@@ -11332,6 +11179,11 @@ impl Game {
                 .position(|&x| x == rj.my_steam_id)
                 .unwrap_or(0) as u8;
             eprintln!("[steam-rejoin] joined lobby, start handshake (lobby={})", rj.lobby_id);
+            #[cfg(feature = "unified-ffa")]
+            if self.unified_away.is_some() {
+                self.begin_unified_return(rj, ctx.time.time_since_start().as_secs_f64());
+                return;
+            }
         }
         // 新会话：判活计时从“现在”开始（若 3s 内没收到 host 包/权威帧则判掉线）；
         // 注意这里的“现在”——不能置 0.0（= 不启用），否则首包丢失时会永远不判掉线。
@@ -11344,6 +11196,7 @@ impl Game {
     /// R5c：把已确认的对局房主写入归队历史。
     #[cfg(feature = "steam")]
     pub(crate) fn persist_rejoin_session(&self) {
+        if self.unified_active() { return; }
         // A retargeted peer has no confirmed World until the handshake completes.
         if self.steam_in_lobby || self.steam_migrating || self.steam_rejoin_handshaking {
             return;
@@ -12051,8 +11904,12 @@ impl Game {
 
     fn settings_detail_text(&self) -> Option<String> {
         match SETTINGS_ROWS.get(self.settings_row).map(|row| row.0) {
-            Some(SetRow::RecordReplay) => return Some(i18n::t("作为 Steam 自由混战房主时保存录像").to_owned()),
-            Some(SetRow::RecordReplayChat) => return Some(i18n::t("同时开启录像；开打前提示参赛者").to_owned()),
+            Some(SetRow::RecordReplay) => return Some(i18n::t(if cfg!(feature = "unified-ffa") {
+                "在本机保存 Steam 自由混战录像，房主和玩家均可使用"
+            } else { "作为 Steam 自由混战房主时保存录像" }).to_owned()),
+            Some(SetRow::RecordReplayChat) => return Some(i18n::t(if cfg!(feature = "unified-ffa") {
+                "同时开启本机录像，另存本机看到的对战聊天"
+            } else { "同时开启录像；开打前提示参赛者" }).to_owned()),
             _ => {}
         }
         let pack = self.selected_pack()?;
@@ -12192,6 +12049,11 @@ impl Game {
 
     /// 静音：只走自定义绑定（默认 `F10`）。
     fn mute_just(&self, ctx: &Context) -> bool {
+        // A global Enter binding must not also fire when opening chat with Shift+Enter.
+        #[cfg(feature = "steam")]
+        if self.lobby_chat.claims_binding(self.frame, self.local_settings.key_mute) {
+            return false;
+        }
         self.bind_just(ctx, local_settings::BindAction::Mute)
     }
 
@@ -13843,11 +13705,11 @@ impl Game {
         let (sw, sh) = ui::view_size(ctx);
         let cx = sw / 2.0;
         let cy = sh / 2.0;
-        let waiting = self.steam_host_wait_ticks < STEAM_LOBBY_HOST_TRANSFER_TIMEOUT_TICKS;
-        draw_text(&mut canvas, ctx, "房主已断开", 44.0, graphics::Color::from_rgb(255, 130, 120), Point2 { x: cx, y: cy - 40.0 }, true)?;
-        if waiting {
-            let secs = (STEAM_LOBBY_HOST_TRANSFER_TIMEOUT_TICKS.saturating_sub(self.steam_host_wait_ticks)) / 60;
-            let line = format!("正在等待 Steam 移交房主…（最多约 {secs}s）");
+        let remaining = self.steam_room_clock.remaining(ctx.time.time_since_start());
+        draw_text(&mut canvas, ctx, "暂未收到房主回应", 44.0, graphics::Color::from_rgb(255, 130, 120), Point2 { x: cx, y: cy - 40.0 }, true)?;
+        if !remaining.is_zero() {
+            let secs = remaining.as_secs_f64().ceil() as u64;
+            let line = format!("等待恢复通信或 Steam 移交房主…（最多约 {secs}s）");
             draw_text(&mut canvas, ctx, &line, 22.0, graphics::Color::from_rgb(200, 205, 215), Point2 { x: cx, y: cy + 8.0 }, true)?;
             draw_text(&mut canvas, ctx, "Steam 会自动把房主移交给仍在线的成员（约需数十秒）", 20.0, graphics::Color::from_rgb(170, 178, 190), Point2 { x: cx, y: cy + 44.0 }, true)?;
         } else {
@@ -13882,10 +13744,10 @@ impl Game {
         } else {
             i18n::t(game_core::meta::MatchState::mode_name(self.steam_list_mode_filter)).to_string()
         };
-        let status = if self.steam_list_searching {
-            "搜索中…".to_string()
-        } else {
-            i18n::tf("模式：[{mode}]    共 {n} 个", &[("mode", filter_name), ("n", self.steam_list_lobbies.len().to_string())])
+        let status = match self.steam_search {
+            steam::RoomSearch::Idle | steam::RoomSearch::Searching => i18n::t("搜索中…").to_string(),
+            steam::RoomSearch::Failed(_) => String::new(),
+            steam::RoomSearch::Complete => i18n::tf("模式：[{mode}]    共 {n} 个", &[("mode", filter_name), ("n", self.steam_list_lobbies.len().to_string())]),
         };
         ui::text_right(canvas, ctx, &status, 18.0, ui::theme::text_dim(), sw - pad, sh * 0.11)?;
 
@@ -13902,7 +13764,9 @@ impl Game {
 
         if self.steam_list_lobbies.is_empty() {
             // 空态（搜索中 / 筛选无结果 / 真没有）——与旧文案一致
-            let (title, sub, col) = if self.steam_list_searching {
+            let (title, sub, col) = if let steam::RoomSearch::Failed(reason) = self.steam_search {
+                (reason, "请检查 Steam 连接，按 R 重新搜索", Color::from_rgb(255, 130, 120))
+            } else if self.steam_search != steam::RoomSearch::Complete {
                 ("搜索中…", "正在向 Steam 查询公开房间，请稍候", ui::theme::text())
             } else if self.steam_list_mode_filter != 0 && !self.steam_list_all.is_empty() {
                 ("（无此模式的房间）", "按 F 切换筛选条件，或 R 重新搜索", ui::theme::ok())
@@ -14138,20 +14002,10 @@ enum LearnAction {
     Tree(game_core::skill::CastKey),
     /// 选中树内第 i 个技能（点击名称=查看详情，不直接购买）
     Skill(usize),
-    /// 购买/升级当前选中的技能：未购买则花钱购买（1 级），已购买则升级（等价 `=` 键）
-    BuySelected,
-    /// 切换技能 A/B 形态
-    Form(game_core::skill::SkillId),
+    /// 点击时保留绘制按钮所对应的玩家、轮次和操作，不重新解释当前选项。
+    Order(ShopOrder),
     /// 商店：选中某一行查看详情（不直接买卖）
     ShopSelect(game_core::item::ItemId),
-    /// 商店详情：购买/升级该物品（等价 `=`/回车）
-    ShopBuy(game_core::item::ItemId),
-    /// 商店详情：卖出该物品（等价 退格/Delete）
-    ShopSell(game_core::item::ItemId),
-    /// 成长：确认购买当前选中项（等价 `=`）
-    GrowthConfirm,
-    /// 技能详情：用乔丹之石突破该技能**所在槽**的上限（+2；每次 5G，可反复）。
-    JordanBreak(game_core::skill::SkillId),
     /// 购买精通（0=生命 1=范围 2=射程 3=背包）
     Mastery(usize),
     /// 切换到第 i 页
@@ -14497,12 +14351,6 @@ struct ShopRow {
     sell: Option<game_core::item::ItemId>,
     /// 选中时显示的描述。
     desc: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShopTrade {
-    Buy,
-    Sell,
 }
 
 impl ShopRow {
@@ -14924,6 +14772,16 @@ fn main() -> GameResult {
     // 解析命令行（可选直通入口）：--join <host:port> / --host <port> [--players N] / --solo。
     // 若无任一参数 → 进主菜单选择。
     let args: Vec<String> = std::env::args().collect();
+    // The packaging script queries the staged binary before any window,
+    // settings, Steam initialization or connection to a lobby.
+    if args.get(1).is_some_and(|arg| arg == "--steam-build-info") {
+        println!(
+            "app_id={} protocol={} unified_ffa={} demo={} steam={} gui={}",
+            appid::APP_ID, game_core::PROTOCOL_VERSION, cfg!(feature = "unified-ffa"),
+            appid::IS_DEMO, cfg!(feature = "steam"), cfg!(feature = "gui"),
+        );
+        return Ok(());
+    }
     #[cfg(feature = "bot-lab")]
     if args.get(1).is_some_and(|arg| arg == "--bot-duel") {
         return bot_lab::run(&args[2..]).map_err(ggez::GameError::CustomError);

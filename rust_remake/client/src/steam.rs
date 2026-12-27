@@ -22,15 +22,44 @@
 use super::*;
 
 #[cfg(feature = "steam")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomSearch {
+    Idle,
+    Searching,
+    Complete,
+    Failed(&'static str),
+}
+
+#[cfg(feature = "steam")]
+impl RoomSearch {
+    pub(crate) fn should_start(self, refresh: bool, elapsed: f64) -> bool {
+        match self {
+            Self::Idle => true,
+            Self::Searching => false,
+            _ => refresh && elapsed >= LOBBY_REFRESH_COOLDOWN_SECS,
+        }
+    }
+
+    pub(crate) fn failure(error: &std::io::Error) -> Self {
+        Self::Failed(match error.kind() {
+            std::io::ErrorKind::TimedOut => "搜索房间超时",
+            std::io::ErrorKind::NotConnected => "Steam 不可用",
+            _ => "搜索房间失败",
+        })
+    }
+}
+
+#[cfg(feature = "steam")]
 mod checkpoint;
 #[cfg(feature = "steam")]
 pub(super) mod room_edit;
 #[cfg(feature = "steam")]
+pub(super) mod room_time;
+#[cfg(feature = "steam")]
 pub(super) use checkpoint::Checkpoint;
 
-// Exercise the unified timeline offline and in the opt-in three-PC test only.
-#[cfg(all(feature = "steam", test))]
-mod timeline;
+#[cfg(any(feature = "unified-ffa", all(feature = "steam", test)))]
+pub(super) mod timeline;
 #[cfg(all(feature = "steam", test))]
 pub(super) mod test_wire;
 
@@ -693,7 +722,7 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
-    pub(crate) fn steam_check_nonparticipant_handoff(&self) -> bool {
+    pub(crate) fn steam_check_nonparticipant_handoff(&mut self, now: std::time::Duration) -> bool {
         let (Some(lid), Some(cli)) = (self.steam_lobby_id, self.steam_cli_ls.as_ref()) else {
             return false;
         };
@@ -708,7 +737,7 @@ impl Game {
             return false;
         }
         // Throttle ownership checks, including transient SDK failures.
-        if self.frame % 30 == 1 && self.steam_servers_online() {
+        if self.steam_servers_online() && self.steam_room_clock.handoff_due(now) {
             let owner = mm.lobby_owner(lobby).raw();
             if owner == me {
                 let members = net_steam::session::lobby_member_ids(t, lid);
@@ -889,7 +918,7 @@ impl Game {
         let status = if self.steam_in_lobby {
             let (name, _) = self.steam_current_room_info();
             let n = self.steam_roster.len();
-            let limit = self.world.players.len().max(n);
+            let limit = room_edit::room_capacity(self.room_meta.player_limit, n);
             i18n::tf(
                 "房间「{name}」{n}/{limit} 等待中",
                 &[("name", name), ("n", n.to_string()), ("limit", limit.to_string())],
@@ -1033,21 +1062,9 @@ impl Game {
         match crate::replay::Recorder::start(path, id, crate::STEAM_SEED, host.next_seq(), &self.world, &self.meta) {
             Ok((recorder, path)) => {
                 crate::logging::log(&format!("[replay] match_id={id} path={}", path.display()));
-                if self.replay_chat_recording_enabled() && self.steam_replay_chat_advertised {
-                    let lobby = net_steam::steamworks::LobbyId::from_raw(id.lobby);
-                    let matchmaking = host.transport_ref().matchmaking();
-                    let all_notified = host.participant_ids(self.steam_my_id).into_iter()
-                        .filter(|&peer| peer != self.steam_my_id)
-                        .all(|peer| matchmaking.get_lobby_member_data(
-                            lobby, net_steam::steamworks::SteamId::from_raw(peer),
-                            crate::replay::CHAT_CAPTURE_SEEN_KEY,
-                        ).as_deref() == Some("1"));
-                    if all_notified {
-                        self.steam_replay_chat = Some((path, Default::default()));
-                    } else {
-                        eprintln!("[replay-chat] participant notice acknowledgement missing; capture disabled");
-                    }
-                }
+                self.steam_replay_chat = crate::replay::ChatCapture::start(
+                    self.replay_chat_recording_enabled(), self.steam_replay_chat_advertised,
+                ).map(|chat| (path, chat));
                 self.steam_replay = Some(recorder);
             }
             Err(error) => crate::logging::log(&format!("[replay] match_id={id} could not record: {error}")),
@@ -1305,6 +1322,8 @@ impl Game {
                     .name();
                 eprintln!("[steam] session ready, display name='{}'", self.steam_my_display_name);
                 self.steam_sess = Some(s);
+                #[cfg(feature = "unified-ffa")]
+                self.load_unified_checkpoint();
             }
             Err(e) => eprintln!("[steam] session init failed (邀请将不可用): {e:?}"),
         }
@@ -1336,6 +1355,30 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "steam")]
+    #[test]
+    fn room_search_never_supersedes_an_active_request() {
+        use super::RoomSearch::*;
+        assert!(Idle.should_start(false, 0.0));
+        assert!(!Searching.should_start(true, 30.0));
+        for state in [Complete, Failed("error")] {
+            assert!(!state.should_start(false, 30.0));
+            assert!(!state.should_start(true, 0.1));
+            assert!(state.should_start(true, super::LOBBY_REFRESH_COOLDOWN_SECS));
+        }
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn search_timeout_missing_session_and_failed_call_are_not_empty_results() {
+        use super::RoomSearch;
+        use std::io::{Error, ErrorKind};
+        let failed = |kind| RoomSearch::failure(&Error::from(kind));
+        assert_eq!(failed(ErrorKind::TimedOut), RoomSearch::Failed("搜索房间超时"));
+        assert_eq!(failed(ErrorKind::NotConnected), RoomSearch::Failed("Steam 不可用"));
+        assert_eq!(failed(ErrorKind::Other), RoomSearch::Failed("搜索房间失败"));
+    }
+
     #[test]
     fn takeover_online_players_exclude_departed_successor_without_admitting_guests() {
         let online = [100, 200, 300, 400];

@@ -2,6 +2,7 @@
 //! Only generates this machine's inputs. No client predicts frame contents.
 use super::super::{Action, Phase, Rejection, ShopRejection};
 use super::*;
+use crate::shop_input::{Offers, ShopOrder};
 use game_core::item::ItemId::{Boots1, Boots2};
 use game_core::shop::ShopCommand::*;
 use game_core::skill::{CastKey, SkillId::S008};
@@ -38,43 +39,59 @@ impl<T: Transport> super::handoff::Side<T> {
     }
 }
 
+fn from_button(slot: u8, order: ShopOrder) -> Action {
+    let (round, command) = order.resolve(slot.into()).unwrap();
+    Action::Shop { round, command }
+}
+
 fn samples(slot: u8, t: &Timeline, last_tick_order: bool) -> Vec<Action> {
     let seq = t.next_seq;
     if seq >= BASELINE {
         return later_samples(slot, t, last_tick_order);
     }
-    let order = |command| Action::Shop { round: 1, command };
     let mut actions = Vec::new();
     if seq == 1 {
-        let upgrade = |from_level| Upgrade {
-            skill: S008,
-            from_level,
+        let menu = Offers::for_player(&t.meta, slot.into()).unwrap();
+        // Deliberately enqueue future levels and a duplicate behind the
+        // real learn button to exercise the FIFO across several frames.
+        let upgrade = |from_level| {
+            menu.order(Upgrade {
+                skill: S008,
+                from_level,
+            })
         };
         let commands = match slot {
-            0 => vec![Learn(S008), upgrade(1), upgrade(1), upgrade(2)],
+            0 => vec![
+                menu.skill(S008).unwrap(),
+                upgrade(1),
+                upgrade(1),
+                upgrade(2),
+            ],
             1 => vec![
-                BuyItem(Boots1),
-                SellItem(Boots1),
-                BuyItem(Boots1),
-                BuyItem(Boots2),
+                menu.order(BuyItem(Boots1)),
+                menu.order(SellItem(Boots1)),
+                menu.order(BuyItem(Boots1)),
+                menu.order(BuyItem(Boots2)),
             ],
-            2 => vec![
-                SetForm {
-                    skill: S008,
-                    alternate: true,
-                },
-                Learn(S008),
-            ],
+            2 => vec![menu.form(S008).unwrap(), menu.skill(S008).unwrap()],
             _ => unreachable!(),
         };
-        actions.extend(commands.into_iter().map(order));
+        actions.extend(commands.into_iter().map(|o| from_button(slot, o)));
     }
     if slot == 0 && seq == 299 {
+        let menu = Offers::for_player(&t.meta, slot.into()).unwrap();
         // The second order would need seq 300. Never carry it into battle.
-        actions.extend([order(BuyItem(Boots1)), order(SellItem(Boots1))]);
+        for cmd in [BuyItem(Boots1), SellItem(Boots1)] {
+            actions.push(from_button(slot, menu.order(cmd)));
+        }
     }
     if seq == 300 {
-        actions.push(order(BuyItem(Boots1)));
+        // A deliberately late packet. The GUI no longer offers a button.
+        assert!(Offers::for_player(&t.meta, slot.into()).is_none());
+        actions.push(Action::Shop {
+            round: 1,
+            command: BuyItem(Boots1),
+        });
     }
     if (500..540).contains(&seq) {
         actions.push(Action::Battle {
@@ -113,9 +130,12 @@ fn later_samples(slot: u8, t: &Timeline, last_tick_order: bool) -> Vec<Action> {
                 _ => unreachable!(),
             };
             // The older request is affordable and would otherwise succeed.
-            for r in [round - 1, round] {
-                actions.push(Action::Shop { round: r, command });
-            }
+            actions.push(Action::Shop {
+                round: round - 1,
+                command,
+            });
+            let menu = Offers::for_player(&t.meta, slot.into()).unwrap();
+            actions.push(from_button(slot, menu.order(command)));
         }
         Phase::Battle => {
             let round = t.meta.round;

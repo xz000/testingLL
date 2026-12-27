@@ -22,6 +22,84 @@ fn start() -> Timeline {
     Timeline::start(config(), 3, STEAM_SEED).unwrap()
 }
 
+#[test]
+fn gui_shop_and_authoritative_frames_build_the_same_battle_world() {
+    use crate::shop_input::{Offers, ShopOrder};
+    let settings = MatchConfig {
+        starting_gold: 500,
+        ..config()
+    };
+    let mut peer = Timeline::start(settings.clone(), 3, STEAM_SEED).unwrap();
+    let (mut world, mut local) = initial_steam_state(
+        3,
+        STEAM_SEED,
+        settings.game_mode,
+        settings.base_regen,
+        settings,
+    );
+    local.begin_first_round_config();
+    // A non-host slot, with the same displayed button surviving a keyboard
+    // confirmation. Feed bytes into apply_frame, including rejected orders.
+    let slot = 2;
+    let mut tick =
+        |order: ShopOrder, meta: &mut MatchState, expected: Result<(), ShopRejection>| {
+            assert_eq!(order.apply_local(slot, meta, &mut world), expected);
+            let (round, command) = order.resolve(slot).unwrap();
+            let frame = vec![
+                (0, Action::Idle.encode()),
+                (1, Action::Idle.encode()),
+                (2, Action::Shop { round, command }.encode()),
+            ];
+            let rejected = peer.apply_frame(peer.next_seq, &frame).unwrap();
+            let wanted: Vec<_> = expected
+                .err()
+                .map(|r| (2, Rejection::Shop(r)))
+                .into_iter()
+                .collect();
+            assert_eq!(rejected, wanted);
+            assert_eq!(peer.meta.profiles, meta.profiles);
+        };
+    let menu = |m: &MatchState| Offers::for_player(m, slot).unwrap().skill(S008).unwrap();
+    let form = Offers::for_player(&local, slot)
+        .unwrap()
+        .form(S008)
+        .unwrap();
+    tick(form, &mut local, Ok(()));
+    tick(form, &mut local, Err(ShopRejection::StaleOffer));
+    for _ in 0..=game_core::skill::DefTable::max_level(S008) {
+        let displayed = menu(&local);
+        tick(displayed, &mut local, Ok(()));
+        tick(displayed, &mut local, Err(ShopRejection::StaleOffer));
+    }
+    for index in 0..4 {
+        let order = Offers::for_player(&local, slot)
+            .unwrap()
+            .research(index)
+            .unwrap();
+        tick(order, &mut local, Ok(()));
+        tick(order, &mut local, Err(ShopRejection::StaleOffer));
+    }
+    for command in [
+        BuyItem(Boots1),
+        SellItem(Boots1),
+        BuyItem(Boots1),
+        BuyItem(Boots2),
+    ] {
+        let order = Offers::for_player(&local, slot).unwrap().order(command);
+        tick(order, &mut local, Ok(()));
+    }
+    assert_eq!(world.players[2].items, [Boots2]);
+    assert_eq!(world.players[2].mastery, [1, 1, 1]);
+    assert!(world.players[2].forms[S008.as_u32() as usize]);
+    assert!(peer.world.players[2].items.is_empty());
+    idle_until(&mut peer, 300);
+    local.learn_remaining = 0.0;
+    local.finish_first_round_config();
+    prepare_battle_world(&mut world, &local);
+    assert!(peer.meta.to_bytes() == local.to_bytes());
+    assert!(world_to_bytes(&peer.world) == world_to_bytes(&world));
+}
+
 fn shop(round: u32, command: ShopCommand) -> Action {
     Action::Shop { round, command }
 }

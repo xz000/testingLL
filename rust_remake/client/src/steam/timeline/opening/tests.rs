@@ -9,7 +9,7 @@ fn peer(id: u64) -> Peer {
     Peer::Steam { id, conn: None }
 }
 
-fn room() -> (Mailbox, Host, Client, Client) {
+pub(super) fn room() -> (Mailbox, Host, Client, Client) {
     let mail = Mailbox::default();
     let wire = |id| MemoryTransport {
         peer: peer(id),
@@ -24,7 +24,7 @@ fn room() -> (Mailbox, Host, Client, Client) {
 
 const DT: f64 = 1.0 / 60.0;
 
-pub(in crate::steam::timeline) fn setup() -> Opening {
+pub(super) fn setup() -> Opening {
     Opening {
         lobby: 900,
         match_id: 1,
@@ -34,7 +34,7 @@ pub(in crate::steam::timeline) fn setup() -> Opening {
     }
 }
 
-fn ready(host: &mut Host, b: &mut Client, c: &mut Client) {
+pub(super) fn ready(host: &mut Host, b: &mut Client, c: &mut Client) {
     let idle = game_core::netcode::encode_player_input(&crate::PlayerInput::default());
     b.send_room_state(true, false, &idle).unwrap();
     c.send_room_state(true, false, &idle).unwrap();
@@ -46,7 +46,7 @@ fn receive(client: &mut Client, me: u64) -> Option<Started> {
     Started::poll(client, 900, 100, me, &mut [0; 4096]).unwrap()
 }
 
-fn commit(host: &mut Host, opening: &Opening) -> (u64, FrameData) {
+pub(super) fn commit(host: &mut Host, opening: &Opening) -> (u64, FrameData) {
     let mut clock = HostCountdown::default();
     for _ in 0..19 {
         assert!(clock.tick(host, opening, true, false, 0.25).is_none());
@@ -232,6 +232,80 @@ fn leave_does_not_count_as_lobby_presence() {
         .try_emit_opening(&record.players, record.encode())
         .is_none());
     assert_eq!(host.next_seq(), 0);
+}
+
+#[test]
+fn old_ready_cannot_start_a_full_room_after_host_edits_rules() {
+    let (_, mut host, mut b, mut c) = room();
+    let mut record = setup();
+    let old = record.rules.to_meta_string();
+    let mut clock = HostCountdown::default();
+    let mut buf = [0; 4096];
+    for cli in [&mut b, &mut c] {
+        cli.send_room_ready(true, Some(&old)).unwrap();
+    }
+    host.poll_ready_room(&mut buf, &old);
+    assert!(host.ready_for_opening(&record.players));
+    assert!(clock.tick(&mut host, &record, true, false, 0.25).is_none());
+
+    record.rules.starting_gold = 77;
+    let new = record.rules.to_meta_string();
+    // Revoke old results even before the first updated P2P heartbeat arrives.
+    host.poll_ready_room(&mut buf, &new);
+    assert_eq!(host.ready_clients_count(), 0);
+    assert!(clock.tick(&mut host, &record, false, false, 0.25).is_none());
+    // B knows the new rules, C is still seeing the old lobby for six seconds.
+    for _ in 0..24 {
+        b.send_room_ready(true, Some(&new)).unwrap();
+        c.send_room_ready(true, Some(&old)).unwrap();
+        host.poll_ready_room(&mut buf, &new);
+        assert_eq!(host.present_clients_count(), 2);
+        assert_eq!(host.ready_clients_count(), 1);
+        assert!(clock.tick(&mut host, &record, true, false, 0.25).is_none());
+        assert!(clock.pending.is_none());
+    }
+    assert_eq!(host.next_seq(), 0);
+    assert!(receive(&mut b, 200).is_none() && receive(&mut c, 300).is_none());
+
+    // Wait a full new countdown, then consume the actual opening on both peers.
+    c.send_room_ready(true, Some(&new)).unwrap();
+    host.poll_ready_room(&mut buf, &new);
+    for _ in 0..19 {
+        assert!(clock.tick(&mut host, &record, true, false, 0.25).is_none());
+    }
+    let (seq, frame) = clock.tick(&mut host, &record, true, false, 0.25).unwrap();
+    let a = Started::apply(900, 100, 100, seq, &frame).unwrap();
+    let b = receive(&mut b, 200).unwrap();
+    let c = receive(&mut c, 300).unwrap();
+    assert!(a.timeline.meta.profiles.iter().all(|p| p.gold == 77));
+    assert!(a.timeline.save() == b.timeline.save() && a.timeline.save() == c.timeline.save());
+}
+
+#[test]
+fn rules_bound_room_cannot_accept_a_preview_or_a_standalone_ready() {
+    let (_, mut host, mut b, mut c) = room();
+    let record = setup();
+    let rules = record.rules.to_meta_string();
+    let mut buf = [0; 4096];
+    b.send_room_ready(true, None).unwrap();
+    c.send_room_ready(true, Some("")).unwrap();
+    host.poll_ready_room(&mut buf, &rules);
+    assert!(host.saw_all_clients());
+    assert_eq!(host.ready_clients_count(), 0);
+    b.send_ready_state(true).unwrap();
+    c.send_room_state(true, false, &[0]).unwrap();
+    host.poll_ready_room(&mut buf, &rules);
+    assert_eq!(host.ready_clients_count(), 0);
+    for cli in [&mut b, &mut c] {
+        cli.send_room_ready(true, Some(&rules)).unwrap();
+    }
+    host.poll_ready_room(&mut buf, &rules);
+    assert!(host.ready_for_opening(&record.players));
+    b.send_ready_state(false).unwrap();
+    c.send_room_ready(false, Some(&rules)).unwrap();
+    host.poll_ready_room(&mut buf, &rules);
+    assert!(host.saw_all_clients());
+    assert_eq!(host.ready_clients_count(), 0);
 }
 
 #[test]

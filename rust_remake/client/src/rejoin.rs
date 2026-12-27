@@ -253,6 +253,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unified-ffa")]
+    fn release_does_not_offer_rejoin_for_legacy_or_playtest_matches() {
+        let key = "remake_arena_v1";
+        let current = sample(7, false, 9900);
+        for version in [115, 118, 10_119] {
+            let mut old = sample(8, false, 9999);
+            old.protocol_version = version;
+            assert_eq!(select_for_menu(vec![old.clone()], 10_000, Some(120), key), (None, Some(version)));
+            assert_eq!(
+                select_for_menu(vec![current.clone(), old], 10_000, Some(120), key),
+                (Some(current.clone()), None)
+            );
+        }
+    }
+
+    #[test]
     fn menu_finds_older_eligible_session_behind_newer_unusable_entries() {
         let live = sample(1, false, 9_900);
         let mut incompatible = sample(2, false, 9_999);

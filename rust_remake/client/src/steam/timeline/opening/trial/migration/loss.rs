@@ -1,11 +1,136 @@
 //! Offline fault model. Cut A's delivery to either survivor independently.
 //! A's copy below is an oracle for assertions only, never used by a successor.
 use super::*;
-use crate::steam::timeline::opening::recovery::loss::{promote, LobbyView, Waiting};
+use crate::steam::timeline::opening::recovery::{
+    loss::{promote, LobbyView, Waiting},
+    Rejoining,
+};
 use game_core::shop::ShopCommand;
 type Client = ClientLockstep<MemoryTransport>;
 
 mod final_tick;
+
+#[test]
+fn absent_client_and_former_host_return_without_a_takeover_packet() {
+    let (
+        mail,
+        [Side::Host(a), Side::Client(b), Side::Client(c)],
+        [mut ta, mut tb, mut tc],
+        opening,
+    ) = trio()
+    else {
+        unreachable!()
+    };
+    let mut buf = vec![0; 256 * 1024];
+    let view = |members| LobbyView {
+        lobby: 900,
+        owner: 200,
+        members,
+    };
+    let mut h = promote(b, &mut tb, &opening, view(&[200]), &mut buf).unwrap();
+    assert_eq!(h.online_ids(200), [200]);
+    assert_eq!(h.participant_ids(200), IDS);
+    h.set_local_input(Some(
+        Action::Shop {
+            round: 1,
+            command: BuyItem(Boots1),
+        }
+        .encode(),
+    ));
+    for _ in 0..=h.frame_buf_capacity {
+        let (seq, frame) = h.try_emit().unwrap();
+        tb.apply_host_frame(&mut h, seq, &frame).unwrap();
+    }
+    let mut clients = Vec::new();
+    for (id, transport, t) in [
+        (300, c.into_transport(), &mut tc),
+        (100, a.into_transport(), &mut ta),
+    ] {
+        assert!(mail.borrow().get(&peer(id)).is_none_or(|q| q.is_empty()));
+        let mut wait = Rejoining::begin(transport, t, &opening, view(&IDS)).unwrap();
+        assert!(wait.poll(view(&IDS), &mut buf).unwrap().is_none());
+        tb.poll_host(&mut h, &opening, &mut buf).unwrap();
+        let mut client = wait.poll(view(&IDS), &mut buf).unwrap().unwrap();
+        drop(wait);
+        assert_eq!(client.host_peer(), peer(200));
+        assert!(t.save() == tb.save());
+        assert_eq!(t.meta.profiles[1].gold, 55);
+        client
+            .send_input(
+                &Action::Shop {
+                    round: 1,
+                    command: BuyItem(Boots1),
+                }
+                .encode(),
+            )
+            .unwrap();
+        clients.push((client, t));
+    }
+    tb.poll_host(&mut h, &opening, &mut buf).unwrap();
+    assert_eq!(h.online_ids(200), IDS);
+    let (seq, frame) = h.try_emit().unwrap();
+    tb.apply_host_frame(&mut h, seq, &frame).unwrap();
+    assert!(tb.meta.profiles.iter().all(|p| p.gold == 55));
+    for (mut client, t) in clients {
+        t.apply_frame(seq, &client.step_frame(&mut buf).unwrap().unwrap())
+            .unwrap();
+        assert!(t.save() == tb.save());
+    }
+}
+
+#[test]
+fn returning_player_checks_lobby_and_owner_before_request_and_before_commit() {
+    for (lobby, owner, members) in [
+        (901, 200, &IDS[..]),
+        (900, 400, &[200, 300, 400][..]),
+        (900, 300, &IDS),
+        (900, 200, &[100, 200]),
+        (900, 200, &[100, 300]),
+    ] {
+        let (mail, [_, Side::Client(b), Side::Client(c)], [_, mut tb, mut tc], opening) = trio()
+        else {
+            unreachable!()
+        };
+        let mut buf = vec![0; 256 * 1024];
+        let before = tc.save();
+        let bad = || LobbyView {
+            lobby,
+            owner,
+            members,
+        };
+        let wire = || MemoryTransport {
+            peer: peer(300),
+            mail: mail.clone(),
+        };
+        assert!(Rejoining::begin(wire(), &mut tc, &opening, bad()).is_err());
+        assert!(mail.borrow().values().all(|q| q.is_empty()));
+        let mut h = promote(
+            b,
+            &mut tb,
+            &opening,
+            LobbyView {
+                lobby: 900,
+                owner: 200,
+                members: &[200],
+            },
+            &mut buf,
+        )
+        .unwrap();
+        let ok = LobbyView {
+            lobby: 900,
+            owner: 200,
+            members: &[200, 300],
+        };
+        let mut wait = Rejoining::begin(c.into_transport(), &mut tc, &opening, ok).unwrap();
+        tb.poll_host(&mut h, &opening, &mut buf).unwrap();
+        assert!(matches!(
+            wait.poll(bad(), &mut buf),
+            Err(FrameError::InvalidRecovery)
+        ));
+        drop(wait);
+        assert!(tc.save() == before);
+    }
+}
 
 struct Cut {
     b: Client,
