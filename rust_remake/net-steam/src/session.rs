@@ -15,7 +15,10 @@ use crate::transport_steam::SteamTransport;
 use crate::lobby::{format_connect_string, parse_connect_string, LobbyPlayerTable, SteamID};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub(crate) mod pending;
+use pending::{budget, Admissions, Operation, Pending, Search, Step};
 use std::sync::{Arc, Mutex};
 
 /// 大厅 matchkey（会写到大厅元数据，client 按此过滤搜索）。
@@ -480,6 +483,12 @@ pub struct FriendInfo {
     pub in_lobby: bool,
 }
 
+// RequestLobbyData and member metadata share a callback ID. A member's
+// notice acknowledgement must never satisfy the rejoin lobby probe.
+fn lobby_probe_update(lobby: u64, member: u64, success: bool) -> Option<(u64, bool)> {
+    (lobby != 0 && member == lobby).then_some((lobby, success))
+}
+
 /// 一次大厅会话的封装。
 pub struct SteamSession {
     pub transport: SteamTransport,
@@ -494,9 +503,8 @@ pub struct SteamSession {
     /// `success=false` ⇒ 该大厅已不存在（**直接查房间**，不依赖大厅列表搜索）。
     lobby_data_updates: Arc<Mutex<VecDeque<(u64, bool)>>>,
     /// 大厅异步操作状态（S12：发起后由 `tick_lobby` 每帧推进，避免主线程 sleep 忙等）。
-    pending_lobby: Option<PendingLobbyOp>,
-    /// 房间列表异步拉取状态（同上）。
-    pending_list: Option<PendingListOp>,
+    pending_lobby: Option<Pending>,
+    pending_list: Option<Search>,
 }
 
 /// 大厅异步操作的推进进度（由 `update` 每帧泵 `run_callbacks` 后查询）。
@@ -516,59 +524,18 @@ pub enum LobbyListProgress {
     Done(io::Result<Vec<LobbyInfo>>),
 }
 
-/// 进行中的大厅操作类型（驱动 `tick_lobby` 的阶段切换）。
-#[derive(Clone, Copy)]
-enum LobbyOp {
-    Create,
-    JoinById,
-    FindJoin,
+fn search(mm: &steamworks::Matchmaking, deadline: Instant) -> Search {
+    let search = Search::new(deadline);
+    let complete = search.callback();
+    mm.request_lobby_list(move |result| complete(result.map_err(io::Error::other)));
+    search
 }
 
-/// 大厅操作完成标志（true = 回调已写入结果）。
-type LobbyOpDone = std::sync::Arc<std::sync::atomic::AtomicBool>;
-/// 大厅操作结果槽（`create_lobby`/`join_lobby` 回调写入）。
-type LobbyOpSlot = std::sync::Arc<std::sync::Mutex<Option<io::Result<steamworks::LobbyId>>>>;
-
-/// 大厅异步操作的内部状态（持有 steamworks 回调完成槽，跨帧存活）。
-struct PendingLobbyOp {
-    op: LobbyOp,
-    done: LobbyOpDone,
-    slot: LobbyOpSlot,
-    ticks: u32,
-    beats: u32,
-    /// FindJoin 阶段 A（搜列表）的完成槽。
-    list_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    list_res: std::sync::Arc<std::sync::Mutex<Option<Vec<steamworks::LobbyId>>>>,
-    /// FindJoin 阶段 B（join）是否已发起（避免每帧重复注册 join 回调）。
-    phase_b_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// JoinById：目标大厅 id（单次尝试超时后据此重试）。
-    join_id: Option<u64>,
-    /// JoinById：已发起的尝试次数（0 = 首次）与最大尝试次数。
-    attempt: u32,
-    max_attempts: u32,
-}
-
-/// 发起一次 `join_lobby(lobby_id)` 异步操作，返回完成槽（`done`, `slot`）。
-/// 每次尝试都用**新的**槽：旧尝试的迟到回调只会写进被丢弃的旧槽，不会污染重试。
-fn spawn_join_by_id(mm: &steamworks::Matchmaking, lobby_id: u64) -> (LobbyOpDone, LobbyOpSlot) {
-    use steamworks::LobbyId;
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<io::Result<LobbyId>>));
-    let done2 = done.clone();
-    let slot2 = slot.clone();
-    mm.join_lobby(LobbyId::from_raw(lobby_id), move |r| {
-        *slot2.lock().unwrap() = Some(r.map_err(|_| io::Error::other("join lobby by id failed")));
-        done2.store(true, std::sync::atomic::Ordering::SeqCst);
+fn join(mm: &steamworks::Matchmaking, admissions: &Admissions, id: steamworks::LobbyId) {
+    let complete = admissions.start(Some(id));
+    mm.join_lobby(id, move |result| {
+        complete(result.map_err(|e| io::Error::other(format!("join lobby failed: {e:?}"))))
     });
-    (done, slot)
-}
-
-/// 房间列表异步拉取的内部状态。
-struct PendingListOp {
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    cands: std::sync::Arc<std::sync::Mutex<Option<Vec<steamworks::LobbyId>>>>,
-    ticks: u32,
-    beats: u32,
 }
 
 /// 房间列表里一间公开大厅的展示信息（加入前即可读取；房主昵称由调用方用 Friends 补）。
@@ -637,7 +604,7 @@ impl SteamSession {
         });
         // H4：`LobbyDataUpdate` —— `RequestLobbyData` 的应答（`success=false` ⇒ 大厅不存在）。
         // 注：对“大厅自身数据”的更新，`m_ulSteamIDMember` == 该大厅 id（**不是 0**）；
-        // 这里全部记录，由上层按 lobby id 匹配。
+        // 成员属性变化与大厅探活无关。
         let lobby_data_updates: Arc<Mutex<VecDeque<(u64, bool)>>> = transport.lobby_data_updates();
         {
             let q = lobby_data_updates.clone();
@@ -646,7 +613,13 @@ impl SteamSession {
                     "[netdiag] LobbyDataUpdate: lobby={} member={} success={}",
                     cb.lobby.raw(), cb.member.raw(), cb.success
                 );
-                q.lock().unwrap().push_back((cb.lobby.raw(), cb.success));
+                if let Some(update) = lobby_probe_update(cb.lobby.raw(), cb.member.raw(), cb.success) {
+                    let mut pending = q.lock().unwrap();
+                    if pending.len() >= 64 {
+                        pending.pop_front();
+                    }
+                    pending.push_back(update);
+                }
             });
         }
         Ok(SteamSession {
@@ -674,6 +647,7 @@ impl SteamSession {
         let join_requests = transport.join_requests();
         let lobby_data_updates = transport.lobby_data_updates();
         // SDK 内尚未读取的旧包由 transport 的房号过滤。
+        transport.admissions.left();
         transport.set_lobby_scope(None);
         transport.reset_inflight();
         SteamSession {
@@ -702,40 +676,48 @@ impl SteamSession {
         self.transport.run_callbacks();
     }
 
-    /// host：创建公开大厅（max_members 含 host），写入 matchkey，返回 LobbyId。
-    /// host：创建公开大厅（异步，S12）。注册 steamworks 回调后立即返回；
-    /// 完成由 `tick_lobby` 每帧推进（必须在 `run_callbacks` 之后调用）。
-    /// `beats` 为建厅超时拍数上限（沿用 `STEAM_LOBBY_CREATE_BEATS`）。
-    pub fn start_host_create(&mut self, max_members: u32, beats: u32) -> io::Result<()> {
-        use steamworks::{LobbyId, LobbyType};
-        let mm = self.transport.matchmaking();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<io::Result<LobbyId>>));
-        {
-            let done = done.clone();
-            let slot = slot.clone();
-            mm.create_lobby(LobbyType::Public, max_members, move |res| {
-                if let Err(e) = &res {
-                    eprintln!("[steam-host] CreateLobby rejected by Steam: {e:?}");
-                } else {
-                    eprintln!("[steam-host] CreateLobby OK");
-                }
-                *slot.lock().unwrap() = Some(res.map_err(|e| io::Error::other(create_lobby_error_hint(e))));
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
+    /// Stop following this request. A successful call result may already be waiting
+    /// or arrive later, even after the player starts a different match.
+    pub fn cancel_lobby(&mut self) {
+        self.pending_lobby = None;
+        self.transport.admissions.cancel();
+        self.transport.leave_abandoned_lobbies();
+    }
+
+    /// Roll back a successful Steam join rejected by the game's entry checks.
+    pub fn reject_lobby(&mut self) {
+        if let Some(id) = self.lobby.take() {
+            self.transport.matchmaking().leave_lobby(id);
         }
-        self.pending_lobby = Some(PendingLobbyOp {
-            op: LobbyOp::Create,
-            done,
-            slot,
-            ticks: 0,
-            beats,
-            list_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            list_res: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            phase_b_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            join_id: None,
-            attempt: 0,
-            max_attempts: 0,
+        self.table = None;
+        self.transport.admissions.left();
+        self.transport.set_lobby_scope(None);
+    }
+
+    fn begin_lobby(&mut self) -> io::Result<()> {
+        if self.lobby.is_some() {
+            return Err(io::Error::other("already in a lobby"));
+        }
+        self.pending_list = None;
+        if self.pending_lobby.is_some() {
+            self.cancel_lobby();
+        }
+        Ok(())
+    }
+
+    /// 等待预算以 1/60 秒计，与 tick_lobby 的调用频率无关。
+    pub fn start_host_create(&mut self, max_members: u32, beats: u32) -> io::Result<()> {
+        self.begin_lobby()?;
+        let timeout = budget(beats);
+        self.pending_lobby = Some(Pending { op: Operation::Create, deadline: Instant::now() + timeout, timeout });
+        let complete = self.transport.admissions.start(None);
+        self.transport.matchmaking().create_lobby(steamworks::LobbyType::Public, max_members, move |res| {
+            if let Err(e) = &res {
+                eprintln!("[steam-host] CreateLobby rejected by Steam: {e:?}");
+            } else {
+                eprintln!("[steam-host] CreateLobby OK");
+            }
+            complete(res.map_err(|e| io::Error::other(create_lobby_error_hint(e))));
         });
         Ok(())
     }
@@ -948,105 +930,55 @@ impl SteamSession {
         clear_presence(&self.transport);
     }
 
-    /// client：用 host 打印的 LobbyId 直接加入（异步，S12）。完成由 `tick_lobby` 推进。
-    /// `beats` 为**单次尝试**的超时拍数；若某次尝试超时（非明确错误）则自动重试，
-    /// 最多尝试 `max_attempts` 次（如 `start_join_by_id(id, 300, 3)` = 5s × 最多 3 次）。
+    /// 按房号加入。每次等待 beats / 60 秒，仅无应答时允许重试。
     pub fn start_join_by_id(&mut self, lobby_id: u64, beats: u32, max_attempts: u32) -> io::Result<()> {
-        let mm = self.transport.matchmaking();
+        self.begin_lobby()?;
+        let id = steamworks::LobbyId::from_raw(lobby_id);
+        let timeout = budget(beats);
+        self.pending_lobby = Some(Pending {
+            op: Operation::Join { id, retries: max_attempts.saturating_sub(1) },
+            deadline: Instant::now() + timeout,
+            timeout,
+        });
         eprintln!("[steam-sess] joining lobby by id {lobby_id} ...");
-        let (done, slot) = spawn_join_by_id(&mm, lobby_id);
-        self.pending_lobby = Some(PendingLobbyOp {
-            op: LobbyOp::JoinById,
-            done,
-            slot,
-            ticks: 0,
-            beats,
-            list_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            list_res: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            phase_b_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            join_id: Some(lobby_id),
-            attempt: 0,
-            max_attempts: max_attempts.max(1),
-        });
+        join(&self.transport.matchmaking(), &self.transport.admissions, id);
         Ok(())
     }
 
-    /// client：按 `matchkey` 和协议版本过滤公开大厅并加入。两阶段：先搜列表再 join，
-    /// 阶段切换由 `tick_lobby` 内部完成。`beats` 为两阶段**合计**的超时拍数上限
-    /// （搜列表 + 加入共享同一预算，并非每阶段各 `beats` 拍；如 `start_find_and_join(480)` = 两阶段共 8s@60fps）。
-    /// 注意：steamworks 的 `add_request_lobby_list_string_filter` 需要 `LobbyKey`（pub(crate) 字段）无法从本 crate 构造，
-    /// 故改为 request_lobby_list 后用 `lobby_data(matchkey)` 过滤（公开 API）。
+    /// 搜索和加入共享 beats / 60 秒。只有当前版本的房间可被选中。
     pub fn start_find_and_join(&mut self, beats: u32) -> io::Result<()> {
-        use steamworks::LobbyId;
-        let mm = self.transport.matchmaking();
-        // 搜大厅列表（阶段 A）。
-        eprintln!("[steam-sess] requesting lobby list (matchkey)...");
-        let list_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let list_res = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<LobbyId>>));
-        {
-            let list_done = list_done.clone();
-            let list_res = list_res.clone();
-            mm.request_lobby_list(move |res| {
-                if let Ok(l) = res {
-                    *list_res.lock().unwrap() = Some(l);
-                }
-                list_done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<io::Result<LobbyId>>));
-        self.pending_lobby = Some(PendingLobbyOp {
-            op: LobbyOp::FindJoin,
-            done,
-            slot,
-            ticks: 0,
-            beats,
-            list_done,
-            list_res,
-            phase_b_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            join_id: None,
-            attempt: 0,
-            max_attempts: 0,
-        });
+        self.begin_lobby()?;
+        let timeout = budget(beats);
+        let deadline = Instant::now() + timeout;
+        let op = Operation::Find(search(&self.transport.matchmaking(), deadline));
+        self.pending_lobby = Some(Pending { op, deadline, timeout });
         Ok(())
     }
 
-    /// 列出当前可加入的公开大厅（供「房间列表」界面浏览选房，异步 S12）。
-    /// 注册 `request_lobby_list` 回调后立即返回；结果由 `tick_lobby_list` 每帧推进后可读。
-    /// 返回空列表表示暂无可加入房间（host 未建厅或都已满）。
+    /// Steam 只允许一个进行中的搜索。返回列表页时继续已有搜索。
     pub fn start_list_lobbies(&mut self, beats: u32) -> io::Result<()> {
-        use steamworks::LobbyId;
-        let mm = self.transport.matchmaking();
-        let done = Arc::new(AtomicBool::new(false));
-        let cands = Arc::new(std::sync::Mutex::new(None::<Vec<LobbyId>>));
-        {
-            let done = done.clone();
-            let cands = cands.clone();
-            mm.request_lobby_list(move |res| {
-                if let Ok(l) = res {
-                    *cands.lock().unwrap() = Some(l);
-                }
-                done.store(true, Ordering::SeqCst);
-            });
+        if self.pending_lobby.is_some() {
+            return Err(io::Error::other("lobby operation pending"));
         }
-        self.pending_list = Some(PendingListOp { done, cands, ticks: 0, beats });
+        let now = Instant::now();
+        if !self.pending_list.as_ref().is_some_and(|list| list.in_flight(now)) {
+            self.pending_list = Some(search(&self.transport.matchmaking(), now + budget(beats)));
+        }
         Ok(())
     }
 
-    /// 推进房间列表拉取（须在 `run_callbacks` 之后每帧调用）。见 [`LobbyListProgress`]。
     pub fn tick_lobby_list(&mut self) -> LobbyListProgress {
-        let Some(mut p) = self.pending_list.take() else {
+        let Some(p) = &self.pending_list else {
             return LobbyListProgress::Idle;
         };
-        p.ticks += 1;
-        if p.ticks > p.beats {
-            return LobbyListProgress::Done(Err(io::Error::other("lobby list request timed out")));
-        }
-        if !p.done.load(Ordering::SeqCst) {
-            self.pending_list = Some(p);
+        let Some(result) = p.poll(Instant::now()) else {
             return LobbyListProgress::Pending;
-        }
-        let ids = p.cands.lock().unwrap().take().unwrap_or_default();
+        };
+        self.pending_list = None;
+        let ids = match result {
+            Ok(ids) => ids,
+            Err(e) => return LobbyListProgress::Done(Err(e)),
+        };
         let mm = self.transport.matchmaking();
         let mut out = Vec::with_capacity(ids.len());
         for l in ids {
@@ -1079,88 +1011,54 @@ impl SteamSession {
     /// 完成时会写入 `self.lobby` / `self.table`（host 还会写 matchkey 元数据），
     /// 调用方据此进入下一阶段（建 lockstep / 设身份 / 设 `steam_in_lobby`）。
     pub fn tick_lobby(&mut self) -> LobbyProgress {
-        let Some(mut p) = self.pending_lobby.take() else {
+        let Some(p) = &mut self.pending_lobby else {
             return LobbyProgress::Idle;
         };
-        p.ticks += 1;
-        if p.ticks > p.beats {
-            // JoinById 单次尝试超时（≠ Steam 明确拒绝）：自动重试（新的完成槽），
-            // 避免一次 4s 慢回调就把「连回上一局」判为失败并把该局标 ended。
-            if let (LobbyOp::JoinById, Some(lobby_id)) = (p.op, p.join_id) {
-                if p.attempt + 1 < p.max_attempts {
-                    p.attempt += 1;
-                    eprintln!(
-                        "[steam-sess] join by id timed out after {} beats, retry {}/{} ...",
-                        p.beats,
-                        p.attempt + 1,
-                        p.max_attempts
-                    );
-                    let mm = self.transport.matchmaking();
-                    let (done, slot) = spawn_join_by_id(&mm, lobby_id);
-                    p.done = done;
-                    p.slot = slot;
-                    p.ticks = 0;
-                    self.pending_lobby = Some(p);
-                    return LobbyProgress::Pending;
+        let now = Instant::now();
+        if let Operation::Find(search) = &p.op {
+            let list = match search.poll(now) {
+                None => return LobbyProgress::Pending,
+                Some(Err(e)) => {
+                    self.pending_lobby = None;
+                    return LobbyProgress::Done(Err(e));
                 }
+                Some(Ok(list)) => list,
+            };
+            let mm = self.transport.matchmaking();
+            let candidate = list.into_iter().find(|id| {
+                mm.lobby_data(*id, MATCH_KEY).as_deref() == Some(MATCH_VALUE)
+                    && mm.lobby_data(*id, ROOM_VERSION_KEY).and_then(|s| s.parse().ok())
+                        == Some(game_core::PROTOCOL_VERSION)
+            });
+            let Some(id) = candidate else {
+                self.pending_lobby = None;
+                return LobbyProgress::Done(Err(io::Error::other("未找到协议版本兼容的大厅")));
+            };
+            // A completed search isn't yet a completed join. Don't issue an unbudgeted request.
+            if Instant::now() >= p.deadline {
+                self.pending_lobby = None;
+                return LobbyProgress::Done(Err(pending::timeout()));
             }
-            return LobbyProgress::Done(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "lobby operation timed out",
-            )));
-        }
-        // FindJoin 阶段 A：等列表回来后再发起 join（阶段 B）。
-        if let LobbyOp::FindJoin = p.op {
-            if !p.list_done.load(Ordering::SeqCst) {
-                self.pending_lobby = Some(p);
-                return LobbyProgress::Pending;
-            }
-            if !p.phase_b_started.load(Ordering::SeqCst) {
-                let done = p.done.clone();
-                let slot = p.slot.clone();
-                let list = p.list_res.lock().unwrap().clone().unwrap_or_default();
-                let mm = self.transport.matchmaking();
-                let cand = list
-                    .iter()
-                    .find(|l| {
-                        mm.lobby_data(**l, MATCH_KEY).as_deref() == Some(MATCH_VALUE)
-                            && mm.lobby_data(**l, ROOM_VERSION_KEY).and_then(|version| version.parse::<u32>().ok())
-                                == Some(game_core::PROTOCOL_VERSION)
-                    })
-                    .copied();
-                match cand {
-                    Some(lobby) => {
-                        eprintln!("[steam-sess] found host lobby {:?}, joining...", lobby.raw());
-                        mm.join_lobby(lobby, move |r| {
-                            *slot.lock().unwrap() =
-                                Some(r.map_err(|_| io::Error::other("join lobby failed")));
-                            done.store(true, Ordering::SeqCst);
-                        });
-                        p.phase_b_started.store(true, Ordering::SeqCst);
-                    }
-                    None => {
-                        return LobbyProgress::Done(Err(io::Error::other(
-                            "未找到协议版本兼容的大厅",
-                        )));
-                    }
-                }
-            }
-        }
-        if !p.done.load(Ordering::SeqCst) {
-            self.pending_lobby = Some(p);
+            p.op = Operation::Join { id, retries: 0 };
+            join(&mm, &self.transport.admissions, id);
             return LobbyProgress::Pending;
         }
-        // 完成：取出结果并落地到会话状态。
-        let res = p.slot.lock().unwrap().take();
-        let op = p.op;
-        match res {
-            Some(Ok(lobby)) => {
-                let is_host = matches!(op, LobbyOp::Create);
-                self.finalize_lobby(lobby, is_host);
-                LobbyProgress::Done(Ok(lobby))
+        match p.poll(now, &self.transport.admissions) {
+            Step::Wait => LobbyProgress::Pending,
+            Step::Retry(id) => {
+                eprintln!("[steam-sess] join by id timed out after {:?}, retrying", p.timeout);
+                join(&self.transport.matchmaking(), &self.transport.admissions, id);
+                LobbyProgress::Pending
             }
-            Some(Err(e)) => LobbyProgress::Done(Err(e)),
-            None => LobbyProgress::Done(Err(io::Error::other("lobby op: 无结果"))),
+            Step::Done(result) => {
+                let host = matches!(p.op, Operation::Create);
+                self.pending_lobby = None;
+                if let Ok(id) = result {
+                    self.finalize_lobby(id, host);
+                }
+                self.transport.leave_abandoned_lobbies();
+                LobbyProgress::Done(result)
+            }
         }
     }
 
@@ -1231,6 +1129,15 @@ impl SteamSession {
 #[cfg(test)]
 mod tests {
     use super::circular_crop_rgba;
+
+    #[test]
+    fn member_data_changes_do_not_answer_lobby_probe() {
+        for ok in [true, false] {
+            assert_eq!(super::lobby_probe_update(90, 1, ok), None);
+            assert_eq!(super::lobby_probe_update(90, 90, ok), Some((90, ok)));
+            assert_eq!(super::lobby_probe_update(0, 0, ok), None);
+        }
+    }
 
     #[test]
     fn cumulative_stat_requires_known_total_before_writing() {

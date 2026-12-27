@@ -66,6 +66,8 @@ pub const TAG_LEAVE: u8 = 22;
 pub const TAG_PARTICIPANTS_ALL: u8 = 23;
 pub const TAG_SKILL_FINAL: u8 = 24;
 pub const TAG_SKILL_VERIFIED: u8 = 25;
+/// Optional diagnostic for the unified timeline. No response or frame dependency.
+pub const TAG_MATCH_STATE_HASH: u8 = 26;
 
 /// 一帧内各玩家的 `(玩家序号, 输入字节)`（已拷贝）。
 pub type FrameData = Vec<(u8, Vec<u8>)>;
@@ -129,6 +131,8 @@ pub enum Packet {
     ParticipantsAll { ids: Vec<u64> },
     /// host→所有 client：周期性世界状态哈希（分歧检测）。`hash` = host 应用完 `seq` 帧后世界状态的哈希。
     StateHash { seq: u64, hash: u64 },
+    /// World after applying seq, scoped to one committed opening in this lobby.
+    MatchStateHash { match_id: u64, seq: u64, hash: u64 },
     /// R7：client→host 暂停/恢复请求（`resume`=true 为恢复）。
     PauseReq { identity: u64, resume: bool },
     /// R7：host→所有 client 暂停状态（权威）。`remaining`=各参与者剩余暂停次数（id, left）。
@@ -318,6 +322,14 @@ impl Packet {
             Packet::StateHash { seq, hash } => {
                 let mut v = Vec::with_capacity(17);
                 v.push(TAG_STATE_HASH);
+                v.extend_from_slice(&seq.to_be_bytes());
+                v.extend_from_slice(&hash.to_be_bytes());
+                v
+            }
+            Packet::MatchStateHash { match_id, seq, hash } => {
+                let mut v = Vec::with_capacity(25);
+                v.push(TAG_MATCH_STATE_HASH);
+                v.extend_from_slice(&match_id.to_be_bytes());
                 v.extend_from_slice(&seq.to_be_bytes());
                 v.extend_from_slice(&hash.to_be_bytes());
                 v
@@ -541,6 +553,12 @@ impl Packet {
                 let hash = u64::from_be_bytes(buf[9..17].try_into().ok()?);
                 Some(Packet::StateHash { seq, hash })
             }
+            TAG_MATCH_STATE_HASH if buf.len() == 25 => {
+                let match_id = u64::from_be_bytes(buf[1..9].try_into().ok()?);
+                let seq = u64::from_be_bytes(buf[9..17].try_into().ok()?);
+                let hash = u64::from_be_bytes(buf[17..25].try_into().ok()?);
+                (match_id != 0).then_some(Packet::MatchStateHash { match_id, seq, hash })
+            }
             TAG_PAUSE_REQ if buf.len() >= 10 => {
                 let identity = u64::from_be_bytes(buf[1..9].try_into().ok()?);
                 Some(Packet::PauseReq { identity, resume: buf[9] != 0 })
@@ -617,6 +635,7 @@ mod tests {
             Packet::Participants { ids: vec![111, 222, 333] },
             Packet::ParticipantsAll { ids: vec![111, 222, 333, 0] },
             Packet::StateHash { seq: 120, hash: 0xDEAD_BEEF_1234_5678 },
+            Packet::MatchStateHash { match_id: 9, seq: 29, hash: 0xDEAD_BEEF_1234_5678 },
             Packet::Leave { identity: 76561198043985466 },
             Packet::PauseReq { identity: 9001, resume: false },
             Packet::PauseReq { identity: 9001, resume: true },

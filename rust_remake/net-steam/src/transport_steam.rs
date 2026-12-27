@@ -37,6 +37,7 @@ fn record_session_event(queue: &Arc<Mutex<VecDeque<String>>>, event: String) {
 pub struct SteamTransport {
     client: steamworks::Client,
     lobby_scope: Option<u64>,
+    pub(crate) member_history: Arc<Mutex<crate::lobby_member::MemberHistory>>,
     diagnostic_events: diagnostics::Events,
     /// Bounded diagnostic callback history; does not consume network messages.
     session_events: Arc<Mutex<VecDeque<String>>>,
@@ -81,6 +82,7 @@ pub struct SteamTransport {
     lobby_data_updates: Arc<Mutex<VecDeque<(u64, bool)>>>,
     lobby_text_inbox: Arc<Mutex<LobbyTextInbox>>,
     lobby_text_filter: LobbyTextFilter,
+    pub(crate) admissions: crate::session::pending::Admissions,
 }
 
 /// 一个已订阅工坊物品的状态快照（传输层解码位向，供 UI 用）。
@@ -144,6 +146,8 @@ impl SteamTransport {
             recv_tag_room: 0,
             recv_queue: VecDeque::new(),
             lobby_scope: None,
+            admissions: Default::default(),
+            member_history: Default::default(),
             join_requests: Arc::new(Mutex::new(VecDeque::new())),
             lobby_data_updates: Arc::new(Mutex::new(VecDeque::new())),
             lobby_text_inbox: Arc::new(Mutex::new(LobbyTextInbox::default())),
@@ -220,6 +224,9 @@ impl SteamTransport {
         if self.lobby_scope != lobby {
             self.reset_inflight();
             self.lobby_scope = lobby;
+            if let Ok(mut h) = self.member_history.lock() {
+                h.reset(lobby);
+            }
             if let Ok(mut inbox) = self.lobby_text_inbox.lock() {
                 inbox.set_lobby(lobby);
             }
@@ -229,6 +236,7 @@ impl SteamTransport {
     /// 注册 `SteamServersConnected/Disconnected` 回调（维护 `servers_online`）。初始化后调用一次。
     pub fn register_server_callbacks(&mut self) {
         diagnostics::install_backend(self);
+        self.install_member_callback();
         // 诊断：把每次 `LobbyEnter` 的**响应码**打出来。
         // 安全层的 `join_lobby` 只回 `Err(())`，吞掉了具体原因；而“房间还有空位却加入被拒”
         // 常见于速率限制（`RatelimitExceeded`）或名额未释放（`Full`），必须靠这个区分。
@@ -276,6 +284,14 @@ impl SteamTransport {
     /// pump 待处理 Steam 回调（大厅 / 会话建立）。建议每帧调用。
     pub fn run_callbacks(&self) {
         self.client.run_callbacks();
+        self.leave_abandoned_lobbies();
+    }
+
+    pub(crate) fn leave_abandoned_lobbies(&self) {
+        self.admissions.drain(|id| {
+            eprintln!("[steam-sess] leaving cancelled lobby {}", id.raw());
+            self.matchmaking().leave_lobby(id);
+        });
     }
 
     /// Diagnostic events only. The sole SDK message receive path remains recv_from.

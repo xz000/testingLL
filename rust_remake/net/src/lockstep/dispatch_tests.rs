@@ -47,6 +47,32 @@ fn client() -> (Wire, ClientLockstep<Wire>) {
 }
 
 #[test]
+fn waiting_room_only_resumes_for_host_and_preserves_opening() {
+    let (wire, mut c) = client();
+    let mut buf = [0; 4096];
+    let roster = || Packet::RosterReady { entries: vec![(0, true)], manual_ms: 3 };
+    for pkt in [roster(), Packet::StartConfig { seq: 0 }, frame(0, 7)] {
+        wire.put(peer(200), pkt);
+    }
+    assert!(!c.poll_room_activity(&mut buf).unwrap());
+    wire.put(peer(100), roster());
+    assert!(c.poll_room_activity(&mut buf).unwrap());
+    assert_eq!(c.recv_room_inbox(&mut buf).unwrap(), (false, Some((vec![(0, true)], 3))));
+    assert!(!c.poll_room_activity(&mut buf).unwrap());
+    wire.put(peer(100), Packet::StartConfig { seq: 0 });
+    assert!(c.poll_room_activity(&mut buf).unwrap());
+    assert_eq!(c.recv_room_inbox(&mut buf).unwrap(), (true, None));
+    assert_eq!(c.recv_room_inbox(&mut buf).unwrap(), (false, None));
+    c.retarget_host(peer(200));
+    wire.put(peer(100), roster());
+    assert!(!c.poll_room_activity(&mut buf).unwrap());
+    wire.put(peer(200), frame(0, 9));
+    assert!(c.poll_room_activity(&mut buf).unwrap());
+    assert_eq!(c.step_frame(&mut buf).unwrap(), Some(vec![(0, vec![9])]));
+    assert!(!c.poll_room_activity(&mut buf).unwrap());
+}
+
+#[test]
 fn rejoin_replaces_incomplete_prefix_and_preserves_post_barrier_frame() {
     let (wire, mut c) = client();
     let mut buf = [0; 4096];
@@ -732,6 +758,50 @@ fn dispatch_frames_and_hashes_are_sorted_deduplicated_and_consumed_once() {
     assert!(cli.step_frame(&mut buf).unwrap().is_none());
     assert_eq!(cli.expect_seq(), 3);
     assert_eq!(cli.take_state_hash_for(1), Some(5));
+}
+
+#[test]
+fn match_hashes_are_observations_only_and_require_the_current_host() {
+    let (wire, mut cli) = client();
+    let sample = |match_id, hash| Packet::MatchStateHash { match_id, seq: 29, hash };
+    let mut buf = [0; 4096];
+    wire.put(peer(100), sample(9, 1));
+    wire.put(peer(100), sample(9, 1));
+    wire.put(peer(100), sample(10, 2));
+    wire.put(peer(200), sample(9, 3));
+    assert!(!cli.pump_learning(&mut buf).unwrap());
+    assert_eq!(cli.take_match_hash(9, 29), Some(1));
+    assert_eq!(cli.take_match_hash(9, 29), None);
+    assert_eq!(cli.take_state_hash_for(29), None);
+    assert_eq!(cli.expect_seq(), 0);
+    cli.retarget_host(peer(200));
+    wire.put(peer(100), sample(10, 4));
+    assert!(!cli.pump_learning(&mut buf).unwrap());
+    assert_eq!(cli.take_match_hash(10, 29), None);
+    for seq in 0..100 {
+        wire.put(peer(200), Packet::MatchStateHash { match_id: 10, seq, hash: 3 });
+    }
+    cli.pump_learning(&mut buf).unwrap();
+    assert_eq!(cli.inbox.match_hashes.len(), STATE_HASH_BUF);
+    assert_eq!(cli.take_match_hash(10, 0), None);
+    assert_eq!(cli.take_match_hash(10, 99), Some(3));
+    cli.set_start_seq(55);
+    assert!(cli.inbox.match_hashes.is_empty());
+}
+
+#[test]
+fn match_hashes_keep_only_post_resync_samples_on_the_new_chain() {
+    let (wire, mut cli) = client();
+    let sample = |seq| Packet::MatchStateHash { match_id: 9, seq, hash: seq };
+    for packet in [sample(8), snapshot(8, 1), Packet::Resync { seq: 8 }, sample(7), sample(9), frame(8, 8)] {
+        wire.put(peer(100), packet);
+    }
+    let mut buf = [0; 4096];
+    cli.recv_snapshot(&mut buf).unwrap().unwrap();
+    assert!(cli.apply_resync(&mut buf).unwrap());
+    assert_eq!(cli.take_match_hash(9, 7), None);
+    assert_eq!(cli.take_match_hash(9, 8), None);
+    assert_eq!(cli.take_match_hash(9, 9), Some(9));
 }
 
 #[test]

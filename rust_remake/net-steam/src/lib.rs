@@ -20,6 +20,8 @@
 pub mod lobby;
 #[cfg(feature = "steam")]
 pub mod lobby_chat;
+#[cfg(feature = "steam")]
+pub mod lobby_member;
 pub mod stats;
 #[cfg(not(feature = "steam"))]
 pub mod transport_stub;

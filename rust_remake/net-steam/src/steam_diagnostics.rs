@@ -40,8 +40,10 @@ raw_callback!(SessionFailed, SteamNetworkingMessagesSessionFailed_t, SteamNetwor
 
 pub(super) fn install_backend(t: &mut SteamTransport) {
     let q=t.diagnostic_events.clone(); let flag=t.servers_online.clone();
+    let history = t.member_history.clone();
     t.register_callback(move |cb: Disconnected| {
         flag.store(false, Ordering::Relaxed);
+        if let Ok(mut h) = history.lock() { h.clear(); }
         push(&q, DiagnosticBody::Backend{name:"SteamServersDisconnected_t",result:Some(cb.0.m_eResult),still_retrying:None,failure_type:None});
         eprintln!("[steam] SteamServersDisconnected result={:?}",cb.0.m_eResult);
     });
