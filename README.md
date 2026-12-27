@@ -73,15 +73,15 @@ cargo run -p client -- --join 127.0.0.1:9001
 
 ### Steam 联机
 
-需开启 `client/steam` feature（会编译 Steam 传输与大厅接入）：
+在 `rust_remake` 下使用 `client/unified-ffa`，它已包含 Steam 传输和大厅。默认个人混战从第 0 帧起同步商店和战斗，其他模式保留原流程。单独启用 `client/steam` 会编出旧协议。
 
 ```bat
-cargo build --release -p client --features client/steam
-cargo run   -p client --features client/steam -- --steam-host
-cargo run   -p client --features client/steam -- --steam-join
+cargo build --release -p client --features client/unified-ffa
+cargo run   -p client --features client/unified-ffa -- --steam-host
+cargo run   -p client --features client/unified-ffa -- --steam-join
 ```
 
-本机双开联调可用：
+本机启动可用以下脚本，试玩版追加 `-Target demo`。联机需不同的 Steam 账号。
 
 ```bat
 powershell -ExecutionPolicy Bypass -File run-steam.ps1
@@ -94,7 +94,8 @@ powershell -ExecutionPolicy Bypass -File run-steam.ps1
 | `--solo` | 直接进入单机技能试验场 |
 | `--host <port> [--players N]` | 创建局域网房间 |
 | `--join <host:port>` | 加入局域网房间 |
-| `--steam-host` | 创建 Steam 大厅（需 `--features client/steam`） |
+| `--steam-host` | 创建 Steam 大厅（使用 `--features client/unified-ffa`） |
+| `--steam-build-info` | 只输出构建的 AppID、协议和功能开关，不初始化 Steam 或游戏窗口 |
 | `--steam-join [lobby_id]` | 加入 Steam 大厅（可省略 ID 自动匹配） |
 | `+connect_lobby <id>` | 由 Steam 邀请链接直接进入大厅 |
 | `--players <N>` | 覆盖房间人数 |
@@ -109,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File run-steam.ps1
 cd rust_remake
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
-cargo clippy --workspace --features client/steam -- -D warnings
+cargo clippy --workspace --features client/unified-ffa,client/gui -- -D warnings
 ```
 
 一键本地回归（build + test + clippy）：

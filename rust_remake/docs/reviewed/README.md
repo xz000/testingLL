@@ -10,6 +10,7 @@
 | [Steam 与锁步](STEAM_LOCKSTEP.md) | 三机分派、权威帧与补帧的历史实测证据及其范围 |
 | [Steam 对局交接审查](STEAM_MATCH_FLOW.md) | 房间、购物、终帧、归队和换主，含 2026-12-12 离线对照与验证边界 |
 | [Steam 对局阶段调整方案](STEAM_PHASE_PLAN.md) | 2026-12-17 v118 固定轮数与平局，含三机统一帧、跨期开战归队、连续交接和接任房主离厅回退实测 |
+| [Steam v119 验收与上传记录](STEAM_V119_RC.md) | 正式版与 Demo 的 BuildID、三机验证、版本隔离、手测范围和[公告正文](../STEAM_UPDATE_v119_zh-CN.bbcode.txt) |
 
 较早完成的专题复核仍可从这里查阅：[移动、冰面与凤凰](../../MOVEMENT_PHOENIX_AUDIT.md) · [角色碰撞](../../PLAYER_COLLISION_AUDIT.md) · [技能和道具](../../SKILL_ITEM_REVIEW.md) · [网络与确定性](../../NETWORK_DETERMINISM_AUDIT.md)。
 
