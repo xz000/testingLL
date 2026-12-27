@@ -3,7 +3,7 @@
 #         或 .\check.ps1
 #
 # 说明：
-#   - 门禁包含 build / test / clippy(-D warnings)。三者当前全绿，可安全当提交门禁。
+#   - 门禁包含 build / test / clippy(-D warnings)，分别检查默认工作区和 Steam 发布组合。
 #   - cargo fmt 检查默认【关闭】：历史代码未按 rustfmt 归一，开它会误报大量 diff。
 #     想临时开（例如整库格式化后）用：  -FmtCheck  （或 plain cargo fmt 先行格式化）。
 #   - pre-commit 钩子调用本脚本（build+test+clippy 全程）。
@@ -31,12 +31,12 @@ Run "cargo build --workspace"      { cargo build --workspace }
 Run "cargo test --workspace"       { cargo test --workspace }
 Run "cargo clippy --workspace -- -D warnings" { cargo clippy --workspace -- -D warnings }
 
-# steam feature：client 启用后连带编译 net-steam，覆盖此前零检查的 #cfgs(steam) 代码。
-# 额外带 `gui`（发布版 GUI 子系统）：publish.ps1 用的正是 `client/steam,client/gui` 这组，
-# 门禁先覆盖，避免"发布时才第一次编译该组合"。
-Run "cargo build -p client --features client/steam,client/gui" { cargo build -p client --features client/steam,client/gui }
-Run "cargo test -p client --features client/steam,client/gui"  { cargo test -p client --features client/steam,client/gui }
-Run "cargo clippy -p client --features client/steam,client/gui -- -D warnings" { cargo clippy -p client --features client/steam,client/gui -- -D warnings }
+# Match publish.ps1. The bare steam feature omits the unified FFA client.
+foreach ($features in @('client/unified-ffa,client/gui', 'client/demo,client/unified-ffa,client/gui')) {
+    Run "cargo build -p client --features $features" { cargo build -p client --features $features }
+    Run "cargo test -p client --features $features" { cargo test -p client --features $features }
+    Run "cargo clippy -p client --features $features -- -D warnings" { cargo clippy -p client --features $features -- -D warnings }
+}
 
 if ($FmtCheck) {
     Run "cargo fmt --check"        { cargo fmt --check }

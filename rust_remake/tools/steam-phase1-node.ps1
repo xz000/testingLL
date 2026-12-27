@@ -27,9 +27,13 @@ switch($Action){
    if($c.exe_sha256 -and ($artifacts.exe_sha256 -ne $c.exe_sha256 -or $artifacts.dll_sha256 -ne $c.dll_sha256)){throw 'Deployed binary hash mismatch'}
    $argv=@($c.run_id,$c.node,$c.commit,($c.ids -join ','),[string]$c.timeout,$PSScriptRoot)
    if($example -eq 'steam_unified'){
-    if($c.frames -notin @(600,6000) -or $c.auth_mode -ne 'auth-gate-only' -or $c.fault_mode -notin @('none','leave-c-shop2','leave-c-kickoff2','handoff-shop2','handoff-rejoin','handoff-shop3','handoff-chain','loss-cutoff','loss-successor','loss-auto','loss-settlement','loss-final')){throw 'Invalid unified run'}
+    if($c.fault_mode -eq 'lobby-events'){
+      if($c.frames -ne 0 -or $c.auth_mode -ne 'auth-gate-only'){throw 'Expected a zero-frame lobby observation'}
+      $env:LL_LOBBY_STALL=if($c.lobby_stall){'1'}else{'0'}
+    }elseif($c.frames -notin @(600,6000) -or $c.auth_mode -ne 'auth-gate-only' -or $c.fault_mode -notin @('none','leave-c-shop2','leave-c-kickoff2','handoff-shop2','handoff-rejoin','rejoin-after-loss','handoff-shop3','handoff-chain','loss-cutoff','loss-successor','loss-auto','loss-settlement','loss-final')){throw 'Invalid unified run'}
     if($c.fault_mode -in @('loss-cutoff','loss-successor','loss-auto') -and $c.frames -ne 600){throw 'Invalid cutoff loss length'}
-    if($c.fault_mode -notin @('none','loss-cutoff','loss-successor','loss-auto') -and $c.frames -ne 6000){throw 'Migration and rejoin require full match'}
+    if($c.fault_mode -notin @('none','lobby-events','loss-cutoff','loss-successor','loss-auto') -and $c.frames -ne 6000){throw 'Migration and rejoin require full match'}
+    if($c.fault_mode -eq 'rejoin-after-loss' -and $c.scheduled_rounds -ne 2){throw 'Absent rejoin requires two scheduled rounds'}
     $env:LL_FAULT=$c.fault_mode
     $env:LL_FRAME_LIMIT=[string]$c.frames
     if($null -ne $c.scheduled_rounds){

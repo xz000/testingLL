@@ -170,6 +170,14 @@ def verify_return(root, nodes, traces, after_cutoff=False, host="A", returning="
                 "returning player must miss cutoff and return before battle")
     require(authority["host_rejoined"] == resume and resume - authority["host_left"] > 60, "wrong host rejoin")
     require(authority["orders"][0][5] == (cutoff, 6, 6, 0), "missing last-tick upgrade")
+    verify_restored(root, nodes, traces, host, returning, battle)
+    if returning == "A":
+        verify_move(traces[host], player, 0, battle, authority["terminals"][1])
+
+
+def verify_restored(root, nodes, traces, host, returning, battle):
+    player = nodes[returning]
+    leave, resume = player["gap"]
     data = (root / returning / "recovered.bin").read_bytes()
     tag, seq, first, size = struct.unpack(">4sQQH", data[:22])
     require((tag, seq, first) == (b"CBU1", resume, battle), "wrong recovery cursor")
@@ -178,21 +186,43 @@ def verify_return(root, nodes, traces, after_cutoff=False, host="A", returning="
     require(data[22+size:] == traces[host][resume-1][1][4:], "recovered World/Meta differs")
     require(player["next_seq"] - player["frames"] == resume - leave, "hidden or additional gap")
     player["confirmed_restored_state_after_seq"] = resume-1
-    if returning == "A":
-        # Slot 0 is now remote. The first round-two move must only arrive
-        # after A reconnects, and the other two peers must actually apply it.
-        movement = struct.pack(">cIBqq", b"B", 2, 1, 1500 << 32, 0) + bytes(8)
-        for tick in range(battle, authority["terminals"][1]):
-            raw = traces[host][tick][0]
-            size = struct.unpack_from("<I", raw, 18)[0]
-            action = raw[22:22+size]
-            if tick < resume:
-                require(action == bytes(9), "slot zero moved before return")
-            elif action == movement:
-                player["first_resumed_move"] = tick
-                break
+
+
+def verify_move(frames, player, slot, battle, end):
+    name = ("slot zero", "slot one")[slot]
+    movement = struct.pack(">cIBqq", b"B", 2, 1, (1500 if slot == 0 else -1500) << 32, 0) + bytes(8)
+    for tick in range(battle, end):
+        raw, _ = frames[tick]
+        offset = 17
+        for i in range(slot + 1):
+            require(raw[offset] == i, "wrong slot order")
+            size = struct.unpack_from("<I", raw, offset + 1)[0]
+            action = raw[offset+5:offset+5+size]
+            offset += 5 + size
+        if tick < player["gap"][1]:
+            require(action == bytes(9), f"{name} moved before return")
+        elif action == movement:
+            player["first_resumed_move"] = tick
+            return
         else:
-            raise ValueError("missing slot zero movement after return")
+            require(action == bytes(9), f"wrong {name} movement after return")
+    raise ValueError(f"missing {name} movement after return")
+
+
+def verify_absent(root, nodes, traces):
+    host = nodes["B"]
+    terminal, end = host["terminals"]
+    cutoff, battle = terminal + 600, terminal + 781
+    require(host["promoted_seq"] == cutoff + 1, "wrong promotion frame")
+    for n in "AB":
+        require(nodes[n]["orders"][0][5] == (cutoff, 6, 6, 0), "missing last-tick upgrade")
+    for n, slot, departure in [("A", 0, cutoff+1), ("C", 1, terminal+481)]:
+        player = nodes[n]
+        leave, resume = player["gap"]
+        require(leave == departure and battle < resume < end, f"{n} wrong absence")
+        require(host[n.lower()+"_rejoined"] == resume, f"{n} wrong host rejoin")
+        verify_restored(root, nodes, traces, "B", n, battle)
+        verify_move(traces["B"], player, slot, battle, end)
 
 
 def verify_handoff(events, node, new_owner, terminals, orders, third_shop):
@@ -355,9 +385,12 @@ def evaluate(root):
     planned = m.get("scheduled_rounds")
     rounds = planned if planned in (2, 3) else 3
     former_host = m.get("fault_mode") == "handoff-rejoin"
-    reference, returning = ("B", "A") if former_host else ("A", "C")
+    absent = m.get("fault_mode") == "rejoin-after-loss"
+    reference, returning = ("B", "AC") if absent else (("B", "A") if former_host else ("A", "C"))
+    if absent and (planned != 2 or ids[1] != players[2]):
+        errors.append("absent rejoin needs two rounds and B in slot 2")
     after_cutoff = m.get("fault_mode") == "leave-c-kickoff2" or former_host
-    rejoin = m.get("fault_mode") == "leave-c-shop2" or after_cutoff
+    rejoin = m.get("fault_mode") == "leave-c-shop2" or after_cutoff or absent
     third_shop = m.get("fault_mode") in ("handoff-shop3", "handoff-overtime")  # also read historical runs
     chain = m.get("fault_mode") == "handoff-chain"
     handoff = m.get("fault_mode") == "handoff-shop2" or third_shop or chain or former_host
@@ -450,15 +483,28 @@ def evaluate(root):
                 seen = [(e["event"],e["value"]) for e in events if e["event"] in names]
                 require(seen == [(k,str(v)) for k,v in expected], "settlement event order")
                 info["settlement_events"] = dict(seen)
-            if rejoin and n == returning:
+            if absent:
+                require(not values("owner_requested") and not values("takeover_received"), "unexpected handoff")
+                if n == "A":
+                    require(values("absent_before_departure") == [str(ids[2])], "C not absent")
+                if n == "B":
+                    require(values("sole_owner") == [str(ids[1])], "B not sole owner")
+                    for name in ("promoted_seq", "a_rejoined", "c_rejoined"):
+                        require(len(values(name)) == 1, f"missing or repeated {name}")
+                        info[name] = int(values(name)[0])
+                else:
+                    require(values("rejoined_lobby") == [info["lobby"]], "different rejoin lobby")
+                    order = ["leave_seq","rejoined_lobby","rejoin_owner","reconnect_req","resume_seq"]
+                    require([e["event"] for e in events if e["event"] in order] == order, "wrong rejoin sequence")
+            if rejoin and n in returning:
                 require(len(values("leave_seq")) == len(values("resume_seq")) == 1 and
                         values("leave_seq") == values("reconnect_req"), "missing recovery events")
-                if former_host or values("rejoin_owner"):
+                if former_host or absent or values("rejoin_owner"):
                     require(values("rejoin_owner") == [str(ids["ABC".index(reference)])], "wrong rejoin owner")
                 gap = tuple(map(int, (values("leave_seq")[0], values("resume_seq")[0])))
                 require(values("resume_battle_seq") == [str(terminals[0]+781)], "wrong battle seq")
                 info["gap"] = gap
-            if rejoin and n == reference:
+            if rejoin and not absent and n == reference:
                 require(len(values("host_left")) == len(values("host_rejoined")) == 1, "host membership")
                 info.update(host_left=int(values("host_left")[0]), host_rejoined=int(values("host_rejoined")[0]))
             branch = None
@@ -520,7 +566,7 @@ def evaluate(root):
             if m.get("capture_terminal") or final_loss:
                 try:
                     info["terminal_sha256"] = verify_terminal(
-                        (folder/"terminal.bin").read_bytes(), traces[n], events, n == ("B" if handoff and not chain else "A"), final_loss)
+                        (folder/"terminal.bin").read_bytes(), traces[n], events, n == ("B" if absent or (handoff and not chain) else "A"), final_loss)
                 except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
                     terminal_errors.append(f"{n}: {e}")
             result = dict(run_id=m["run_id"], node=n, slot=slot, frames=info["frames"])
@@ -550,7 +596,7 @@ def evaluate(root):
                 require(values("old_move") == [str(s+791) for s, winner in zip(terminals[:-1], [2,1]) if slot==winner], "old movement input")
                 cutoffs = ["299"]+[str(s+600) for s in terminals[:-1]]
                 gold = ["26,49,46","31,67,51","49,72,56"][:rounds]
-                if gap and not after_cutoff:
+                if gap and gap[0] <= terminals[0]+600 < gap[1]:
                     del cutoffs[1], gold[1]
                 require(values("shop_cutoff")==cutoffs, "shop cutoff")
                 require(info["scores"]==["0,1,0","0,1,1","0,2,1"][:rounds] and values("finished")==[str(info["next_seq"])], "scheduled match result")
@@ -578,7 +624,7 @@ def evaluate(root):
             if len(traces[reference]) != len(traces[n]):
                 errors.append(f"{n}: different final frame")
             for seq, (a, b) in enumerate(zip(traces[reference], traces[n])):
-                if b is None and rejoin and n == returning:
+                if b is None and rejoin and n in returning:
                     continue
                 if a != b:
                     cause = "input" if a[0] != b[0] else "World/Meta"
@@ -586,7 +632,10 @@ def evaluate(root):
                     break
     if rejoin and not errors:
         try:
-            verify_return(root, nodes, traces, after_cutoff, reference, returning)
+            if absent:
+                verify_absent(root, nodes, traces)
+            else:
+                verify_return(root, nodes, traces, after_cutoff, reference, returning)
         except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
             errors.append(f"rejoin: {e}")
     match = not errors and len(traces) == 3
@@ -609,6 +658,7 @@ def evaluate(root):
                 rollback_verified=match if (loss and elected==behind) or rollback else None,
                 retained_purchase_verified=match if loss and elected=="C" else None,
                 recovery_verified=match if rejoin else None, handoff_verified=match if handoff or successor_loss else None,
+                owner_change_while_away_verified=match if absent else None,
                 terminal_snapshot_verified=terminal, terminal_errors=terminal_errors,
                 passed=match and not control and not terminal_errors and not notice_errors)
 

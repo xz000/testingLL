@@ -139,6 +139,45 @@ class HandoffTests(unittest.TestCase):
 
 
 class ReturnTests(unittest.TestCase):
+    def test_two_absent_slots_need_separate_recoveries_and_their_own_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            order = [[None] * 5 + [(2100, 6, 6, 0)]]
+            nodes = {"B": dict(terminals=[1500, 2323], promoted_seq=2101,
+                               a_rejoined=2320, c_rejoined=2310, orders=order)}
+            for n, leave, resume in (("A", 2101, 2320), ("C", 1981, 2310)):
+                nodes[n] = dict(gap=(leave, resume), next_seq=2324, frames=2324-resume+leave, orders=order)
+                (root/n).mkdir()
+                (root/n/"recovered.bin").write_bytes(
+                    struct.pack(">4sQQH", b"CBU1", resume, 2281, 5) + b"start" + struct.pack("<I", resume-1))
+            def frame(tick, a=2321, c=2311):
+                raw = bytes(17)
+                for slot, at, x in [(0, a, 1500), (1, c, -1500)]:
+                    data = struct.pack(">cIBqq", b"B", 2, 1, x << 32, 0) + bytes(8) if tick == at else bytes(9)
+                    raw += struct.pack("<BI", slot, len(data)) + data
+                return raw, bytes(4) + struct.pack("<I", tick)
+            frames = {s: frame(s) for s in range(2281, 2323)}
+            frames[0] = (bytes(22) + b"start", b"")
+            def check():
+                report["verify_absent"](root, nodes, {"B": frames})
+            check()
+            self.assertEqual([nodes[n]["first_resumed_move"] for n in "AC"], [2321, 2311])
+            frames[2300] = frame(2300, c=2300)
+            with self.assertRaisesRegex(ValueError, "slot one moved before return"):
+                check()
+            frames[2300] = frame(2300)
+            frames[2311] = frame(2311, c=None)
+            with self.assertRaisesRegex(ValueError, "missing slot one"):
+                check()
+            frames[2311] = frame(2311)
+            nodes["B"]["a_rejoined"] += 1
+            with self.assertRaisesRegex(ValueError, "wrong host rejoin"):
+                check()
+            nodes["B"]["a_rejoined"] -= 1
+            (root/"C"/"recovered.bin").write_bytes((root/"A"/"recovered.bin").read_bytes())
+            with self.assertRaisesRegex(ValueError, "wrong recovery cursor"):
+                check()
+
     def test_returning_original_owner_must_follow_successor_and_move_in_slot_zero(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

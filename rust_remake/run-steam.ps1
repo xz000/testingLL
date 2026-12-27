@@ -17,10 +17,10 @@ Push-Location $PSScriptRoot
 
 # 版本差异只在这三样：编译 feature、AppID、界面标识（见 client/src/appid.rs）。
 if ($Target -eq 'demo') {
-    $Features = 'client/demo'
+    $Features = 'client/demo,client/unified-ffa'
     $AppId    = '1042120'
 } else {
-    $Features = 'client/steam'
+    $Features = 'client/unified-ffa'
     $AppId    = '908660'
 }
 

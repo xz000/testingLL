@@ -62,7 +62,7 @@ Push-Location $PSScriptRoot
 if ($Target -eq 'demo') {
     $AppId        = 1042120
     $DepotId      = 1042121
-    $Features     = 'client/demo,client/gui'
+    $Features     = 'client/demo,client/unified-ffa,client/gui'
     $StagingName  = 'steam-pipe-demo'
     $BuildLabel   = 'demo'
 } else {
@@ -70,7 +70,7 @@ if ($Target -eq 'demo') {
     # Depot ID = 908661「Circle Brawl Content」（当前仅 Windows，语言 = 所有语言）。
     # 未来加 Linux 等平台：为每个平台各新建一个 depot，并在 VDF 的 Depots 里列出多个。
     $DepotId      = 908661
-    $Features     = 'client/steam,client/gui'
+    $Features     = 'client/unified-ffa,client/gui'
     $StagingName  = 'steam-pipe'
     $BuildLabel   = 'full'
 }
@@ -92,7 +92,7 @@ if (-not $SteamCmdExe) {
 }
 $SteamCmdRoot = Split-Path $SteamCmdExe -Parent
 $SteamCmdConfigDir = Join-Path $SteamCmdRoot 'config'
-if (-not (Test-Path $SteamCmdConfigDir)) {
+if (-not $BuildOnly -and -not (Test-Path $SteamCmdConfigDir)) {
     New-Item -ItemType Directory -Path $SteamCmdConfigDir -Force | Out-Null
 }
 # ----------------------------------------------------------------------------
@@ -110,7 +110,9 @@ Write-Host "== 1/4 cargo build --release (client + $Features) [target=$Target] =
 # 注意：native 命令的 stderr（如 cargo 编译进度）在 PS5.1+$ErrorActionPreference='Stop' 下若被
 # 2>&1 重定向会误报为 NativeCommandError。这里不重定向，让输出直接透传，失败靠 $LASTEXITCODE 判断。
 # `client/gui` = 发布版 GUI 子系统（不弹命令行窗口）；详见 client/Cargo.toml 的 gui feature 注释。
-& cargo build --locked --release -p client --features $Features
+# Keep release packages separate from manual builds and archived test runs.
+$BuildRoot = Join-Path $PSScriptRoot 'target\steam-release-build'
+& cargo build --locked --release -p client --features $Features --target-dir $BuildRoot
 if ($LASTEXITCODE -ne 0) { Write-Host '[FAIL] build 失败' -ForegroundColor Red; Pop-Location; exit 1 }
 
 # ----------------------------------------------------------------------------
@@ -122,14 +124,14 @@ New-Item -ItemType Directory -Path $Content -Force | Out-Null
 New-Item -ItemType Directory -Path $OutDir  -Force | Out-Null
 
 # exe
-$exe = Join-Path $PSScriptRoot 'target\release\client.exe'
+$exe = Join-Path $BuildRoot 'release\client.exe'
 if (-not (Test-Path $exe)) { Write-Host "[FAIL] 找不到 $exe" -ForegroundColor Red; Pop-Location; exit 1 }
 Copy-Item $exe (Join-Path $Content 'client.exe') -Force
 Write-Host "[ok] client.exe"
 
 # 校验发布版是 GUI 子系统（subsystem=2，不弹命令行窗口）。这是发布版的关键体验要求。
 try {
-    $fs = [System.IO.File]::OpenRead($exe)
+    $fs = [System.IO.File]::OpenRead((Join-Path $Content 'client.exe'))
     $br = [System.IO.BinaryReader]::new($fs)
     $fs.Seek(0x3c, [System.IO.SeekOrigin]::Begin) | Out-Null
     $peOff = $br.ReadInt32()
@@ -140,25 +142,27 @@ try {
     if ($sub -eq 2) {
         Write-Host '[ok] 发布版为 GUI 子系统（不弹命令行窗口）' -ForegroundColor Green
     } else {
-        Write-Host "[WARN] 发布版是 Console 子系统(subsystem=$sub)，会弹命令行窗口！" -ForegroundColor Yellow
-        Write-Host '       请确认 client/src/main.rs 顶部的 `#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]` 存在，且本次构建带了 `client/gui` feature。'
+        throw "Invalid client PE subsystem $sub. Expected Windows GUI."
     }
 } catch {
-    Write-Host '[WARN] 无法读取 exe 的 PE 子系统，跳过 GUI 校验。' -ForegroundColor Yellow
+    throw "GUI verification failed: $_"
 }
 
 # steam_api64.dll（从 steamworks-sys 的编译输出目录找；找不到就提示手放一个）
 $dllCands = @(
-    (Join-Path $PSScriptRoot 'target\release\build\steamworks-sys-*\out\steam_api64.dll'),
+    (Join-Path $BuildRoot 'release\build\steamworks-sys-*\out\steam_api64.dll'),
     (Join-Path (Split-Path $PSScriptRoot -Parent) 'steam_api64.dll'),
     (Join-Path $PSScriptRoot 'steam_api64.dll')
 )
 $dll = $dllCands | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($dll) {
-    Copy-Item $dll (Join-Path $Content 'steam_api64.dll') -Force
+    $copies = @(Get-Item -Path $dll -ErrorAction Stop)
+    $dllHashes = @($copies | Get-FileHash -Algorithm SHA256 | Select-Object -ExpandProperty Hash -Unique)
+    if ($dllHashes.Count -ne 1) { throw 'Ambiguous Steam DLL builds. Check the release build directory.' }
+    Copy-Item -LiteralPath $copies[0].FullName -Destination (Join-Path $Content 'steam_api64.dll') -Force
     Write-Host "[ok] steam_api64.dll"
 } else {
-    Write-Host '[WARN] 未找到 steam_api64.dll，请把官方 dll 放到 staging content 根目录。' -ForegroundColor Yellow
+    throw 'Missing steam_api64.dll'
 }
 
 # 完整 CJK 字体：随 exe 分发（运行时从 exe 同目录加载，不内联进二进制）。
@@ -169,7 +173,7 @@ if (Test-Path $font) {
     Copy-Item $font (Join-Path $Content $fontName) -Force
     Write-Host "[ok] $fontName"
 } else {
-    Write-Host "[ERROR] 未找到 assets/fonts/$fontName：发布版将无法启动（已移除内联回退）。" -ForegroundColor Red
+    throw "Missing assets/fonts/$fontName"
 }
 # SIL OFL-1.1 要求字体随附许可文本：$fontName 是 LXGW 文楷（LXGW WenKai），
 # 商用/再分发均允许，但必须一并打包许可说明，否则违反开源字体许可。
@@ -178,10 +182,27 @@ if (Test-Path $lic) {
     Copy-Item $lic (Join-Path $Content 'FONT_LICENSE.md') -Force
     Write-Host '[ok] FONT_LICENSE.md (OFL-1.1)'
 } else {
-    Write-Host '[WARN] 未找到 assets/fonts/FONT_LICENSE.md，发布版缺少字体许可文本（OFL-1.1 合规要求）。' -ForegroundColor Yellow
+    throw 'Missing assets/fonts/FONT_LICENSE.md'
 }
 
 # 【发布版刻意不复制 steam_appid.txt】—— 玩家从 Steam 客户端启动，无需该文件。
+
+# Verify the actual staged EXE, independently of the Cargo feature arguments.
+$protocol = 119
+$demoFlag = ($Target -eq 'demo').ToString().ToLowerInvariant()
+$expected = "app_id=$AppId protocol=$protocol unified_ffa=true demo=$demoFlag steam=true gui=true"
+$identity = (& (Join-Path $Content 'client.exe') --steam-build-info | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $identity -cne $expected) {
+    throw "Package mismatch. Expected '$expected', got '$identity' (exit $LASTEXITCODE)."
+}
+Write-Host "[ok] $identity"
+$files = @(Get-ChildItem -LiteralPath $Content -File | Sort-Object Name | ForEach-Object {
+    [ordered]@{name=$_.Name; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+})
+[ordered]@{
+    app_id=$AppId; depot_id=$DepotId; protocol=$protocol; edition=$BuildLabel
+    features=@($Features.Split(',') -replace '^client/', ''); identity=$identity; files=$files
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Staging 'manifest.json') -Encoding Ascii
 
 Write-Host "`n--- staging content 内容 ---"
 Get-ChildItem $Content | Select-Object Name, Length | Format-Table -AutoSize
