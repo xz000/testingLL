@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 
 /// 大厅 matchkey（会写到大厅元数据，client 按此过滤搜索）。
 pub const MATCH_KEY: &str = "matchkey";
+/// Published by the match host once play starts. Only explicit returns
+/// may use a running lobby. Auto-match must keep looking for waiting rooms.
+pub const MATCH_ROSTER_KEY: &str = "cb_match_roster";
 /// 默认大厅 key 值（同一房间名）。
 pub const MATCH_VALUE: &str = "remake_arena_v1";
 /// 大厅元数据：房间名称（键）。
@@ -61,6 +64,17 @@ pub struct JoinRequest {
     pub lobby: u64,
     /// 发起请求的好友 SteamID（可能为 0 / 无效，例如从 Steam 界面直接加入）。
     pub from: u64,
+}
+
+// 两种 Steam 回调表达同一个跳转意图。只保留本批最后一个有效目标，
+// 避免玩家取消/离开后又被前一次点击带走。from 为 0 仍可通过查房校验。
+fn record_join_request(queue: &Mutex<VecDeque<JoinRequest>>, req: JoinRequest) {
+    if req.lobby == 0 {
+        return;
+    }
+    let mut pending = queue.lock().unwrap();
+    pending.clear();
+    pending.push_back(req);
 }
 
 // ---------------------------------------------------------------------------
@@ -496,9 +510,6 @@ pub struct SteamSession {
     pub lobby: Option<steamworks::LobbyId>,
     /// 大厅玩家表（成员→槽位 + 身份）。host/client 各持一致视角。
     pub table: Option<LobbyPlayerTable>,
-    /// 待处理的「加入游戏」请求（Steam 回调写入；`take_join_request` 取走）。
-    /// 回调只在 `run_callbacks()` 时被泵出，所以持有会话的一端要每帧 pump。
-    join_requests: Arc<Mutex<VecDeque<JoinRequest>>>,
     /// H4：`LobbyDataUpdate` 回调记录（`(lobby_id, success)`）——用于 `RequestLobbyData` 探活。
     /// `success=false` ⇒ 该大厅已不存在（**直接查房间**，不依赖大厅列表搜索）。
     lobby_data_updates: Arc<Mutex<VecDeque<(u64, bool)>>>,
@@ -571,19 +582,18 @@ impl SteamSession {
         transport.register_server_callbacks();
         // E2：队列的**权威位置在 transport**（见 `SteamTransport` 字段注释）——
         // 回调持有该 `Arc`；`adopt()` 复用同一个 transport 时队列/回调自然延续。
-        let join_requests = transport.join_requests();
-        // 好友从好友列表点「加入游戏」（game 已在跑）→ Steam 给大厅 id。
+        // 本机玩家从好友列表或邀请点「加入游戏」→ Steam 给大厅 id。
         {
-            let q = join_requests.clone();
+            let q = transport.join_requests();
             transport.register_callback(move |cb: steamworks::GameLobbyJoinRequested| {
                 let req = JoinRequest { lobby: cb.lobby_steam_id.raw(), from: cb.friend_steam_id.raw() };
                 eprintln!("[steam-invite] GameLobbyJoinRequested: lobby={} from={}", req.lobby, req.from);
-                q.lock().unwrap().push_back(req);
+                record_join_request(&q, req);
             });
         }
-        // 好友接受了我们发出的 invite（`invite_user_to_game` 的 connect 串）→ 解析出大厅 id。
+        // 本机玩家从好友状态加入或接受 InviteUserToGame → 解析出大厅 id。
         {
-            let q = join_requests.clone();
+            let q = transport.join_requests();
             transport.register_callback(move |cb: steamworks::GameRichPresenceJoinRequested| {
                 let Some(lobby) = parse_connect_string(&cb.connect) else {
                     eprintln!("[steam-invite] ignoring foreign connect string: {:?}", cb.connect);
@@ -591,7 +601,7 @@ impl SteamSession {
                 };
                 let req = JoinRequest { lobby, from: cb.friend_steam_id.raw() };
                 eprintln!("[steam-invite] GameRichPresenceJoinRequested: lobby={lobby} from={}", req.from);
-                q.lock().unwrap().push_back(req);
+                record_join_request(&q, req);
             });
         }
         let mut receive_lobby_text = transport.lobby_text_callback();
@@ -626,7 +636,6 @@ impl SteamSession {
             transport,
             lobby: None,
             table: None,
-            join_requests,
             lobby_data_updates,
             pending_lobby: None,
             pending_list: None,
@@ -641,10 +650,8 @@ impl SteamSession {
     ///
     /// 注意：**不要**在这里注册任何回调 —— `SteamTransport::init`（会话请求/失败）与 `SteamSession::init`
     /// （邀请/LobbyChatMsg/LobbyDataUpdate）已注册过，句柄存在 transport 里；重复注册会重复分发。
-    /// 队列（`join_requests`/`lobby_data_updates`）从 transport 取（共享 `Arc`），保证旧回调写入的
-    /// 仍是新会话读取的同一队列。
+    /// 加入请求由 transport 每帧取走，复用会话不重放已处理的点击。
     pub fn adopt(mut transport: SteamTransport) -> SteamSession {
-        let join_requests = transport.join_requests();
         let lobby_data_updates = transport.lobby_data_updates();
         // SDK 内尚未读取的旧包由 transport 的房号过滤。
         transport.admissions.left();
@@ -654,7 +661,6 @@ impl SteamSession {
             transport,
             lobby: None,
             table: None,
-            join_requests,
             lobby_data_updates,
             pending_lobby: None,
             pending_list: None,
@@ -666,9 +672,9 @@ impl SteamSession {
         self.lobby_data_updates.lock().unwrap().drain(..).collect()
     }
 
-    /// 取走一个待处理的「加入游戏」请求（无则 `None`）。回调只在 `run_callbacks()` 时泵出，取之前应先 pump。
+    /// 取走本次回调中最后一个有效的「加入游戏」请求。
     pub fn take_join_request(&self) -> Option<JoinRequest> {
-        self.join_requests.lock().unwrap().pop_front()
+        self.transport.take_join_request()
     }
 
     /// 驱动回调（大厅列表/加入/连接事件需要每帧 pump）。
@@ -1027,6 +1033,7 @@ impl SteamSession {
             let mm = self.transport.matchmaking();
             let candidate = list.into_iter().find(|id| {
                 mm.lobby_data(*id, MATCH_KEY).as_deref() == Some(MATCH_VALUE)
+                    && mm.lobby_data(*id, MATCH_ROSTER_KEY).is_none()
                     && mm.lobby_data(*id, ROOM_VERSION_KEY).and_then(|s| s.parse().ok())
                         == Some(game_core::PROTOCOL_VERSION)
             });
@@ -1129,6 +1136,20 @@ impl SteamSession {
 #[cfg(test)]
 mod tests {
     use super::circular_crop_rgba;
+
+    #[test]
+    fn invite_batch_keeps_only_latest_valid_click_even_without_friend_id() {
+        use super::{record_join_request, JoinRequest};
+
+        let pending = std::sync::Mutex::default();
+        let latest = JoinRequest { lobby: 92, from: 0 };
+        for req in [JoinRequest { lobby: 91, from: 7 }, latest, latest, JoinRequest { lobby: 0, from: 8 }] {
+            record_join_request(&pending, req);
+        }
+        let mut queue = pending.lock().unwrap();
+        assert_eq!(queue.pop_front(), Some(latest));
+        assert_eq!(queue.pop_front(), None);
+    }
 
     #[test]
     fn member_data_changes_do_not_answer_lobby_probe() {

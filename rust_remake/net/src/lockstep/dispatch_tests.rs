@@ -47,6 +47,72 @@ fn client() -> (Wire, ClientLockstep<Wire>) {
 }
 
 #[test]
+fn return_barrier_only_accepts_this_attempt_and_its_following_frames() {
+    let (wire, mut c) = client();
+    let mut buf = [0; 4096];
+    let reply = |request_id, your_index| Packet::ReturnState {
+        request_id, seq: 81, your_index, world_bytes: vec![42],
+    };
+    c.begin_return(1, 300, 78, 5).unwrap();
+    c.begin_return(1, 300, 78, 6).unwrap();
+    wire.put(peer(100), reply(5, 1));
+    wire.put(peer(200), reply(6, 1));
+    wire.put(peer(100), reply(6, 2));
+    wire.put(peer(100), snapshot(81, 1));
+    wire.put(peer(100), Packet::Resync { seq: 81 });
+    for i in 0..500 { wire.put(peer(100), frame(i, 99)); }
+    assert_eq!(c.recv_return_with(&mut buf, |_, _| Some(())).unwrap(), None);
+    assert_eq!(c.expect_seq(), 0);
+    wire.put(peer(100), reply(6, 1));
+    wire.put(peer(100), frame(81, 12));
+    let got = c.recv_return_with(&mut buf, |data, seq| (data == [42]).then_some(seq)).unwrap();
+    assert_eq!(got, Some(81));
+    wire.put(peer(100), reply(6, 1));
+    assert_eq!(c.step_frame(&mut buf).unwrap(), Some(vec![(0, vec![12])]));
+    assert_eq!(c.expect_seq(), 82);
+    assert!(c.repeat_return().is_err());
+    assert_eq!(c.recv_return_with(&mut buf, |_, _| Some(())).unwrap(), None);
+}
+
+#[test]
+fn return_request_checks_match_and_sender_before_reviving_slot() {
+    let wire = Wire::default();
+    let mut h = HostLockstep::new(wire.clone(), 2, true);
+    h.set_client_identities(&[Some(100)]);
+    h.next_seq = 20;
+    h.mark_dropped(1);
+    let mut buf = [0; 4096];
+    let req = |match_id| Packet::ReturnRequest { identity: 100, match_id, request_id: 7 };
+    wire.put(peer(100), req(1));
+    wire.put(peer(200), req(2));
+    h.poll_with_match_snapshot(&mut buf, 2, || panic!("unverified request"));
+    assert_eq!(h.online_ids(300), [300]);
+    assert!(wire.sent.borrow().is_empty());
+    wire.put(peer(100), req(2));
+    h.poll_with_match_snapshot(&mut buf, 2, || vec![43]);
+    assert_eq!(h.online_ids(300), [300, 100]);
+    assert_eq!(wire.sent.borrow()[0], (peer(100), Packet::ReturnState {
+        request_id: 7, your_index: 1, seq: 20, world_bytes: vec![43],
+    }));
+}
+
+#[test]
+fn return_messages_reject_truncation_trailing_bytes_and_empty_tokens() {
+    for pkt in [
+        Packet::ReturnRequest { identity: 300, match_id: 90, request_id: 2 },
+        Packet::ReturnState { request_id: 2, seq: 1, your_index: 0, world_bytes: vec![9, 8] },
+    ] {
+        let mut data = pkt.encode();
+        for n in 0..data.len() { assert!(Packet::decode(&data[..n]).is_none()); }
+        data.push(1);
+        assert!(Packet::decode(&data).is_none());
+        data.pop();
+        data[1..9].fill(0);
+        assert!(Packet::decode(&data).is_none());
+    }
+}
+
+#[test]
 fn waiting_room_only_resumes_for_host_and_preserves_opening() {
     let (wire, mut c) = client();
     let mut buf = [0; 4096];
@@ -328,6 +394,151 @@ fn ordered_rejoin_retries_preserve_the_first_new_stop_exactly_once() {
     host.poll(&mut buf);
     assert_eq!(host.try_emit().unwrap().1[1], (1, stop));
     assert_eq!(host.try_emit().unwrap().1[1], (1, default_input_bytes()));
+}
+
+#[test]
+fn unified_silent_peer_first_purchase_is_applied_once_without_rejoining() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 3, true);
+    host.set_client_identities(&[Some(100), Some(200)]);
+    host.set_unified_input_phase(InputPhase::Shop(1));
+    let mut buf = [0; 4096];
+    let idle = |index| Packet::Input { index, bytes: Action::Idle.encode() };
+    wire.put(peer(100), idle(1));
+    wire.put(peer(200), idle(2));
+    host.poll(&mut buf);
+    assert!(host.auto_drop_silent(0., 3.).is_empty());
+    wire.put(peer(200), idle(2));
+    host.poll(&mut buf);
+    assert_eq!(host.auto_drop_silent(3., 3.), [1]);
+    assert_eq!(host.online_ids(300), [300, 200]);
+    host.take_online_dirty();
+    let order = Action::Shop {
+        round: 1,
+        command: game_core::shop::ShopCommand::Learn(game_core::skill::SkillId::S008),
+    };
+    wire.put(peer(100), Packet::Input { index: 1, bytes: order.encode() });
+    wire.put(peer(100), idle(1));
+    host.poll(&mut buf);
+    let (seq, first) = host.try_emit().unwrap();
+    assert_eq!(first[1], (1, order.encode()), "first purchase after a short stall was replaced by idle");
+    assert_eq!(host.online_ids(300), [300, 100, 200]);
+    assert!(host.take_online_dirty());
+    assert!(host.auto_drop_silent(3.1, 3.).is_empty());
+    assert_eq!(host.try_emit().unwrap().1[1], (1, Action::Idle.encode()));
+    assert_eq!(wire.sent.borrow().iter().filter(|(to, packet)| {
+        *to == peer(100) && matches!(packet, Packet::Frame { seq: n, .. } if *n == seq)
+    }).count(), 1);
+}
+
+#[test]
+fn unified_silent_peer_rejoins_live_stream_at_cache_edge_and_can_stop_once() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    host.set_unified_input_phase(InputPhase::Battle(2));
+    let mut buf = [0; 4096];
+    let send = |from, action: Action| wire.put(peer(from), Packet::Input { index: 1, bytes: action.encode() });
+    send(100, Action::Idle);
+    host.poll(&mut buf);
+    host.auto_drop_silent(0., 3.);
+    host.try_emit().unwrap();
+    wire.sent.borrow_mut().clear();
+    assert_eq!(host.auto_drop_silent(3., 3.), [1]);
+    let mut missed = Vec::new();
+    for _ in 0..host.frame_buf_capacity {
+        missed.push(host.try_emit().unwrap());
+    }
+    let stop = |round| Action::Battle {
+        round, input: game_core::world::PlayerInput { stop_move: true, ..Default::default() }
+    };
+    send(200, stop(2));
+    send(100, stop(1));
+    wire.put(peer(100), Packet::Input { index: 1, bytes: vec![255] });
+    host.poll(&mut buf);
+    assert_eq!(host.online_ids(300), [300]);
+    assert!(wire.sent.borrow().is_empty());
+    send(100, stop(2));
+    host.poll(&mut buf);
+    let sent: Vec<_> = wire.sent.borrow().iter().filter_map(|(to, pkt)| match pkt {
+        Packet::Frame { seq, entries } if *to == peer(100) => Some((*seq, entries.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(sent, missed, "send the withheld suffix before the oldest frame is evicted");
+    assert_eq!(host.online_ids(300), [300, 100]);
+    assert_eq!(host.try_emit().unwrap().1[1], (1, stop(2).encode()));
+    assert_ne!(host.try_emit().unwrap().1[1], (1, stop(2).encode()));
+}
+
+#[test]
+fn unified_silent_peer_cannot_resume_after_leave_or_expired_history() {
+    for leave in [false, true] {
+        let wire = Wire::default();
+        let mut host = HostLockstep::new(wire.clone(), 2, true);
+        host.set_client_identities(&[Some(100)]);
+        host.set_unified_input_phase(InputPhase::Shop(1));
+        let mut buf = [0; 4096];
+        let idle = Packet::Input { index: 1, bytes: Action::Idle.encode() };
+        wire.put(peer(100), idle.clone());
+        host.poll(&mut buf);
+        host.auto_drop_silent(0., 3.);
+        assert_eq!(host.auto_drop_silent(3., 3.), [1]);
+        if leave {
+            wire.put(peer(100), Packet::Leave { identity: 100 });
+        } else {
+            for _ in 0..=host.frame_buf_capacity { host.try_emit().unwrap(); }
+        }
+        wire.put(peer(100), Packet::RoomState {
+            index: 1, ready: true, build_done: false, input_bytes: vec![],
+        });
+        wire.put(peer(100), idle);
+        host.poll(&mut buf);
+        assert_eq!(host.online_ids(300), [300]);
+        assert!(host.client_peers[0].is_none());
+        assert!(wire.sent.borrow().is_empty());
+        wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
+        host.poll_with_recovery_snapshot(&mut buf, || vec![7]);
+        assert_eq!(host.online_ids(300), [300, 100]);
+        assert!(wire.sent.borrow().iter().any(|(_, p)| matches!(p, Packet::Snapshot { .. })));
+    }
+}
+
+#[test]
+fn unified_silent_peer_receives_missed_unpause_even_when_no_frames_were_due() {
+    let wire = Wire::default();
+    let mut host = HostLockstep::new(wire.clone(), 2, true);
+    host.set_client_identities(&[Some(100)]);
+    host.set_unified_input_phase(InputPhase::Shop(1));
+    let mut buf = [0; 4096];
+    let idle = Packet::Input { index: 1, bytes: Action::Idle.encode() };
+    wire.put(peer(100), idle.clone());
+    host.poll(&mut buf);
+    assert!(host.request_pause(300));
+    host.auto_drop_silent(0., 3.);
+    assert_eq!(host.auto_drop_silent(3., 3.), [1]);
+    assert!(host.request_resume());
+    for _ in 0..RESUME_COUNTDOWN_TICKS { host.tick_pause(); }
+    assert!(!host.is_paused());
+    wire.sent.borrow_mut().clear();
+    wire.put(peer(100), idle);
+    host.poll(&mut buf);
+    assert_eq!(host.online_ids(300), [300, 100]);
+    assert!(matches!(wire.sent.borrow().as_slice(),
+        [(to, Packet::PauseState { paused: false, .. })] if *to == peer(100)));
+}
+
+#[test]
+fn unified_former_host_cannot_resume_by_sending_input_or_a_room_heartbeat() {
+    let wire = Wire::default();
+    let cli = ClientLockstep::new(wire.clone(), 2, peer(100));
+    let mut host = HostLockstep::takeover(cli, 2, 3, vec![0, 1], vec![None, Some(peer(200))],
+        vec![true, false], vec![Some(100), Some(200)], Some((vec![8], 8)));
+    host.set_unified_input_phase(InputPhase::Battle(1));
+    wire.put(peer(100), Packet::RoomState { index: 0, ready: true, build_done: false, input_bytes: vec![] });
+    wire.put(peer(100), Packet::Input { index: 0, bytes: Action::Idle.encode() });
+    host.poll(&mut [0; 4096]);
+    assert_eq!(host.online_ids(300), [200, 300]);
+    assert!(host.client_peers[0].is_none());
 }
 
 #[test]
@@ -1049,7 +1260,7 @@ fn auth_indexed_requests_are_bound_to_transport_sender_in_all_host_receivers() {
             assert!(host.client_peers.iter().all(Option::is_none));
             assert!(host.client_inputs.iter().all(|input| !input.has_pending()));
             assert!(host.cfgs.iter().all(Option::is_none));
-            assert!(!host.clients_ready.iter().any(|ready| *ready));
+            assert!(!host.clients_ready.iter().any(|ready| ready.active()));
             assert!(!host.clients_build_done.iter().any(|done| *done));
             assert_eq!(host.player_cfg_packets_seen(), 0);
             wire.put(peer(100), packet(1));
@@ -1058,7 +1269,7 @@ fn auth_indexed_requests_are_bound_to_transport_sender_in_all_host_receivers() {
             assert!(host.client_peers[1].is_none());
             match kind {
                 0 | 1 => assert_eq!(host.client_inputs[0].latest, Some(vec![7])),
-                2 => assert!(host.clients_ready[0]),
+                2 => assert!(host.clients_ready[0].active()),
                 _ => assert_eq!(host.cfgs[0], Some(vec![7])),
             }
         }
@@ -1089,14 +1300,14 @@ fn auth_leave_is_self_only_and_host_leave_remains_separate() {
         wire.put(from, Packet::Leave { identity });
     }
     host.poll(&mut buf);
-    assert_eq!(host.dropped, vec![false, false]);
+    assert_eq!(host.presence, vec![Presence::Online, Presence::Online]);
     // No prior Input is necessary: Steam source plus trusted slot suffices.
     wire.put(peer(100), Packet::Leave { identity: 100 });
     host.poll(&mut buf);
-    assert_eq!(host.dropped, vec![true, false]);
+    assert_eq!(host.presence, vec![Presence::Away, Presence::Online]);
     wire.put(peer(200), Packet::Leave { identity: 0 });
     host.poll(&mut buf);
-    assert_eq!(host.dropped, vec![true, true], "zero claims identify only the authenticated sender");
+    assert_eq!(host.presence, vec![Presence::Away, Presence::Away], "zero claims identify only the authenticated sender");
 
     let (wire, mut cli) = client();
     wire.put(peer(200), Packet::Leave { identity: 100 });
@@ -1117,12 +1328,12 @@ fn auth_reconnect_and_pause_cannot_impersonate_another_player() {
     for packet in [Packet::ReconnectReq { identity: 200, last_known_seq: 0 },
         Packet::PauseReq { identity: 200, resume: false }] { wire.put(peer(100), packet); }
     host.poll(&mut buf);
-    assert!(host.dropped[1]);
+    assert_eq!(host.presence[1], Presence::Away);
     assert!(!host.is_paused());
     assert!(wire.sent.borrow().is_empty());
     wire.put(peer(200), Packet::ReconnectReq { identity: 200, last_known_seq: 0 });
     host.poll(&mut buf);
-    assert!(!host.dropped[1]);
+    assert_eq!(host.presence[1], Presence::Online);
     assert!(wire.sent.borrow().iter().any(|(to, p)| *to == peer(200)
         && matches!(p, Packet::Snapshot { seq: 8, your_index: 2, .. })));
     // Connection handles are not player identities.
@@ -1146,12 +1357,12 @@ fn auth_slot_reassignment_clears_old_state_and_rebinds_reconnect() {
     host.poll(&mut buf);
     host.set_client_identities(&[Some(100), Some(200)]);
     assert_eq!(host.cfgs[0], Some(vec![99]), "an unchanged roster refresh preserves state");
-    assert!(host.clients_ready[0]);
+    assert!(host.clients_ready[0].active());
     host.set_client_identities(&[Some(200), Some(100)]);
     assert!(host.client_peers.iter().all(Option::is_none));
     assert!(host.client_addr.iter().all(Option::is_none));
     assert!(host.cfgs.iter().all(Option::is_none));
-    assert!(!host.clients_ready.iter().any(|r| *r));
+    assert!(!host.clients_ready.iter().any(|r| r.active()));
     wire.put(peer(100), Packet::Input { index: 1, bytes: vec![99] });
     host.poll(&mut buf);
     assert!(!host.client_inputs[0].has_pending());
@@ -1233,7 +1444,7 @@ fn auth_migrated_host_uses_world_indices_and_rejects_old_host_proxy_controls() {
         Packet::Takeover { seq: 8, participants: vec![100, 200] }] { wire.put(peer(100), packet); }
     let mut buf = [0; 4096];
     host.poll_cfg(&mut buf);
-    assert!(!host.dropped[1]);
+    assert_eq!(host.presence[1], Presence::Online);
     assert!(!host.client_inputs[1].has_pending());
     assert!(!host.is_paused());
     assert!(!host.is_superseded());
@@ -1243,7 +1454,7 @@ fn auth_migrated_host_uses_world_indices_and_rejects_old_host_proxy_controls() {
     assert_eq!(host.client_inputs[1].latest, Some(vec![7]));
     wire.put(peer(100), Packet::ReconnectReq { identity: 100, last_known_seq: 0 });
     host.poll(&mut buf);
-    assert!(!host.dropped[0], "the former host can still rejoin its own original world slot");
+    assert_eq!(host.presence[0], Presence::Online, "the former host can still rejoin its own original world slot");
     assert!(wire.sent.borrow().iter().any(|(to, p)| *to == peer(100)
         && matches!(p, Packet::Snapshot { your_index: 0, .. })));
 }
@@ -1259,7 +1470,7 @@ fn dispatch_host_config_poll_and_drain_preserve_other_messages_without_ticks() {
         wire.put(peer(200), Packet::Leave { identity: 200 });
         let mut buf = [0; 4096];
         if drain { host.drain_cfg(); } else { host.poll_cfg(&mut buf); }
-        assert!(host.dropped[0]);
+        assert_eq!(host.presence[0], Presence::Away);
         assert_eq!(host.client_cfg_ready(1), !drain);
         assert_eq!(host.idle_ticks[0], 0);
         assert_eq!(host.reconnect_cooldown[0], 0);

@@ -68,6 +68,8 @@ pub const TAG_SKILL_FINAL: u8 = 24;
 pub const TAG_SKILL_VERIFIED: u8 = 25;
 /// Optional diagnostic for the unified timeline. No response or frame dependency.
 pub const TAG_MATCH_STATE_HASH: u8 = 26;
+pub const TAG_RETURN_REQUEST: u8 = 27;
+pub const TAG_RETURN_STATE: u8 = 28;
 
 /// 一帧内各玩家的 `(玩家序号, 输入字节)`（已拷贝）。
 pub type FrameData = Vec<(u8, Vec<u8>)>;
@@ -103,6 +105,10 @@ pub enum Packet {
     /// client→host：请求重连，附本端稳定身份（Steam=SteamID；局域网=握手时登记的身份）
     /// 与已知的最后 seq（校验用）。host 按身份找回槽位，而非只靠来源端点。
     ReconnectReq { identity: u64, last_known_seq: u64 },
+    /// A new Steam client has a match ticket, no progress or rollback rights.
+    ReturnRequest { identity: u64, match_id: u64, request_id: u64 },
+    /// One targeted baseline and stream barrier. The snapshot embeds the full opening.
+    ReturnState { request_id: u64, seq: u64, your_index: u8, world_bytes: Vec<u8> },
     /// client→host：就绪状态变更（`index`=玩家序号，`ready`=是否就绪；可反复 toggle 供取消就绪）。
     PlayerReady { index: u8, ready: bool },
     /// host→client：房间就绪状态快照（含 host 槽 0）。`entries` = 各玩家 `(序号, ready)`。
@@ -324,6 +330,24 @@ impl Packet {
                 v.push(TAG_STATE_HASH);
                 v.extend_from_slice(&seq.to_be_bytes());
                 v.extend_from_slice(&hash.to_be_bytes());
+                v
+            }
+            Packet::ReturnRequest { identity, match_id, request_id } => {
+                let mut v = Vec::with_capacity(25);
+                v.push(TAG_RETURN_REQUEST);
+                v.extend(identity.to_be_bytes());
+                v.extend(match_id.to_be_bytes());
+                v.extend(request_id.to_be_bytes());
+                v
+            }
+            Packet::ReturnState { request_id, seq, your_index, world_bytes } => {
+                let mut v = Vec::with_capacity(22 + world_bytes.len());
+                v.push(TAG_RETURN_STATE);
+                v.extend(request_id.to_be_bytes());
+                v.extend(seq.to_be_bytes());
+                v.push(*your_index);
+                v.extend((world_bytes.len() as u32).to_be_bytes());
+                v.extend(world_bytes);
                 v
             }
             Packet::MatchStateHash { match_id, seq, hash } => {
@@ -553,6 +577,20 @@ impl Packet {
                 let hash = u64::from_be_bytes(buf[9..17].try_into().ok()?);
                 Some(Packet::StateHash { seq, hash })
             }
+            TAG_RETURN_REQUEST if buf.len() == 25 => {
+                let identity = u64::from_be_bytes(buf[1..9].try_into().ok()?);
+                let match_id = u64::from_be_bytes(buf[9..17].try_into().ok()?);
+                let request_id = u64::from_be_bytes(buf[17..25].try_into().ok()?);
+                (identity != 0 && match_id != 0 && request_id != 0)
+                    .then_some(Packet::ReturnRequest { identity, match_id, request_id })
+            }
+            TAG_RETURN_STATE if buf.len() > 22 => {
+                let request_id = u64::from_be_bytes(buf[1..9].try_into().ok()?);
+                let seq = u64::from_be_bytes(buf[9..17].try_into().ok()?);
+                let len = u32::from_be_bytes(buf[18..22].try_into().ok()?) as usize;
+                (request_id != 0 && seq != 0 && seq != u64::MAX && len == buf.len() - 22)
+                    .then(|| Packet::ReturnState { request_id, seq, your_index: buf[17], world_bytes: buf[22..].to_vec() })
+            }
             TAG_MATCH_STATE_HASH if buf.len() == 25 => {
                 let match_id = u64::from_be_bytes(buf[1..9].try_into().ok()?);
                 let seq = u64::from_be_bytes(buf[9..17].try_into().ok()?);
@@ -623,6 +661,8 @@ mod tests {
                 participants: vec![0, 1, 2, 3],
             },
             Packet::ReconnectReq { identity: 123456, last_known_seq: 123 },
+            Packet::ReturnRequest { identity: 123456, match_id: 77, request_id: 5 },
+            Packet::ReturnState { request_id: 5, seq: 123, your_index: 0, world_bytes: vec![9, 8] },
             Packet::PlayerReady { index: 2, ready: true },
             Packet::StartConfig { seq: 456 },
             Packet::RosterReady { entries: vec![(0, true), (1, false), (2, true)], manual_ms: 5000 },

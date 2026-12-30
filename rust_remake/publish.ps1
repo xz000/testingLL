@@ -188,7 +188,7 @@ if (Test-Path $lic) {
 # 【发布版刻意不复制 steam_appid.txt】—— 玩家从 Steam 客户端启动，无需该文件。
 
 # Verify the actual staged EXE, independently of the Cargo feature arguments.
-$protocol = 119
+$protocol = 120
 $demoFlag = ($Target -eq 'demo').ToString().ToLowerInvariant()
 $expected = "app_id=$AppId protocol=$protocol unified_ffa=true demo=$demoFlag steam=true gui=true"
 $identity = (& (Join-Path $Content 'client.exe') --steam-build-info | Out-String).Trim()

@@ -257,7 +257,7 @@ mod tests {
     fn release_does_not_offer_rejoin_for_legacy_or_playtest_matches() {
         let key = "remake_arena_v1";
         let current = sample(7, false, 9900);
-        for version in [115, 118, 10_119] {
+        for version in [115, 118, 119, 10_119] {
             let mut old = sample(8, false, 9999);
             old.protocol_version = version;
             assert_eq!(select_for_menu(vec![old.clone()], 10_000, Some(120), key), (None, Some(version)));

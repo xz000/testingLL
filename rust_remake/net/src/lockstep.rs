@@ -46,7 +46,44 @@ fn room_ready_tag(rules: &str) -> [u8; 12] {
     tag
 }
 
+// Only rules-bound waiting rooms require a continuous stream of ready heartbeats.
+// The last intent survives coalescing, but a withdrawal must break the old timer.
+#[derive(Clone, Copy, Default)]
+struct RoomVote {
+    ready: bool,
+    interrupted: bool,
+    last_ready: Option<std::time::Instant>,
+}
+
+impl RoomVote {
+    fn active(&self) -> bool {
+        self.ready && !self.interrupted
+    }
+
+    fn update(&mut self, ready: bool, bound: bool) {
+        self.interrupted = bound && (self.interrupted || (self.ready && !ready));
+        self.ready = ready;
+        self.last_ready = None; // stamp the latest accepted heartbeat once per drain
+    }
+
+    fn begin_poll(&mut self, now: std::time::Instant) {
+        self.interrupted = false;
+        if self.last_ready.is_some_and(|last| now.saturating_duration_since(last) >= std::time::Duration::from_secs(3)) {
+            self.update(false, true);
+        }
+    }
+}
+
 use crate::unified::{Action, InputPhase};
+
+/// Only a timeout on an existing unified stream may be cleared by input.
+/// A Leave or an absent participant at takeover requires a real rejoin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    Online,
+    Silent { first_unsent: u64 },
+    Away,
+}
 
 /// One action sample per authority tick, in arrival order. Keep only the newest
 /// continuous sample that followed those actions. Never recreate an action while holding input.
@@ -241,8 +278,8 @@ pub struct HostLockstep<T: Transport> {
     /// host 自身（player 0）上报的配置（学习阶段结束时设定）。
     local_cfg: Option<Vec<u8>>,
     config_round: u32,
-    /// 各 client 是否已判定掉线（不再要求其输入；其帧用默认输入占位）。
-    dropped: Vec<bool>,
+    /// 非在线席位用默认输入占位。静默与主动离开使用不同的恢复条件。
+    presence: Vec<Presence>,
     /// 正在等待恢复基线的归队者。它们不阻塞商店屏障，但也不等同于
     /// “已离开”：不清空输入/端点，成功后直接回到正常客户端状态。
     rejoin_pending: Vec<bool>,
@@ -260,7 +297,7 @@ pub struct HostLockstep<T: Transport> {
     /// 避免 client 每帧重连探测时被 host 反复广播整快照刷屏（Steam 迁移探测即每帧发 ReconnectReq）。
     reconnect_cooldown: Vec<u32>,
     /// 各 client 当前是否已就绪（可撤销；由 `Packet::PlayerReady` 更新）。
-    clients_ready: Vec<bool>,
+    clients_ready: Vec<RoomVote>,
     room_ready_tag: Option<[u8; 12]>,
     /// 各 client 当前是否已配好技能/配置（开局配置阶段由 `Packet::RoomState.build_done` 更新）。
     /// host 收齐所有端(含自身) `build_done` 才产首帧统一开战（对齐局域网机制，消除“各端分别按 o 进对局不同步”）。
@@ -341,7 +378,7 @@ impl<T: Transport> HostLockstep<T> {
             shop_transition: false,
             local_cfg: None,
             config_round: 0,
-            dropped: vec![false; expected],
+            presence: vec![Presence::Online; expected],
             rejoin_pending: vec![false; expected],
             online_dirty: false,
             client_addr: vec![None; expected],
@@ -349,7 +386,7 @@ impl<T: Transport> HostLockstep<T> {
             idle_ticks: vec![0; expected],
             silent_since: vec![None; expected],
             reconnect_cooldown: vec![0; expected],
-            clients_ready: vec![false; expected],
+            clients_ready: vec![RoomVote::default(); expected],
             room_ready_tag: None,
             clients_build_done: vec![false; expected],
             ready_packets_seen: 0,
@@ -705,18 +742,21 @@ impl<T: Transport> HostLockstep<T> {
         }
     }
 
-    /// R7：向所有已知 client 广播当前暂停状态（连发 3 拍增强投递可靠性）。
-    fn broadcast_pause_state(&mut self) {
+    fn pause_packet(&self) -> Packet {
         let v = self.pause_view();
-        let pkt = Packet::PauseState {
+        Packet::PauseState {
             paused: v.paused,
             by: v.by,
             resume_in: v.resume_in,
             present: v.present,
             total: v.total,
             remaining: v.remaining,
-        };
-        let enc = pkt.encode();
+        }
+    }
+
+    /// R7：向所有已知 client 广播当前暂停状态（连发 3 拍增强投递可靠性）。
+    fn broadcast_pause_state(&mut self) {
+        let enc = self.pause_packet().encode();
         for _ in 0..3 {
             for peer in self.client_peers.iter().flatten() {
                 let _ = self.transport.send_to(&enc, peer);
@@ -761,11 +801,11 @@ impl<T: Transport> HostLockstep<T> {
         host.client_indices = other_indices;
         host.client_peers = peers;
         host.client_addr = host.client_peers.clone();
-        host.dropped = dropped;
+        host.presence = dropped.into_iter().map(|away| if away { Presence::Away } else { Presence::Online }).collect();
         host.client_identities = identities;
         // 掉线的端（如原 host player 0）用默认输入占位，否则产帧会缺输入卡住。
         for c in 0..host.expected {
-            if host.dropped[c] {
+            if host.presence[c] == Presence::Away {
                 host.client_inputs[c].push(default_input_bytes());
             }
         }
@@ -802,7 +842,7 @@ impl<T: Transport> HostLockstep<T> {
             entries.push((0, host_ready));
         }
         for (c, r) in self.clients_ready.iter().enumerate() {
-            entries.push(((c + self.local_base as usize) as u8, *r));
+            entries.push(((c + self.local_base as usize) as u8, r.active()));
         }
         if entries.is_empty() {
             return;
@@ -816,13 +856,13 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 某 client（完整的玩家序号）当前是否已就绪（可撤销）。
     pub fn client_ready(&self, client_seq: u8) -> bool {
-        self.slot_of(client_seq).map(|c| self.clients_ready[c]).unwrap_or(false)
+        self.slot_of(client_seq).is_some_and(|c| self.clients_ready[c].active())
     }
 
     /// 所有【参与本局】的 client 是否都已就绪（不含 host 自身；host 自身的就绪由调用方另管）。
     /// 未参与的 vacant 槽位不要求。
     pub fn all_clients_ready(&self) -> bool {
-        (0..self.expected).all(|c| !self.is_active(c) || self.clients_ready[c])
+        (0..self.expected).all(|c| !self.is_active(c) || self.clients_ready[c].active())
     }
 
     /// 某 client（完整的玩家序号）当前是否已配好技能/配置（开局配置阶段）。
@@ -859,7 +899,7 @@ impl<T: Transport> HostLockstep<T> {
 
     /// 已就绪（收到 PlayerReady(true)）的 client 数。
     pub fn ready_clients_count(&self) -> usize {
-        self.clients_ready.iter().filter(|r| **r).count()
+        self.clients_ready.iter().filter(|r| r.active()).count()
     }
 
     /// 已建立连接（记录到 client_peers）的 client 数。
@@ -946,12 +986,12 @@ impl<T: Transport> HostLockstep<T> {
                 self.client_inputs[i] = InputBuffer::default();
                 self.cfgs[i] = None;
                 self.cfgs_dirty[i] = false;
-                self.clients_ready[i] = false;
+                self.clients_ready[i] = RoomVote::default();
                 self.clients_build_done[i] = false;
                 self.idle_ticks[i] = 0;
                 self.silent_since[i] = None;
                 self.reconnect_cooldown[i] = 0;
-                self.dropped[i] = false;
+                self.presence[i] = Presence::Online;
                 self.rejoin_pending[i] = false;
                 self.online_dirty = true;
             }
@@ -994,13 +1034,20 @@ impl<T: Transport> HostLockstep<T> {
     /// 把某 client 标记为掉线：之后用“默认输入”占位（玩家原地不动），不再要求其真实输入，其余端照常推进。
     pub fn mark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
-            self.dropped[c] = true;
-            self.rejoin_pending[c] = false;
-            self.client_inputs[c] = InputBuffer::default();
-            self.client_inputs[c].push(default_input_bytes());
-            self.client_peers[c] = None; // 不再向它广播
-            self.online_dirty = true;
+            self.disconnect(c, Presence::Away);
         }
+    }
+
+    fn disconnect(&mut self, c: usize, reason: Presence) {
+        if self.room_ready_tag.is_some() {
+            self.clients_ready[c].update(false, true);
+        }
+        self.presence[c] = reason;
+        self.rejoin_pending[c] = false;
+        self.client_inputs[c] = InputBuffer::default();
+        self.client_inputs[c].push(default_input_bytes());
+        self.client_peers[c] = None; // 不再向它广播
+        self.online_dirty = true;
     }
 
     /// 重连：把某 client 从掉线恢复为活跃，并清掉默认占位（下次它发输入时 host 会重新记 peer、继续推进）。
@@ -1011,7 +1058,7 @@ impl<T: Transport> HostLockstep<T> {
 
     pub fn unmark_dropped(&mut self, client_seq: u8) {
         if let Some(c) = self.slot_of(client_seq) {
-            self.dropped[c] = false;
+            self.presence[c] = Presence::Online;
             self.rejoin_pending[c] = false;
             self.idle_ticks[c] = 0;
             self.silent_since[c] = None;
@@ -1098,11 +1145,44 @@ impl<T: Transport> HostLockstep<T> {
             let since = *self.silent_since[c].get_or_insert(now);
             if now - since >= timeout_secs {
                 let index = self.client_indices[c];
-                self.mark_dropped(index);
+                self.disconnect(c, Presence::Silent { first_unsent: self.next_seq });
                 dropped.push(index);
             }
         }
         dropped
+    }
+
+    // Called only after authorize_index. The first normal input may itself be
+    // a purchase or cast, so restore the slot *before* submitting that input.
+    fn resume_silent_input(&mut self, c: usize, phase: InputPhase, from: Peer, bytes: &[u8]) -> bool {
+        let Presence::Silent { first_unsent } = self.presence[c] else { return false };
+        if !matches!(from, Peer::Steam { .. }) || self.rejoin_pending[c]
+            || self.recovery_deferred() || self.is_handover_paused()
+        {
+            return false;
+        }
+        let current = match (phase, Action::decode(bytes)) {
+            (InputPhase::Finished, _) => false,
+            (_, Some(Action::Idle)) => true,
+            (InputPhase::Shop(current), Some(Action::Shop { round, .. }))
+            | (InputPhase::Battle(current), Some(Action::Battle { round, .. })) => current == round,
+            _ => false,
+        };
+        if !current { return false; }
+
+        // While the peer was silent we deliberately stopped broadcasting to it.
+        // Send only that contiguous suffix, before the next tick can evict it.
+        // A longer gap still needs ReconnectReq and a fresh baseline.
+        let Some(missing) = self.next_seq.checked_sub(first_unsent) else { return false };
+        if missing > self.frame_buf.len() as u64 { return false; }
+        for (seq, entries) in self.frame_buf.iter().skip(self.frame_buf.len() - missing as usize) {
+            let frame = Packet::Frame { seq: *seq, entries: entries.clone() };
+            let _ = self.transport.send_to(&frame.encode(), &from);
+        }
+        self.unmark_dropped(self.client_indices[c]);
+        // A pause may have ended without advancing the frame counter.
+        let _ = self.transport.send_to(&self.pause_packet().encode(), &from);
+        true
     }
 
     /// 自动化掉线：任何一个未掉线 client 连续空闲 `threshold` 帧即标记为掉线（此后用默认输入占位、不再卡全队）。
@@ -1162,7 +1242,7 @@ impl<T: Transport> HostLockstep<T> {
     /// 这在「主机迁移」后尤其关键——接管时旧 host 已掉线，若仍等它的 cfg，下一回合的
     /// `HostGather` 会永远卡住（2026-10-08 真机发现：迁移后 `settle_round` → `round 2 HostGather` 一直 waiting）。
     fn shop_inactive(&self, c: usize) -> bool {
-        self.dropped[c] || self.rejoin_pending[c]
+        self.presence[c] != Presence::Online || self.rejoin_pending[c]
     }
 
     pub fn all_cfgs(&self) -> bool {
@@ -1338,21 +1418,40 @@ impl<T: Transport> HostLockstep<T> {
     /// Only before participant selection. Clear stale votes even if no packet
     /// arrived this tick, then filter queued and subsequent votes in the same inbox.
     pub fn poll_ready_room(&mut self, rcv: &mut [u8], rules: &str) {
+        self.poll_ready_room_at(rcv, rules, std::time::Instant::now());
+    }
+
+    /// Use a monotonic clock only in the room. Expiry revokes the vote, not the
+    /// seat, transport or gameplay input. A new heartbeat cannot revive a timer.
+    pub fn poll_ready_room_at(&mut self, rcv: &mut [u8], rules: &str, now: std::time::Instant) {
         let tag = room_ready_tag(rules);
         if self.room_ready_tag != Some(tag) {
-            self.clients_ready.fill(false);
+            self.clients_ready.fill(RoomVote::default());
             self.room_ready_tag = Some(tag);
         }
+        for vote in &mut self.clients_ready {
+            vote.begin_poll(now);
+        }
         self.poll(rcv);
+        for vote in &mut self.clients_ready {
+            if vote.ready {
+                vote.last_ready.get_or_insert(now);
+            }
+        }
     }
 
     /// Supply the game state at `next_seq()` on demand so a reconnecting
     /// client can start with the live frame stream or at the frozen baseline.
     pub fn poll_with_recovery_snapshot(&mut self, rcv: &mut [u8], mut snapshot: impl FnMut() -> Vec<u8>) {
-        self.poll_inbox(rcv, Some(&mut snapshot));
+        self.poll_inbox(rcv, Some((0, &mut snapshot)));
     }
 
-    fn poll_inbox(&mut self, rcv: &mut [u8], snapshot: Option<&mut dyn FnMut() -> Vec<u8>>) {
+    /// Only a running match with a fixed Steam roster can answer fresh returns.
+    pub fn poll_with_match_snapshot(&mut self, rcv: &mut [u8], match_id: u64, mut snapshot: impl FnMut() -> Vec<u8>) {
+        self.poll_inbox(rcv, Some((match_id, &mut snapshot)));
+    }
+
+    fn poll_inbox(&mut self, rcv: &mut [u8], snapshot: Option<SnapshotSource<'_>>) {
         self.receive_inbox(rcv, false, snapshot);
         // 玩家暂停时不消费帧。缓存中的旧输入不能证明对端仍在线；新输入和 RoomState 仍清零空闲计数。
         let player_paused = self.paused && !self.pause_system;
@@ -1388,7 +1487,7 @@ impl<T: Transport> HostLockstep<T> {
         &mut self,
         rcv: &mut [u8],
         discard_cfg: bool,
-        mut recovery_snapshot: Option<&mut dyn FnMut() -> Vec<u8>>,
+        mut recovery_snapshot: Option<SnapshotSource<'_>>,
     ) {
         loop {
             match self.transport.recv_from(rcv) {
@@ -1406,6 +1505,12 @@ impl<T: Transport> HostLockstep<T> {
                         match pkt {
                             Packet::Input { index, bytes } => {
                                 if let Some(c) = self.slot_of(index) {
+                                    if let Some(phase) = self.input_phase {
+                                        if !self.is_active(c) { continue; }
+                                        if self.shop_inactive(c) && !self.resume_silent_input(c, phase, from, &bytes) {
+                                            continue;
+                                        }
+                                    }
                                     // 始终记下端点（即使已掉线重连），用于广播/补发；也更新稳定端点映射。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
@@ -1415,6 +1520,9 @@ impl<T: Transport> HostLockstep<T> {
                                 }
                             }
                             Packet::RoomState { index, ready, build_done, input_bytes } => {
+                                // Unified play sends Input (including idle) after frame zero.
+                                // A delayed waiting-room vote cannot restore a departed player.
+                                if self.input_phase.is_some() { continue; }
                                 if let Some(c) = self.slot_of(index) {
                                     if self.shop_inactive(c) && self.recovery_deferred() {
                                         // A heartbeat cannot complete recovery during the shop handoff.
@@ -1425,7 +1533,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 此前只有 `ReconnectReq` 能解除掉线，导致“被 drop 但仍在每帧上行的端”永久卡在
                                     // 「已离开（不在在线集）+ 输入被默认值替代」——真机表现为：能看到别人动、自己无法操作。
                                     // 恢复在线会先清空旧输入，再写入当前样本。
-                                    if self.dropped[c] || self.rejoin_pending[c] {
+                                    if self.shop_inactive(c) {
                                         let idx = self.client_indices[c];
                                         self.unmark_dropped(idx);
                                     }
@@ -1442,7 +1550,7 @@ impl<T: Transport> HostLockstep<T> {
                                             input_bytes
                                         });
                                     }
-                                    self.clients_ready[c] = ready;
+                                    self.clients_ready[c].update(ready, self.room_ready_tag.is_some());
                                     self.clients_build_done[c] = build_done;
                                     self.idle_ticks[c] = 0;
                                     self.silent_since[c] = None;
@@ -1456,7 +1564,7 @@ impl<T: Transport> HostLockstep<T> {
                                     // 更新该 client 的就绪状态（可撤销，反复 toggle）；同时记下它的端点，便于广播（如 StartConfig）。
                                     self.client_peers[c] = Some(from);
                                     self.client_addr[c] = Some(from);
-                                    self.clients_ready[c] = ready;
+                                    self.clients_ready[c].update(ready, self.room_ready_tag.is_some());
                                 }
                             }
                             Packet::PlayerCfg { index, round, bytes } if round == self.config_round => {
@@ -1505,6 +1613,31 @@ impl<T: Transport> HostLockstep<T> {
                                     eprintln!("[lockstep] accepted Leave from player {idx} (identity={identity})");
                                 }
                             }
+                            Packet::ReturnRequest { identity, match_id, request_id } => {
+                                let Some((active_match, snapshot)) = recovery_snapshot.as_mut() else { continue; };
+                                if match_id != *active_match || self.next_seq == 0 || self.recovery_deferred()
+                                    || !matches!(from, Peer::Steam { id, .. } if id == identity)
+                                {
+                                    continue;
+                                }
+                                let Some(c) = self.sender_slot(from, identity).filter(|&c| self.is_active(c)) else {
+                                    continue;
+                                };
+                                if self.reconnect_cooldown[c] != 0 { continue; }
+                                self.reconnect_cooldown[c] = RECONNECT_RESP_INTERVAL;
+                                // No claimed slot, old progress or cached World. The same
+                                // reliable packet is both the snapshot and the frame barrier.
+                                let idx = self.client_indices[c];
+                                let reply = Packet::ReturnState {
+                                    request_id, seq: self.next_seq, your_index: idx, world_bytes: snapshot(),
+                                };
+                                if self.transport.send_to(&reply.encode(), &from).is_err() { continue; }
+                                self.client_addr[c] = Some(from);
+                                self.rejoin_pending[c] = false;
+                                self.unmark_dropped(idx);
+                                self.client_peers[c] = Some(from);
+                                let _ = self.transport.send_to(&self.pause_packet().encode(), &from);
+                            }
                             Packet::ReconnectReq { identity, last_known_seq } => {
                                 let Some(c) = self.sender_slot(from, identity).filter(|&c| self.is_active(c)) else {
                                     continue;
@@ -1535,7 +1668,7 @@ impl<T: Transport> HostLockstep<T> {
                                     if last_known_seq <= self.next_seq
                                         && self.snapshot.as_ref().is_none_or(|(_, seq)| *seq < self.next_seq)
                                     {
-                                        if let Some(snapshot) = recovery_snapshot.as_mut() {
+                                        if let Some((_, snapshot)) = recovery_snapshot.as_mut() {
                                             self.set_snapshot(snapshot(), self.next_seq);
                                         }
                                     }
@@ -1556,16 +1689,7 @@ impl<T: Transport> HostLockstep<T> {
                                     }
                                 }
                                 // Recovery still needs pause status while waiting for a baseline.
-                                let pv = self.pause_view();
-                                let ps = Packet::PauseState {
-                                    paused: pv.paused,
-                                    by: pv.by,
-                                    resume_in: pv.resume_in,
-                                    present: pv.present,
-                                    total: pv.total,
-                                    remaining: pv.remaining,
-                                };
-                                let _ = self.transport.send_to(&ps.encode(), &from);
+                                let _ = self.transport.send_to(&self.pause_packet().encode(), &from);
                             }
                             Packet::Takeover { seq, participants } => {
                                 // Only the successor authorized by trusted session state can
@@ -1612,7 +1736,7 @@ impl<T: Transport> HostLockstep<T> {
     /// 应到客户端≥1 且**全部已掉线**（主动离开 / 空闲超时 / 被取代）。
     /// 供上层判定“被遗弃的 host”（此时它可能已与全体 P2P 隔离、且收不到新 host 的 `Takeover`）。
     pub fn all_clients_dropped(&self) -> bool {
-        !self.client_indices.is_empty() && (0..self.client_indices.len()).all(|c| self.dropped[c])
+        !self.client_indices.is_empty() && self.presence.iter().all(|p| *p != Presence::Online)
     }
 
     /// “被遗弃 host”连续 tick 数（详见 `all_clients_dropped`）。
@@ -1644,7 +1768,7 @@ impl<T: Transport> HostLockstep<T> {
                 && self.client_indices[c] as usize == c + 1
                 && self.client_identities[c] == Some(id)
                 && matches!(self.client_peers[c], Some(Peer::Steam { id: actual, .. }) if actual == id)
-                && !self.shop_inactive(c) && self.clients_ready[c] && self.client_inputs[c].has_pending()
+                && !self.shop_inactive(c) && self.clients_ready[c].active() && self.client_inputs[c].has_pending()
         })
     }
 
@@ -1792,8 +1916,12 @@ const STATE_HASH_BUF: usize = 32;
 const PENDING_MAX: usize = 512;
 
 /// Latest-value inboxes are bounded independently; no catch-all packet history.
+type SnapshotSource<'a> = (u64, &'a mut dyn FnMut() -> Vec<u8>);
+
 #[derive(Default)]
 struct ClientInbox {
+    returning: Option<(u64, u64, u64)>, // identity, match, per-attempt request
+    return_reply: Option<(u64, u64, Vec<u8>)>, // next seq, arrival barrier, payload
     // (match, applied frame, World hash, arrival). Separate from unscoped hashes.
     match_hashes: VecDeque<(u64, u64, u64, u64)>,
     // Observation only. The former owner can already be asking us to
@@ -1802,6 +1930,9 @@ struct ClientInbox {
     cfg: BTreeMap<u32, (Vec<(u8, Vec<u8>)>, Vec<u8>)>,
     start: bool,
     roster: Option<(Vec<(u8, bool)>, u16)>,
+    // Keep the newest roster, plus one edge if an earlier snapshot cancelled
+    // a full-room countdown before the GUI consumed it.
+    roster_interrupted: bool,
     broadcast_snapshot: Option<ReceivedSnapshot>,
     targeted_snapshot: Option<ReceivedSnapshot>,
     // (baseline, arrival barrier). Frames preceding the barrier are invalid on recovery.
@@ -1989,6 +2120,22 @@ impl<T: Transport> ClientLockstep<T> {
     }
 
     fn dispatch_packet(&mut self, from: Peer, packet: Packet) -> io::Result<bool> {
+        if let Packet::ReturnState { request_id, seq, your_index, world_bytes } = packet {
+            // receive_one already checked the installed host. A late response
+            // cannot install a second baseline, even at exactly the same seq.
+            if self.inbox.returning.is_some_and(|(_, _, id)| id == request_id)
+                && self.my_index == your_index && self.inbox.return_reply.is_none()
+            {
+                self.inbox.return_reply = Some((seq, self.arrival, world_bytes));
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // This fresh client has no playable state before its private barrier.
+        // Do not mix earlier frames or a previous Snapshot/Resync into it.
+        if self.inbox.returning.is_some() && self.inbox.return_reply.is_none() {
+            return Ok(false);
+        }
         match packet {
             Packet::Frame { seq, entries } => {
                 let floor = self.inbox.selected_snapshot.unwrap_or(self.expect_seq);
@@ -2041,7 +2188,13 @@ impl<T: Transport> ClientLockstep<T> {
                 }
             }
             Packet::StartConfig { .. } => self.inbox.start = true,
-            Packet::RosterReady { entries, manual_ms } => self.inbox.roster = Some((entries, manual_ms)),
+            Packet::RosterReady { entries, manual_ms } => {
+                if let Some((prev, _)) = self.inbox.roster.replace((entries, manual_ms)) {
+                    self.inbox.roster_interrupted |= prev.iter().any(|(_, ready)| !ready);
+                } else {
+                    self.inbox.roster_interrupted = false;
+                }
+            }
             Packet::Leave { identity } => {
                 // This tag means the current host itself is leaving. Other
                 // players' departure is represented by Participants, not a
@@ -2070,7 +2223,7 @@ impl<T: Transport> ClientLockstep<T> {
             Packet::PauseState { paused, by, resume_in, present, total, remaining } => {
                 self.pause = PauseView { paused, by, resume_in, present, total, remaining };
             }
-            Packet::ReconnectReq { identity, .. }
+            Packet::ReconnectReq { identity, .. } | Packet::ReturnRequest { identity, .. }
                 if matches!(from, Peer::Steam { id, .. } if id == identity && id != 0) =>
             {
                 // receive_one already checked the installed host. Do not
@@ -2244,6 +2397,12 @@ impl<T: Transport> ClientLockstep<T> {
         Ok((std::mem::take(&mut self.inbox.start), self.inbox.roster.take()))
     }
 
+    /// Read alongside a returned roster. A newer all-ready snapshot starts a
+    /// fresh local countdown if it superseded a cancellation in the same batch.
+    pub fn take_roster_interruption(&mut self) -> bool {
+        std::mem::take(&mut self.inbox.roster_interrupted)
+    }
+
     /// 向 host 上报本玩家最终配置（`PlayerCfg`，载荷为 `PlayerConfig::encode()` 字节）。
     pub fn send_cfg(&mut self, bytes: &[u8]) -> io::Result<()> {
         let pkt = Packet::PlayerCfg { index: self.my_index, round: self.config_round, bytes: bytes.to_vec() };
@@ -2297,6 +2456,39 @@ impl<T: Transport> ClientLockstep<T> {
         let pkt = Packet::ReconnectReq { identity, last_known_seq: self.expect_seq };
         self.transport.send_to(&pkt.encode(), &self.host)?;
         Ok(())
+    }
+
+    /// For a new seat on a fresh connection, never a live migration.
+    pub fn begin_return(&mut self, slot: u8, identity: u64, match_id: u64, request_id: u64) -> io::Result<()> {
+        if request_id == 0 || match_id == 0 || identity == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.set_my_index(slot);
+        self.set_start_seq(0);
+        self.inbox = ClientInbox::default();
+        self.inbox.returning = Some((identity, match_id, request_id));
+        self.repeat_return()
+    }
+
+    pub fn repeat_return(&mut self) -> io::Result<()> {
+        let (identity, match_id, request_id) = self.inbox.returning.ok_or(io::ErrorKind::InvalidInput)?;
+        let pkt = Packet::ReturnRequest { identity, match_id, request_id };
+        self.transport.send_to(&pkt.encode(), &self.host)?;
+        Ok(())
+    }
+
+    pub fn recv_return_with<R>(&mut self, rcv: &mut [u8], decode: impl FnOnce(&[u8], u64) -> Option<R>) -> io::Result<Option<R>> {
+        if self.inbox.returning.is_none() { return Ok(None); }
+        self.pump_inbox(rcv)?;
+        let Some((seq, barrier, bytes)) = self.inbox.return_reply.take() else { return Ok(None); };
+        let Some(state) = decode(&bytes, seq) else {
+            self.pending.clear();
+            self.inbox.match_hashes.clear();
+            return Ok(None);
+        };
+        self.inbox.returning = None;
+        self.commit_resync(seq, barrier);
+        Ok(Some(state))
     }
 
     /// C1/R5b：归队握手的一步（重连/归队共用）。按 `interval` 节流重发 `ReconnectReq{identity}`；
@@ -2892,7 +3084,7 @@ mod tests {
         let mut rcv = [0u8; 4096];
         ct.send_to(&Packet::Leave { identity: 200 }.encode(), &Peer::Steam { id: 300, conn: None }).unwrap();
         host.poll(&mut rcv);
-        assert!(!host.dropped[1], "SteamID 100 must not mark SteamID 200 as departed");
+        assert_eq!(host.presence[1], Presence::Online, "SteamID 100 must not mark SteamID 200 as departed");
     }
 
     /// 丢帧自愈：host 首次广播 seq=1 时被丢，client 应收齐逐帧推进（请求补发）。

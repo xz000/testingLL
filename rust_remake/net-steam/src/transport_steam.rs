@@ -155,9 +155,14 @@ impl SteamTransport {
         })
     }
 
-    /// E2：好友「加入游戏」请求队列（共享 `Arc`，供 `SteamSession::init/adopt` 注册回调与取用）。
+    /// 共享给两种加入回调。它们只保留最新一次有效点击。
     pub fn join_requests(&self) -> Arc<Mutex<VecDeque<JoinRequest>>> {
         self.join_requests.clone()
+    }
+
+    /// 对局期间会话壳已移交传输，仍须在本次 run_callbacks 后消费请求。
+    pub fn take_join_request(&self) -> Option<JoinRequest> {
+        self.join_requests.lock().unwrap().pop_front()
     }
 
     /// E2：`LobbyDataUpdate` 记录队列（同上）。

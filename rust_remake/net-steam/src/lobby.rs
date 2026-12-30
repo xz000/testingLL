@@ -71,8 +71,20 @@ pub fn format_connect_string(lobby_id: u64) -> String {
 
 /// 从 `connect` 串解析出大厅 id；格式不符或 id 非法时返回 `None`（调用方据此忽略该请求）。
 pub fn parse_connect_string(s: &str) -> Option<u64> {
-    let rest = s.trim().strip_prefix(CONNECT_PREFIX.trim_end())?;
-    rest.trim().parse::<u64>().ok()
+    let mut words = s.split_ascii_whitespace();
+    if words.next()? != CONNECT_PREFIX.trim_end() {
+        return None;
+    }
+    let id = parse_connect_lobby_id(words.next()?)?;
+    words.next().is_none().then_some(id)
+}
+
+/// Steam 冷启动参数与运行中的 Rich Presence 请求共用房号格式。
+pub fn parse_connect_lobby_id(raw: &str) -> Option<u64> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&id| id != 0)
 }
 
 #[cfg(test)]
@@ -121,5 +133,15 @@ mod tests {
         // 前缀对了但 id 不是数字 → 忽略。
         assert_eq!(parse_connect_string("+connect_lobby abc"), None);
         assert_eq!(parse_connect_string("+connect_lobby 12x"), None);
+    }
+
+    #[test]
+    fn invite_requires_one_nonzero_decimal_lobby() {
+        for bad in [
+            "+connect_lobby42", "+connect_lobby +42", "+connect_lobby 0",
+            "+connect_lobby 42 43", "+connect_lobby 18446744073709551616",
+        ] {
+            assert_eq!(parse_connect_string(bad), None, "{bad:?}");
+        }
     }
 }
