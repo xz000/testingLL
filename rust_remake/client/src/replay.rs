@@ -236,6 +236,19 @@ fn check_checkpoint(
     Ok(())
 }
 
+pub(crate) fn verify_segment_file(path: &Path) -> io::Result<String> {
+    #[cfg(feature = "unified-ffa")]
+    {
+        let mut input = BufReader::new(File::open(path)?);
+        crate::steam::timeline::gui::recording::verify_segment(&mut input, build_fingerprint()?)
+    }
+    #[cfg(not(feature = "unified-ffa"))]
+    {
+        let _ = path;
+        Err(invalid("segment verification requires unified-ffa"))
+    }
+}
+
 pub(crate) fn verify_file(path: &Path) -> io::Result<String> {
     let mut input = BufReader::new(File::open(path)?);
     let build = build_fingerprint()?;

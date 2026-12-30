@@ -5373,6 +5373,10 @@ impl Game {
         self.broadcast_steam_leave();
         #[cfg(feature = "steam")]
         self.steam_handoff_before_leaving_match();
+        #[cfg(feature = "unified-ffa")]
+        if let Some(run) = &mut self.unified {
+            run.end_segment(steam::timeline::gui::recording::SegmentEnd::Menu, &self.world, &self.meta);
+        }
         // 我离开本局：保留会话（可回主菜单重新加入）。
         self.reset_to_main_menu(true);
     }
@@ -14571,6 +14575,10 @@ impl winit::application::ApplicationHandler for GameApp {
                     self.game.broadcast_steam_leave();
                     #[cfg(feature = "steam")]
                     self.game.steam_handoff_before_leaving_match();
+                    #[cfg(feature = "unified-ffa")]
+                    if let Some(run) = &mut self.game.unified {
+                        run.end_segment(steam::timeline::gui::recording::SegmentEnd::Quit, &self.game.world, &self.game.meta);
+                    }
                     self.ctx.fields.continuing = false;
                 }
                 Ok(true) => {}
@@ -14801,10 +14809,18 @@ fn main() -> GameResult {
             println!("{summary}");
             return Ok(());
         }
-        if let Some(index) = args.iter().position(|arg| arg == "--verify-replay") {
+        if let Some(index) = args.iter().position(|arg| arg == "--verify-replay" || arg == "--verify-replay-segment") {
+            let flag = &args[index];
             let result = args.get(index + 1)
-                .ok_or_else(|| "--verify-replay requires a file path".to_string())
-                .and_then(|path| replay::verify_file(std::path::Path::new(path)).map_err(|e| e.to_string()));
+                .ok_or_else(|| format!("{flag} requires a file path"))
+                .and_then(|path| {
+                    let path = std::path::Path::new(path);
+                    if flag == "--verify-replay-segment" {
+                        replay::verify_segment_file(path)
+                    } else {
+                        replay::verify_file(path)
+                    }.map_err(|e| e.to_string())
+                });
             match result {
                 Ok(summary) => println!("{summary}"),
                 Err(error) => {

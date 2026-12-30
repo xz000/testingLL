@@ -16,6 +16,36 @@ const RETURN: u8 = 1;
 const STEP: u8 = 2;
 const HANDOFF: u8 = 3;
 const END: u8 = 4;
+const LEFT: u8 = 5;
+const QUIT: u8 = 6;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SegmentEnd {
+    Menu,
+    Quit,
+}
+
+impl SegmentEnd {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Menu => LEFT,
+            Self::Quit => QUIT,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Quit => "quit",
+        }
+    }
+
+    fn digest(self, position: u64, mut state: Vec<u8>) -> u64 {
+        state.push(self.tag());
+        state.extend(position.to_be_bytes());
+        state_hash_bytes(&state)
+    }
+}
 
 pub(super) struct Recording {
     out: BufWriter<File>,
@@ -135,6 +165,28 @@ impl Recording {
         Ok(())
     }
 
+    // Only an explicit local departure can seal a segment. A dropped writer,
+    // failed simulation or failed write must remain distinguishable from it.
+    fn seal(mut self, reason: SegmentEnd, clock: &FrameClock, world: &World, meta: &MatchState) -> io::Result<()> {
+        if self.next_seq != clock.next_seq || self.phase != clock.input_phase(meta)
+            || self.phase == InputPhase::Finished
+        {
+            return Err(invalid("recording does not match departure state"));
+        }
+        let state = clock.capture(world, meta).encode(&self.opening);
+        let digest = reason.digest(self.position, state);
+        self.out.write_all(&[reason.tag()])?;
+        self.out.write_all(&self.position.to_be_bytes())?;
+        self.out.write_all(&digest.to_be_bytes())?;
+        self.out.flush()?;
+        logging::log(&format!(
+            "[replay] segment end={} next={} position={}",
+            reason.name(), self.next_seq, self.position
+        ));
+        // Preserve the existing policy of publishing chat only on settlement.
+        Ok(())
+    }
+
     fn finish(mut self) -> io::Result<()> {
         self.out.write_all(&[END])?;
         self.out.write_all(&self.position.to_be_bytes())?;
@@ -156,6 +208,13 @@ impl Recording {
 }
 
 impl Running {
+    pub(crate) fn end_segment(&mut self, reason: SegmentEnd, world: &World, meta: &MatchState) {
+        let Some(r) = self.recording.take() else { return };
+        if let Err(e) = r.seal(reason, &self.clock, world, meta) {
+            logging::log(&format!("[replay] partial: {e}"));
+        }
+    }
+
     pub(super) fn begin_recording(
         &mut self,
         world: &World,
@@ -250,6 +309,19 @@ fn anchor(input: &mut impl Read, opening: &[u8], initial: &Timeline) -> io::Resu
 }
 
 pub(crate) fn verify(input: &mut impl Read, build: u64) -> io::Result<String> {
+    replay(input, build, Expected::Settlement)
+}
+
+pub(crate) fn verify_segment(input: &mut impl Read, build: u64) -> io::Result<String> {
+    replay(input, build, Expected::Segment)
+}
+
+enum Expected {
+    Settlement,
+    Segment,
+}
+
+fn replay(input: &mut impl Read, build: u64, expected: Expected) -> io::Result<String> {
     if &read_array::<8>(input)? != UNIFIED_MAGIC || read_number(input)? != build {
         return Err(invalid("unified replay requires the recording build"));
     }
@@ -271,18 +343,48 @@ pub(crate) fn verify(input: &mut impl Read, build: u64) -> io::Result<String> {
     let mut frames = u64::from(start == OPEN);
     let mut handoffs = 0u64;
     let mut position = 0u64;
+    let mut checked_seq = first_seq;
+    let origin = if start == OPEN { "opening" } else { "rejoin" };
     loop {
-        let tag = read_array::<1>(input)?[0];
+        // A checkpoint may trail the last decoded frame. Never credit a
+        // partially read step or handoff, even if the simulation advanced.
+        let last = state.next_seq - 1;
+        let describe = |e: io::Error| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                invalid(format!(
+                    "incomplete replay: position={position} last_record_seq={last} checked_seq={checked_seq}"
+                ))
+            } else {
+                e
+            }
+        };
+        let tag = read_array::<1>(input).map_err(describe)?[0];
         if state.phase() == Phase::Finished {
-            if tag != END || read_number(input)? != position || input.read(&mut [0])? != 0 {
+            if tag != END || read_number(input).map_err(describe)? != position || input.read(&mut [0])? != 0 {
                 return Err(invalid("invalid replay end record"));
             }
-            return Ok(format!("PASS unified start={} first_seq={first_seq} frames={frames} handoffs={handoffs} last_seq={} rounds={}",
-                if start == OPEN { "opening" } else { "rejoin" }, state.next_seq - 1, state.meta.round));
+            if matches!(expected, Expected::Segment) {
+                return Err(invalid("settled replay: use --verify-replay"));
+            }
+            return Ok(format!("PASS unified start={origin} first_seq={first_seq} frames={frames} handoffs={handoffs} last_seq={last} rounds={}", state.meta.round));
         }
         match tag {
+            LEFT | QUIT => {
+                let reason = if tag == LEFT { SegmentEnd::Menu } else { SegmentEnd::Quit };
+                if read_number(input).map_err(describe)? != position
+                    || read_number(input).map_err(describe)? != reason.digest(position, state.recovery_bytes(&opening))
+                    || input.read(&mut [0])? != 0
+                {
+                    return Err(invalid("invalid replay segment end record"));
+                }
+                let summary = format!("segment start={origin} first_seq={first_seq} frames={frames} handoffs={handoffs} last_seq={last} end={} settled=false", reason.name());
+                return match expected {
+                    Expected::Settlement => Err(invalid(format!("incomplete match: {summary}, use --verify-replay-segment"))),
+                    Expected::Segment => Ok(format!("PASS {summary}")),
+                };
+            }
             STEP => {
-                let bytes = read_blob(input)?;
+                let bytes = read_blob(input).map_err(describe)?;
                 let packet =
                     net::Packet::decode(&bytes).ok_or_else(|| invalid("invalid packet"))?;
                 if packet.encode() != bytes {
@@ -296,13 +398,15 @@ pub(crate) fn verify(input: &mut impl Read, build: u64) -> io::Result<String> {
                     .apply_frame(seq, &entries)
                     .map_err(|e| invalid(format!("frame {seq}: {e:?}")))?;
                 if checkpoint_due(seq, before != state.input_phase()) {
-                    check(input, &state, &opening)?;
+                    check(input, &state, &opening).map_err(describe)?;
+                    checked_seq = seq;
                 }
                 frames += 1;
             }
             HANDOFF => {
-                state = anchor(input, &opening, &first()?)?;
-                check(input, &state, &opening)?;
+                state = anchor(input, &opening, &first()?).map_err(describe)?;
+                check(input, &state, &opening).map_err(describe)?;
+                checked_seq = state.next_seq - 1;
                 handoffs += 1;
             }
             _ => return Err(invalid("expected frame or handoff before settlement")),

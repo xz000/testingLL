@@ -165,6 +165,7 @@ fn client_replay_recomputes_purchases_two_battles_and_rejects_corruption() {
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(path).unwrap();
     let summary = verify(&mut bytes.as_slice(), 42).unwrap();
+    assert!(verify_segment(&mut bytes.as_slice(), 42).is_err());
     assert!(summary.contains(&format!(
         "start=opening first_seq=0 frames={} handoffs=0",
         r.clock.next_seq
@@ -242,6 +243,96 @@ fn replay_handoff_keeps_playback_order_even_when_round_and_seq_go_back() {
     assert!(verify_chat_file(&path).unwrap().contains("2 message"));
     fs::remove_file(path.with_extension("cbchat")).unwrap();
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_footer_reports_the_last_complete_frame_and_checked_state() {
+    let (mut r, mut w, mut m) = start();
+    let path = open(&mut r, &w, &m, false, false);
+    for _ in 0..61 {
+        step(&mut r, &mut w, &mut m);
+    }
+    drop(r); // No explicit leave. Even an exact record boundary is not a valid end.
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    for (len, last) in [(bytes.len(), 61), (bytes.len() - 1, 60)] {
+        let err = verify(&mut &bytes[..len], 42).unwrap_err().to_string();
+        assert!(err.contains(&format!("last_record_seq={last} checked_seq=60")), "{err}");
+        assert!(verify_segment(&mut &bytes[..len], 42).is_err());
+    }
+}
+
+#[test]
+fn menu_segment_checks_last_state_does_not_publish_chat_or_claim_settlement() {
+    let (mut run, mut world, mut meta) = start();
+    let path = open(&mut run, &world, &meta, false, true);
+    for _ in 0..13 {
+        step(&mut run, &mut world, &mut meta);
+    }
+    let (frame, chat) = run.recorded_chat().unwrap();
+    chat.push(RecordedMessage {
+        round: 1, phase: 0, slot: 1, frame, phase_ms: 199, text: "not published".into(),
+    });
+    run.end_segment(SegmentEnd::Menu, &world, &meta);
+    let bytes = fs::read(&path).unwrap();
+    run.end_segment(SegmentEnd::Quit, &world, &meta);
+    assert!(run.recording.is_none());
+    assert!(!path.with_extension("cbchat").exists());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(path).unwrap();
+    assert!(verify(&mut bytes.as_slice(), 42).unwrap_err().to_string().contains("incomplete match"));
+    assert!(verify_segment(&mut bytes.as_slice(), 42).unwrap()
+        .contains("frames=14 handoffs=0 last_seq=13 end=menu settled=false"));
+    assert!(verify_segment(&mut bytes.as_slice(), 43).is_err());
+    for n in 0..bytes.len() {
+        assert!(verify_segment(&mut &bytes[..n], 42).is_err(), "accepted prefix of {n} bytes");
+    }
+    for offset in [17, 9, 1] {
+        let mut corrupt = bytes.clone();
+        corrupt[bytes.len() - offset] ^= if offset == 17 { LEFT ^ QUIT } else { 1 };
+        assert!(verify_segment(&mut corrupt.as_slice(), 42).is_err());
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(verify_segment(&mut trailing.as_slice(), 42).is_err());
+}
+
+#[test]
+fn window_close_checks_actual_post_handoff_state_and_playback_position() {
+    let (mut run, mut world, mut meta) = start();
+    let path = open(&mut run, &world, &meta, false, false);
+    step(&mut run, &mut world, &mut meta);
+    let earlier = Timeline::restore(&run.clock.capture(&world, &meta)).unwrap();
+    for _ in 0..64 {
+        step(&mut run, &mut world, &mut meta);
+    }
+    run.record_handoff(&earlier);
+    run.clock = earlier.clock();
+    run.end_segment(SegmentEnd::Quit, &earlier.world, &earlier.meta);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(verify(&mut bytes.as_slice(), 42).is_err());
+    assert!(verify_segment(&mut bytes.as_slice(), 42).unwrap()
+        .contains("frames=66 handoffs=1 last_seq=1 end=quit settled=false"));
+}
+
+#[test]
+fn segment_at_opening_or_rejoin_needs_no_extra_local_step() {
+    let (mut run, mut world, mut meta) = start();
+    for returning in [false, true] {
+        let path = open(&mut run, &world, &meta, returning, false);
+        run.end_segment(SegmentEnd::Quit, &world, &meta);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let summary = verify_segment(&mut bytes.as_slice(), 42).unwrap();
+        assert!(summary.contains(if returning {
+            "start=rejoin first_seq=1 frames=0"
+        } else {
+            "start=opening first_seq=0 frames=1"
+        }));
+        assert!(verify(&mut bytes.as_slice(), 42).is_err());
+        step(&mut run, &mut world, &mut meta);
+    }
 }
 
 #[test]
