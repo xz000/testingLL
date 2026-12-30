@@ -1,32 +1,33 @@
-//! One local comparison point per build family and account. Even a valid
+//! A match ticket per build family and account. No World or profile. Even a valid
 //! file cannot install a World. Only Away::poll can accept the owner's reply.
 use super::*;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAGIC: &[u8] = b"CBRJ1";
-const LIMIT: usize = 512 * 1024;
+const MAGIC: &[u8] = b"CBRJ2";
+const LIMIT: usize = 72 * 1024;
 const INTERVAL: Duration = Duration::from_secs(10);
 
-fn path(me: u64) -> PathBuf {
+pub(super) fn path(me: u64) -> PathBuf {
     crate::local_settings::default_path()
         .with_file_name(format!("unified-rejoin-{}-{me}.bin", crate::appid::APP_ID))
 }
 
-pub(super) fn store(path: &Path, history: &RejoinSession, snapshot: &[u8]) -> io::Result<()> {
+pub(super) fn store(path: &Path, history: &RejoinSession, opening: &[u8]) -> io::Result<()> {
     let name = history.room_name.as_bytes();
     let len = u16::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut bytes = Vec::with_capacity(47 + name.len() + snapshot.len());
+    let mut bytes = Vec::with_capacity(51 + name.len() + opening.len());
     bytes.extend(MAGIC);
     bytes.extend(crate::appid::APP_ID.to_be_bytes());
     bytes.extend(history.protocol_version.to_be_bytes());
     bytes.extend(history.my_steam_id.to_be_bytes());
     bytes.extend(history.host_id.to_be_bytes());
     bytes.extend(history.saved_at_unix.to_be_bytes());
+    bytes.extend(history.round.to_be_bytes()); // Menu label only.
     bytes.extend(len.to_be_bytes());
     bytes.extend(name);
-    bytes.extend(snapshot);
+    bytes.extend(opening);
     bytes.extend(state_hash_bytes(&bytes).to_be_bytes());
     if bytes.len() > LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
@@ -50,12 +51,12 @@ fn decode(bytes: &[u8], me: u64, now: u64, max_age: Option<u64>) -> Option<Away>
     }
     let host_id = u64::from_be_bytes(data.get(16..24)?.try_into().ok()?);
     let saved_at_unix = u64::from_be_bytes(data.get(24..32)?.try_into().ok()?);
-    let len = usize::from(u16::from_be_bytes(data.get(32..34)?.try_into().ok()?));
-    let room_name = std::str::from_utf8(data.get(34..34 + len)?)
-        .ok()?
-        .to_owned();
-    let (record, opening, state) = recovery::from_checkpoint(me, data.get(34 + len..)?)?;
-    if !record.players.contains(&host_id) {
+    let round = u32::from_be_bytes(data.get(32..36)?.try_into().ok()?);
+    let len = usize::from(u16::from_be_bytes(data.get(36..38)?.try_into().ok()?));
+    let room_name = std::str::from_utf8(data.get(38..38 + len)?).ok()?.to_owned();
+    let opening = data.get(38 + len..)?.to_vec();
+    let record = Opening::decode(&opening)?;
+    if !record.players.contains(&host_id) || !record.players.contains(&me) {
         return None;
     }
     let history = RejoinSession {
@@ -66,7 +67,7 @@ fn decode(bytes: &[u8], me: u64, now: u64, max_age: Option<u64>) -> Option<Away>
         protocol_version: game_core::PROTOCOL_VERSION,
         saved_at_unix,
         ended: false,
-        round: state.meta.round,
+        round,
         host_id,
         room_name,
         in_match: true,
@@ -77,9 +78,9 @@ fn decode(bytes: &[u8], me: u64, now: u64, max_age: Option<u64>) -> Option<Away>
     Some(Away {
         history,
         opening,
-        state,
         last_request_elapsed: 0.0,
-        buf: vec![0; 256 * 1024],
+        yielded_from: None,
+        buf: Vec::new(),
     })
 }
 
@@ -97,6 +98,20 @@ pub(super) fn read(
         return Ok(None);
     }
     Ok(decode(&bytes, me, now, max_age))
+}
+
+// Reuse the last verified local ticket when leaving mid-handoff. A different
+// match in the same lobby can have identical participants and rules.
+pub(super) fn read_departing(
+    path: &Path,
+    me: u64,
+    lobby: u64,
+    opening: &[u8],
+    now: u64,
+    max_age: Option<u64>,
+) -> io::Result<Option<Away>> {
+    Ok(read(path, me, now, max_age)?
+        .filter(|ticket| ticket.history.lobby_id == lobby && ticket.opening == opening))
 }
 
 pub(super) fn discard(me: u64) {
@@ -131,8 +146,8 @@ impl Game {
         ) {
             Ok(Some(ticket)) => {
                 logging::log(&format!(
-                    "[unified] checkpoint loaded me={me} lobby={} next={}",
-                    ticket.history.lobby_id, ticket.state.next_seq
+                    "[unified] checkpoint loaded me={me} lobby={} match={}",
+                    ticket.history.lobby_id, Opening::decode(&ticket.opening).map_or(0, |r| r.match_id)
                 ));
                 self.unified_away = Some(ticket);
                 self.refresh_rejoin_prompt();
@@ -169,11 +184,7 @@ impl Game {
         let Some(run) = self.unified.as_ref() else {
             return;
         };
-        let snapshot = run
-            .clock
-            .capture(&self.world, &self.meta)
-            .encode(&run.opening);
-        if let Err(e) = store(&path(history.my_steam_id), &history, &snapshot) {
+        if let Err(e) = store(&path(history.my_steam_id), &history, &run.opening) {
             logging::log(&format!("[unified] checkpoint write failed: {e}"));
         }
     }

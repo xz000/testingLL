@@ -29,6 +29,39 @@ enum Progress<T: Transport> {
 }
 
 impl Migration {
+    fn finish_if_interrupted<T: Transport>(
+        &self,
+        c: &ClientLockstep<T>,
+        run: &mut Running,
+        view: &LobbyView<'_>,
+    ) -> bool {
+        if !self.follow.as_ref().is_some_and(|f| f.snapshot_source_unconfirmed(c, view)) {
+            return false;
+        }
+        // The peer's pending frames belong to a baseline we never installed.
+        // Only the pre-handoff segment is playable; don't start a new election.
+        logging::log(&format!(
+            "[unified] snapshot source unconfirmed peer={:?} owner={} next={} returning to menu",
+            c.host_peer(), view.owner, run.clock.next_seq
+        ));
+        run.end_segment(recording::SegmentEnd::Menu, &self.state.world, &self.state.meta);
+        true
+    }
+
+    fn finish_if_expired(&self, now: f64, run: &mut Running, world: &World, meta: &MatchState) -> bool {
+        if now - self.since < crate::STEAM_REJOIN_TIMEOUT_SECS {
+            return false;
+        }
+        // Only this client's wait ended. Seal the last installed state, never
+        // an unconfirmed takeover or the result of an unfinished election.
+        logging::log(&format!(
+            "[unified] migration timeout previous={} next={} returning to menu",
+            self.previous, run.clock.next_seq
+        ));
+        run.end_segment(recording::SegmentEnd::Menu, world, meta);
+        true
+    }
+
     fn start(since: f64, previous: u64, departed: Option<u64>, state: Timeline) -> Self {
         Self {
             since,
@@ -72,6 +105,13 @@ impl Migration {
             _ => None,
         };
         let returned = self.recent_return.take();
+        if self.follow.as_ref().is_some_and(|f| f.can_reselect(&view)) {
+            self.follow = None;
+            logging::log(&format!(
+                "[unified] owner changed before takeover owner={} expect={} pending={}",
+                view.owner, c.expect_seq(), c.pending_len()
+            ));
+        }
         if let Some(follow) = &mut self.follow {
             let observation = loss::Election { view, leave: self.departed, returned, rejoining };
             return Ok(
@@ -210,6 +250,8 @@ impl Game {
         ));
         run.migration = Some(Migration::start(now, previous, departed, state));
         self.steam_migrating = true;
+        // The hidden pause dialog must not consume input or confirm a stale request.
+        self.pause_confirm = false;
         self.pause_pending = None;
         self.clear_match_transient_input();
         self.tick_unified_migration(now);
@@ -228,8 +270,11 @@ impl Game {
             self.fail_unified("房主交接状态丢失");
             return;
         };
-        if now - pending.since >= crate::STEAM_REJOIN_TIMEOUT_SECS {
-            self.fail_unified("等待新房主接管超时");
+        if pending.finish_if_expired(now, run, &self.world, &self.meta) {
+            // Keep steam_migrating set until reset reads the last validated
+            // checkpoint. The normal rejoin path still checks the live match.
+            self.reset_to_main_menu(true);
+            self.menu_hint = crate::i18n::t("对局连接超时，已返回主菜单").to_owned();
             return;
         }
         let owner = lobby_owner(c.transport_ref(), lobby);
@@ -250,6 +295,13 @@ impl Game {
             owner,
             members: &members,
         };
+        if pending.finish_if_interrupted(c, run, &view) {
+            // Keep steam_migrating set. reset reads only the last verified
+            // opening ticket, not a checkpoint made with the uncommitted peer.
+            self.reset_to_main_menu(true);
+            self.menu_hint = crate::i18n::t("房主交接中断，若对局仍在可重新归队").to_owned();
+            return;
+        }
         let slot = self.steam_my_index;
         let outcome = pending.poll(&mut self.steam_cli_ls, run, view, self.net_diag);
         let next = |state: &Timeline| {

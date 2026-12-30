@@ -265,9 +265,14 @@ impl Game {
 
     fn fail_unified(&mut self, reason: &str) {
         logging::log(&format!("[unified] ended: {reason}"));
-        self.unified_away = None;
-        self.reset_to_main_menu(false);
-        self.menu_hint = reason.to_owned();
+        if self.steam_in_lobby {
+            // No opening was installed. Keep any return ticket from an earlier game.
+            self.steam_leave_room();
+        } else {
+            self.unified_away = None;
+            self.reset_to_main_menu(false);
+        }
+        self.menu_hint = crate::i18n::t(reason).to_owned();
     }
 
     pub(crate) fn poll_unified_opening(&mut self, ctx: &Context, buf: &mut [u8]) -> GameResult {

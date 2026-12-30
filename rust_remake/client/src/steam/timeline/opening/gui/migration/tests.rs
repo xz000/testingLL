@@ -507,6 +507,110 @@ fn former_host_return_between_election_and_snapshot_is_not_a_second_owner_change
 }
 
 #[test]
+fn unready_lobby_owner_can_yield_without_costing_the_survivor_its_last_six_frames() {
+    for members in [&[200, 300][..], &[200][..]] {
+        let (mut a, [b, _], [_, bs, _]) = setup_nodes();
+        let (mut run, mut migration) = start(bs, false);
+        let original = migration.state.meta.profiles[0].gold;
+        let mut b = Some(b);
+        send(Some(&mut a), None, boots()).unwrap();
+        for seq in 1..=6 {
+            assert_eq!(a.try_emit().unwrap().0, seq);
+        }
+        a.broadcast_leave(100);
+        // Steam gave C the lobby while C was still waiting for A's snapshot.
+        // No Takeover, no game authority, even if several polling ticks pass.
+        for _ in 0..3 {
+            assert!(matches!(
+                migration.poll(&mut b, &mut run, view(300, &[200, 300]), false),
+                Ok(Progress::Waiting)
+            ));
+            assert_eq!(b.as_ref().unwrap().host_peer(), Peer::Steam { id: 100, conn: None });
+            assert_eq!(b.as_ref().unwrap().pending_len(), 6);
+            assert_eq!(migration.state.next_seq, 1);
+        }
+        let Progress::Promoted(h) =
+            migration.poll(&mut b, &mut run, view(200, members), false).unwrap()
+        else { panic!("B should be able to take over after C yields or leaves") };
+        assert_eq!(h.next_seq(), 7);
+        assert_eq!(migration.state.next_seq, 7);
+        assert!(migration.state.meta.profiles[0].gold < original);
+        assert_eq!(h.participant_ids(200), [100, 200, 300]);
+    }
+}
+
+#[test]
+fn owner_change_after_valid_takeover_does_not_reopen_the_old_election() {
+    let (mut a, [b, c], [_, bs, cs]) = setup_nodes();
+    let (mut br, mut bm) = start(bs, false);
+    let (mut cr, mut cm) = start(cs, false);
+    let mut b = Some(b);
+    a.broadcast_leave(100);
+    let owner_c = || view(300, &[200, 300]);
+    let Progress::Promoted(_host) = cm.poll(&mut Some(c), &mut cr, owner_c(), false).unwrap()
+    else { panic!() };
+    for _ in 0..2 {
+        assert!(matches!(bm.poll(&mut b, &mut br, owner_c(), false), Ok(Progress::Waiting)));
+    }
+    assert_eq!(b.as_ref().unwrap().host_peer(), Peer::Steam { id: 300, conn: None });
+    let stable = bm.state.save();
+    assert!(matches!(
+        bm.poll(&mut b, &mut br, view(200, &[200]), false),
+        Err(FrameError::InvalidRecovery)
+    ));
+    assert!(stable == bm.state.save());
+}
+
+#[test]
+fn losing_the_snapshot_source_seals_only_the_last_installed_progress() {
+    for queued in [false, true] {
+        let (mut a, [b, c], [_, bs, cs]) = setup_nodes();
+        let (mut br, mut bm) = start(bs, false);
+        let (mut cr, mut cm) = start(cs, false);
+        let mut b = Some(b);
+        let stable = bm.state.save();
+        let path = recording::tests::open(
+            &mut br, &bm.state.world, &bm.state.meta, false, false,
+        );
+        send(Some(&mut a), None, boots()).unwrap();
+        a.try_emit().unwrap();
+        a.broadcast_leave(100);
+        let room = || view(300, &[200, 300]);
+        let Progress::Promoted(mut h) = cm.poll(&mut Some(c), &mut cr, room(), false).unwrap()
+        else { panic!() };
+        let new_owner = || view(100, &[100, 200]);
+        assert!(matches!(bm.poll(&mut b, &mut br, room(), false), Ok(Progress::Waiting)));
+        // Before Takeover, normal election still applies.
+        assert!(!bm.finish_if_interrupted(b.as_ref().unwrap(), &mut br, &new_owner()));
+        assert!(matches!(bm.poll(&mut b, &mut br, room(), false), Ok(Progress::Waiting)));
+        let b = b.as_mut().unwrap();
+        assert_eq!(b.host_peer(), Peer::Steam { id: 300, conn: None });
+        if queued {
+            cr.serve(&mut h, &cm.state.world, &cm.state.meta);
+            b.pump_learning(&mut br.buf).unwrap();
+            assert_eq!(b.cached_snapshot().unwrap().1, 2);
+        }
+        for invalid in [
+            room(), view(300, &[100, 200, 300]), view(100, &[100]),
+            LobbyView { lobby: 901, ..new_owner() },
+        ] {
+            assert!(!bm.finish_if_interrupted(b, &mut br, &invalid));
+            assert!(br.recording.is_some());
+        }
+        let lost = if queued { view(100, &[100, 200, 300]) } else { new_owner() };
+        assert!(bm.finish_if_interrupted(b, &mut br, &lost));
+        assert!(br.recording.is_none());
+        assert!(bm.state.save() == stable);
+        assert_eq!(b.expect_seq(), 1);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(recording::verify_segment(&mut bytes.as_slice(), 42).unwrap()
+            .contains("last_seq=0 end=menu settled=false"));
+        assert!(recording::verify(&mut bytes.as_slice(), 42).is_err());
+    }
+}
+
+#[test]
 fn quick_return_never_authorizes_a_changed_lobby_owner_or_an_unconfirmed_leave() {
     for (leave, invalid) in [
         (false, view(300, &[100, 200, 300])),
@@ -550,6 +654,30 @@ fn migration_overlay_uses_elapsed_seconds_even_when_the_display_stalls() {
         assert_eq!(run.migration_elapsed(20.5), Some(0.5));
     }
     assert_eq!(run.migration_elapsed(26.0), Some(6.0));
+}
+
+#[test]
+fn silent_owner_timeout_seals_only_a_menu_segment_at_the_last_applied_frame() {
+    let (_host, [client, _], [_, bs, _]) = setup_nodes();
+    let (mut run, mut pending) = start(bs, false);
+    let path = recording::tests::open(
+        &mut run, &pending.state.world, &pending.state.meta, false, false,
+    );
+    let mut client = Some(client);
+    let progress = pending.poll(&mut client, &mut run, view(100, &[100, 200, 300]), false);
+    assert!(matches!(progress, Ok(Progress::Waiting)));
+    let deadline = pending.since + crate::STEAM_REJOIN_TIMEOUT_SECS;
+    let (world, meta) = (&pending.state.world, &pending.state.meta);
+    assert!(!pending.finish_if_expired(deadline - 0.01, &mut run, world, meta));
+    assert!(run.recording.is_some());
+    assert!(pending.finish_if_expired(deadline, &mut run, world, meta));
+    assert!(run.recording.is_none());
+    assert_eq!(client.unwrap().expect_seq(), 1);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(recording::verify_segment(&mut bytes.as_slice(), 42).unwrap()
+        .contains("last_seq=0 end=menu settled=false"));
+    assert!(recording::verify(&mut bytes.as_slice(), 42).is_err());
 }
 
 #[test]

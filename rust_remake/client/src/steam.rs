@@ -8,7 +8,7 @@
 //! - 掉线/重连/迁移/接管：`poll_steam_migration`（含「先探测重连、再选举迁移」）· `steam_do_takeover` · `clear_transient_input`
 //! - presence：`steam_transport` · `steam_current_room_info` · `steam_set/clear/refresh_presence`
 //! - 社交/状态/工具：`steam_ping_of` · `steam_refresh_network_info` · `steam_draw_avatar` · `steam_ensure_leaderboard` · `steam_record_match_result`
-//! - 好友/会话：`steam_refresh_friends` · `steam_mark_played_with`（近期一起玩过）· `steam_ensure_session` · `steam_poll_join_requests`
+//! - 好友/会话：`steam_refresh_friends` · `steam_mark_played_with`（近期一起玩过）· `steam_ensure_session` · `steam_enter_from_invite`
 //!
 //! **剩余仍在 `main.rs`**（多为 UI/大厅流程/渲染长方法，暂不迁移）：`steam_lobby_update` · `steam_lobby_act` ·
 //! `steam_lobby_create_update` · `steam_lobby_list_update` · `enter_steam_mode` · `steam_config_update` ·
@@ -177,7 +177,42 @@ fn departing_host_successor(host: u64, members: &[u64], participants: &[u64], on
 }
 
 #[cfg(feature = "steam")]
-const MATCH_ROSTER_KEY: &str = "cb_match_roster";
+use net_steam::session::MATCH_ROSTER_KEY;
+
+/// Steam retains the waiting-room lock across owner changes. This key only
+/// mirrors the switch for the next owner. It never grants access to a match.
+#[cfg(feature = "steam")]
+pub(crate) const WAITING_LOCK_KEY: &str = "cb_waiting_locked";
+
+#[cfg(feature = "steam")]
+#[derive(Default)]
+pub(crate) struct WaitingLock {
+    pub(crate) locked: bool,
+    changed_here: bool,
+}
+
+#[cfg(feature = "steam")]
+impl WaitingLock {
+    pub(crate) fn inherit(&mut self, value: Option<&str>) {
+        if !self.changed_here {
+            match value {
+                Some("1") => self.locked = true,
+                Some("0") => self.locked = false,
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, set_joinable: impl FnOnce(bool) -> bool) -> Option<&'static str> {
+        let requested = !self.locked;
+        if !set_joinable(!requested) {
+            return None;
+        }
+        self.locked = requested;
+        self.changed_here = true;
+        Some(if requested { "1" } else { "0" })
+    }
+}
 
 #[cfg(feature = "steam")]
 #[derive(Debug, PartialEq, Eq)]
@@ -202,6 +237,13 @@ impl LobbyMatchRoster {
         (players.len() >= 2 && players.contains(&host)).then_some(Self { host, players })
     }
 
+    // Only the original host can supply the opening. A waiting room promoted
+    // before this metadata arrived has no running match to migrate.
+    fn can_wait_for_opening(&self, me: u64, source: Option<u64>) -> bool {
+        source == Some(self.host) && self.host != me && self.players.first() == Some(&self.host)
+            && self.players.contains(&me)
+    }
+
     fn relay_target(&self, me: u64, owner: u64, members: &[u64]) -> Option<u64> {
         if me != owner || !members.contains(&me) || self.players.contains(&me) || members.contains(&self.host) {
             return None;
@@ -210,18 +252,62 @@ impl LobbyMatchRoster {
     }
 }
 
-/// Lobby discovery for non-playing members only. Lockstep authorization still
-/// uses the participants received from the match and the actual Steam owner.
+/// Apply the same rule to search, direct joins and LobbyEnter. The lobby
+/// metadata can reject an attempt but cannot authorize a slot or a takeover.
 #[cfg(feature = "steam")]
-pub(crate) fn publish_lobby_match_roster(t: &net_steam::SteamTransport, lobby: u64, players: &[u64]) {
-    let host = t.steam_id();
+pub(crate) fn allows_room_entry(
+    published: Option<&str>,
+    lobby: u64,
+    me: u64,
+    ticket: Option<&crate::rejoin::RejoinSession>,
+    now: u64,
+    max_age: Option<u64>,
+) -> bool {
+    let Some(raw) = published else { return true };
+    let Some(history) = ticket else { return false };
+    me != 0
+        && lobby != 0
+        && history.my_steam_id == me
+        && history.lobby_id == lobby
+        && history.is_candidate(now, max_age, net_steam::session::MATCH_VALUE)
+        && LobbyMatchRoster::parse(raw).is_some_and(|roster| {
+            roster.players.contains(&me) && roster.players == history.participants
+        })
+}
+
+/// L locks the waiting room. A Steam lock would also prevent the original
+/// players from rejoining. Do not lift it if the owner cannot publish the roster.
+/// The two Steam calls are not atomic, so clients still check on arrival.
+#[cfg(feature = "steam")]
+fn publish_return_access(
+    host: u64,
+    players: &[u64],
+    publish: impl FnOnce(&str) -> bool,
+    set_joinable: impl FnOnce(bool) -> bool,
+) -> Result<(), &'static str> {
     let value = std::iter::once(host).chain(players.iter().copied())
         .map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-    if LobbyMatchRoster::parse(&value).is_some() {
-        let lobby = net_steam::steamworks::LobbyId::from_raw(lobby);
-        if !t.matchmaking().set_lobby_data(lobby, MATCH_ROSTER_KEY, &value) {
-            eprintln!("[steam-lobby] failed to publish match roster");
-        }
+    if LobbyMatchRoster::parse(&value).is_none() || !publish(&value) {
+        return Err("failed to publish match roster");
+    }
+    // A successor may have inherited a locked lobby without having pressed L.
+    if !set_joinable(true) {
+        return Err("failed to enable rejoin");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "steam")]
+pub(crate) fn publish_lobby_match_roster(t: &net_steam::SteamTransport, lobby: u64, players: &[u64]) {
+    let mm = t.matchmaking();
+    let id = net_steam::steamworks::LobbyId::from_raw(lobby);
+    match publish_return_access(
+        t.steam_id(), players,
+        |value| mm.set_lobby_data(id, MATCH_ROSTER_KEY, value),
+        |allow| mm.set_lobby_joinable(id, allow),
+    ) {
+        Ok(()) => eprintln!("[steam-lobby] roster published, rejoin enabled lobby={lobby}"),
+        Err(reason) => eprintln!("[steam-lobby] {reason} lobby={lobby}"),
     }
 }
 
@@ -722,19 +808,26 @@ impl Game {
     }
 
     #[cfg(feature = "steam")]
-    pub(crate) fn steam_check_nonparticipant_handoff(&mut self, now: std::time::Duration) -> bool {
-        let (Some(lid), Some(cli)) = (self.steam_lobby_id, self.steam_cli_ls.as_ref()) else {
-            return false;
-        };
-        let t = cli.transport_ref();
+    pub(crate) fn steam_waiting_room_error(&mut self, now: std::time::Duration) -> Option<&'static str> {
+        let lid = self.steam_lobby_id?;
+        let t = self.steam_cli_ls.as_ref().map(|c| c.transport_ref())
+            .or_else(|| self.steam_host_ls.as_ref().map(|h| h.transport_ref()))?;
         let mm = t.matchmaking();
         let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
-        let Some(roster) = mm.lobby_data(lobby, MATCH_ROSTER_KEY).and_then(|value| LobbyMatchRoster::parse(&value)) else {
-            return false;
-        };
+        let raw = mm.lobby_data(lobby, MATCH_ROSTER_KEY)?;
+        let guest = "对局已开始，仅限原玩家归队";
+        let Some(roster) = LobbyMatchRoster::parse(&raw) else { return Some(guest) };
         let me = t.steam_id();
-        if me == 0 || roster.players.contains(&me) {
-            return false;
+        let source = self.steam_cli_ls.as_ref().and_then(|cli| match cli.host_peer() {
+            net::Peer::Steam { id, .. } => Some(id),
+            _ => None,
+        });
+        if roster.can_wait_for_opening(me, source) {
+            self.steam_room_clock.note_match(now);
+            return None;
+        }
+        if roster.players.contains(&me) {
+            return Some("开局时房主已更换，未能同步对局");
         }
         // Throttle ownership checks, including transient SDK failures.
         if self.steam_servers_online() && self.steam_room_clock.handoff_due(now) {
@@ -747,7 +840,7 @@ impl Game {
                 }
             }
         }
-        true
+        Some(guest)
     }
 
     #[cfg(feature = "steam")]
@@ -814,26 +907,8 @@ impl Game {
         if self.steam_host_ls.is_some() {
             return;
         }
-        let info = (|| {
-            let t = self.steam_cli_ls.as_ref()?.transport_ref();
-            let lid = self.steam_lobby_id?;
-            let mm = t.matchmaking();
-            let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
-            Some((
-                mm.lobby_data(lobby, net_steam::session::ROOM_NAME_KEY),
-                mm.lobby_data(lobby, net_steam::session::ROOM_NOTE_KEY),
-                mm.lobby_member_limit(lobby),
-            ))
-        })();
-        let Some((name, note, limit)) = info else { return };
-        if let Some(name) = name {
-            self.room_meta.name = name;
-        }
-        if let Some(note) = note {
-            self.room_meta.note = note;
-        }
-        if let Some(limit) = limit {
-            self.room_meta.player_limit = limit.clamp(2, STEAM_MAX_PLAYERS as usize) as u32;
+        if let (Some(cli), Some(lid)) = (&self.steam_cli_ls, self.steam_lobby_id) {
+            room_edit::read_room_meta(&mut self.room_meta, cli.transport_ref(), lid);
         }
     }
 
@@ -928,7 +1003,7 @@ impl Game {
         } else {
             i18n::tf("对局中（第 {round} 局）", &[("round", self.meta.round.to_string())])
         };
-        self.steam_set_presence(now, &status, Some(&connect));
+        self.steam_set_presence(now, &status, self.steam_in_lobby.then_some(connect.as_str()));
     }
 
     /// 某位成员的 ping（毫秒）；没测到返回 `None`（界面显示“--”，不要显示 0 误导）。
@@ -1329,26 +1404,21 @@ impl Game {
         }
     }
 
-    /// 处理好友从 Steam 发起的「加入游戏」请求（主菜单/大厅界面每帧调用）：
-    /// 需要已初始化会话（pump 回调才拿得到）、且当前不在房间里；命中则按 lobby id 直接进房。
+    /// 仅由空闲主菜单调用。与列表点击共用查房和归队校验，保留本机的归队凭据。
     #[cfg(feature = "steam")]
-    pub(crate) fn steam_poll_join_requests(&mut self, ctx: &mut Context) {
-        if let Some(s) = self.steam_sess.as_ref() {
-            s.run_callbacks();
-        }
-        let Some(req) = self.steam_sess.as_ref().and_then(|s| s.take_join_request()) else {
-            return;
-        };
-        if self.steam_in_lobby || self.steam_host_ls.is_some() || self.steam_cli_ls.is_some() {
-            eprintln!("[steam-invite] ignoring join request: already in a room");
-            return;
-        }
-        eprintln!("[steam-invite] friend {} invited us to lobby {}", req.from, req.lobby);
-        self.steam_join_lobby_id = Some(req.lobby);
+    pub(crate) fn steam_enter_from_invite(&mut self, ctx: &mut Context, req: net_steam::session::JoinRequest) {
+        eprintln!("[steam-invite] checking lobby={} from={}", req.lobby, req.from);
+        self.discard_room_cfg();
+        self.create_confirm_pending = false;
+        self.close_settings_panels();
+        self.training_open = false;
         self.steam_lobby_menu = false;
         self.steam_lobby_create = false;
         self.steam_lobby_list = false;
-        self.steam_friend_hint = "已从邀请加入房间".to_string();
+        self.steam_search = RoomSearch::Idle;
+        self.steam_list_lobbies.clear();
+        self.steam_list_all.clear();
+        self.steam_join_lobby_id = Some(req.lobby);
         self.enter_steam_mode(ctx, false, 2, None, None);
     }
 }
@@ -1729,6 +1799,106 @@ mod tests {
         assert_eq!(departing_host_successor(10, &members, &participants, &[10, 99, 20, 30, 40]), Some(30));
         assert_eq!(departing_host_successor(10, &members, &participants, &[10, 99, 20]), None);
         assert_eq!(departing_host_successor(10, &[10, 30, 40], &participants, &[10, 30, 40]), None);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn waiting_lock_survives_owner_change_and_one_press_unlocks() {
+        let mut a = super::WaitingLock::default();
+        let published = a.toggle(|joinable| !joinable);
+        assert_eq!(published, Some("1"));
+        let mut b = super::WaitingLock::default();
+        b.inherit(published);
+        b.inherit(None);
+        assert!(b.locked);
+        assert_eq!(b.toggle(|_| false), None);
+        assert!(b.locked, "failed Steam call leaves the old state intact");
+        let unlocked = b.toggle(|joinable| joinable);
+        assert_eq!(unlocked, Some("0"));
+        b.inherit(published);
+        assert!(!b.locked, "late update cannot undo a successful local change");
+        let mut c = super::WaitingLock::default();
+        c.inherit(published);
+        c.inherit(unlocked);
+        assert!(!c.locked);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn late_roster_only_allows_waiting_for_the_original_opening() {
+        let roster = super::LobbyMatchRoster::parse("10,10,20,30").unwrap();
+        assert!(roster.can_wait_for_opening(20, Some(10)));
+        assert!(!roster.can_wait_for_opening(40, Some(10)));
+        assert!(!roster.can_wait_for_opening(20, None), "already promoted in the waiting room");
+        assert!(!roster.can_wait_for_opening(20, Some(30)), "already retargeted");
+        let migrated = super::LobbyMatchRoster::parse("30,10,20,30").unwrap();
+        assert!(!migrated.can_wait_for_opening(20, Some(30)));
+        assert!(!migrated.can_wait_for_opening(30, Some(10)));
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn room_lock_reopens_only_after_the_match_roster_is_published() {
+        let published = std::cell::Cell::new(false);
+        let mut joinable = false;
+        super::publish_return_access(10, &[10, 20], |raw| {
+            assert_eq!(raw, "10,10,20");
+            published.set(true);
+            true
+        }, |allow| {
+            assert!(published.get());
+            joinable = allow;
+            true
+        }).unwrap();
+        assert!(joinable);
+
+        for players in [&[10, 20], &[10, 10]] {
+            assert!(super::publish_return_access(10, players,
+                |raw| { assert_eq!(raw, "10,10,20"); false },
+                |_| panic!("never unlock without a valid published roster"),
+            ).is_err());
+        }
+        assert!(super::publish_return_access(10, &[10, 20], |_| true, |_| false).is_err());
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn running_lobby_requires_this_accounts_live_return_ticket() {
+        let mut h = crate::rejoin::RejoinSession {
+            lobby_id: 42, my_steam_id: 20, participants: vec![10, 20], host_id: 10,
+            match_key: net_steam::session::MATCH_VALUE.to_string(),
+            protocol_version: game_core::PROTOCOL_VERSION, saved_at_unix: 100,
+            in_match: true, ended: false, round: 1, room_name: String::new(),
+        };
+        let active = Some("10,10,20");
+        let allowed = |roster, id, me, ticket| {
+            super::allows_room_entry(roster, id, me, ticket, 110, Some(10))
+        };
+        assert!(allowed(None, 42, 30, None), "waiting room");
+        assert!(!allowed(active, 42, 30, None), "guest found a now stale list entry");
+        assert!(!allowed(active, 42, 20, None), "deleted ticket");
+        assert!(allowed(active, 42, 20, Some(&h)));
+        assert!(!allowed(active, 41, 20, Some(&h)));
+        assert!(!allowed(active, 42, 30, Some(&h)));
+        assert!(!super::allows_room_entry(active, 42, 20, Some(&h), 111, Some(10)));
+        h.ended = true;
+        assert!(!super::allows_room_entry(active, 42, 20, Some(&h), 110, None));
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn running_lobby_accepts_changed_host_but_not_replaced_or_reordered_players() {
+        let h = crate::rejoin::RejoinSession {
+            lobby_id: 42, my_steam_id: 10, participants: vec![10, 20, 30], host_id: 10,
+            match_key: net_steam::session::MATCH_VALUE.to_string(),
+            protocol_version: game_core::PROTOCOL_VERSION, saved_at_unix: 100,
+            in_match: true, ended: false, round: 1, room_name: String::new(),
+        };
+        let allowed = |raw| super::allows_room_entry(Some(raw), 42, 10, Some(&h), 100, None);
+        assert!(allowed("30,10,20,30"));
+        for invalid in ["", "10,10,20", "30,10,30,20", "30,10,40,30", "10,10,10,30", "bad"] {
+            assert!(!allowed(invalid), "{invalid}");
+        }
     }
 
     #[cfg(feature = "steam")]

@@ -19,6 +19,7 @@ fn due(next: &mut Duration, now: Duration, interval: Duration) -> bool {
 pub(crate) struct RoomClock {
     entered: Duration,
     heartbeat: Option<Duration>,
+    published: Option<Duration>,
     waiting_since: Option<Duration>,
     next_membership: Duration,
     missing: u8,
@@ -41,6 +42,17 @@ impl RoomClock {
         self.waiting_since = None;
     }
 
+    // Lobby metadata and the first P2P frame can arrive in either order.
+    // Once a match is known, never elect another *waiting-room* host.
+    pub(crate) fn note_match(&mut self, now: Duration) {
+        self.published.get_or_insert(now);
+        self.waiting_since = None;
+    }
+
+    pub(crate) fn awaiting_opening(&self) -> bool {
+        self.published.is_some()
+    }
+
     pub(crate) fn silent_for(&self, now: Duration) -> Duration {
         now.saturating_sub(self.heartbeat.unwrap_or(self.entered))
     }
@@ -52,7 +64,7 @@ impl RoomClock {
         } else {
             JOIN_GRACE
         };
-        if self.silent_for(now) < limit || self.waiting() {
+        if self.awaiting_opening() || self.silent_for(now) < limit || self.waiting() {
             return false;
         }
         self.waiting_since = Some(now);
@@ -60,7 +72,7 @@ impl RoomClock {
     }
 
     pub(crate) fn opening_timed_out(&self, now: Duration) -> bool {
-        self.silent_for(now) >= SILENCE
+        self.published.map_or_else(|| self.silent_for(now), |at| now.saturating_sub(at)) >= SILENCE
     }
 
     pub(crate) fn waiting(&self) -> bool {

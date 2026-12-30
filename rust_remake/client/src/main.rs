@@ -794,6 +794,17 @@ enum MatchInput {
 }
 
 impl MatchMenuKeys {
+    // The Esc menu is drawn above migration. Only the uncovered migration
+    // screen owns its direct Esc-to-leave shortcut.
+    #[cfg(feature = "steam")]
+    fn migration_input(&self, migrating: bool, menu_open: bool) -> Option<MatchInput> {
+        (migrating && !menu_open).then_some(if self.escape {
+            MatchInput::LeftMatch
+        } else {
+            MatchInput::Overlay
+        })
+    }
+
     fn press(&mut self, key: &winit::keyboard::Key) {
         use winit::keyboard::{Key, NamedKey};
         match key {
@@ -838,9 +849,25 @@ fn resolve_pause_confirm_key(esc: bool, pause_key: bool, confirm: bool) -> Pause
 #[cfg(feature = "steam")]
 enum SteamLobbyPending {
     /// 建房（host）。`players` = 请求的玩家总数（含 host），进房后据此建 HostLockstep。
-    Host { players: u8 },
-    /// 加入（client）。`lobby_id` = 手动指定的大厅 id（好友分享/LobbyId），`None` = 按 matchkey 自动搜索。
-    Join { lobby_id: Option<u64> },
+    Host { players: u8, from_menu: bool },
+    /// 指定房号时先查元数据，避免实际占用离线玩家的席位。自动匹配在搜索时过滤。
+    Join { inspect: Option<(u64, std::time::Instant)> },
+}
+
+#[cfg(feature = "steam")]
+impl SteamLobbyPending {
+    fn join(sess: &mut net_steam::session::SteamSession, id: Option<u64>) -> std::io::Result<Self> {
+        let Some(id) = id else {
+            sess.start_find_and_join(STEAM_LOBBY_FIND_BEATS)?;
+            return Ok(Self::Join { inspect: None });
+        };
+        // Ignore data already queued by a previous search or rejoin probe.
+        sess.take_lobby_data_updates();
+        if !sess.transport.request_lobby_data(id) {
+            return Err(std::io::Error::other(i18n::t("无法确认房间状态，请刷新后重试").to_string()));
+        }
+        Ok(Self::Join { inspect: Some((id, std::time::Instant::now())) })
+    }
 }
 
 /// 房间列表界面的鼠标动作（绘制时登记命中盒，`update` 里派发；与键盘动作同路径）。
@@ -970,6 +997,7 @@ enum SetRow {
     RejoinWindow,
     RecordReplay,
     RecordReplayChat,
+    RememberRoomRules,
 }
 
 impl SetRow {
@@ -980,7 +1008,7 @@ impl SetRow {
     }
 }
 
-const SETTINGS_ROWS: [(SetRow, &str); 28] = [
+const SETTINGS_ROWS: [(SetRow, &str); 29] = [
     (SetRow::Master, "主音量"),
     (SetRow::Sfx, "音效音量"),
     (SetRow::SfxPack, "音效包"),
@@ -1006,6 +1034,7 @@ const SETTINGS_ROWS: [(SetRow, &str); 28] = [
     (SetRow::Resolution, "分辨率"),
     (SetRow::Fullscreen, "全屏模式"),
     (SetRow::EdgeScroll, "边缘滚屏"),
+    (SetRow::RememberRoomRules, "记住我的建房规则"),
     (SetRow::RejoinWindow, "归队会话时长"),
     (SetRow::RecordReplay, "录制对局"),
     (SetRow::RecordReplayChat, "录制对战聊天"),
@@ -1111,6 +1140,30 @@ enum TextField {
 /// 文本字段长度上限（字符数，不是字节——中文一个字算 1）。
 #[cfg(feature = "steam")]
 const TEXT_FIELD_MAX_CHARS: usize = 40;
+
+#[cfg(feature = "steam")]
+fn append_room_keys(
+    buf: &mut String,
+    keyboard: &ggez::input::keyboard::KeyboardContext,
+    is_text_row: bool,
+) {
+    use winit::keyboard::{Key, NamedKey};
+    let charset = if is_text_row {
+        " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.(),;:!?'\"-_#@%&*+=/"
+    } else {
+        "0123456789.-"
+    };
+    for c in charset.chars() {
+        // Match text exactly. A case-insensitive shortcut check would insert both y and Y.
+        let mut bytes = [0; 4];
+        let text: &str = c.encode_utf8(&mut bytes);
+        let pressed = keyboard.is_logical_key_just_pressed(&Key::Character(text.into()))
+            || (c == ' ' && keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Space)));
+        if pressed && buf.chars().count() < TEXT_FIELD_MAX_CHARS {
+            buf.push(c);
+        }
+    }
+}
 
 /// 把 IME 提交的文本并入缓冲：剔除控制字符、按**字符数**限长（中文一字算 1）。
 /// 抽成纯函数便于单测（多字提交/控制字符/限长）。
@@ -1613,9 +1666,9 @@ struct Game {
     steam_lobby_id: Option<u64>,
     #[cfg(feature = "steam")]
     lobby_chat: lobby_chat_ui::RoomChat,
-    /// Steam：当前房间是否已锁定（他人不能再加入；host 用 set_lobby_joinable 控制，本端记录状态）。
+    /// 仅在等待室显示。开局后由固定参赛名单控制归队。
     #[cfg(feature = "steam")]
-    steam_room_locked: bool,
+    steam_room_lock: steam::WaitingLock,
     /// Steam：host 上次刷新 roster 看到的成员数（用于检测“有玩家离开”并提示 host，避免误以为卡住）。
     #[cfg(feature = "steam")]
     steam_last_roster_len: usize,
@@ -1684,6 +1737,9 @@ struct Game {
     /// **完整房间设置**（`MatchConfig`）：建房时经 `host_set_cfg` 写入大厅元数据，
     /// 入房时读出对齐。含经济/玩法/地图全部可配项（见 `ROOM_SETTINGS_PLAN.md`）。
     match_cfg: game_core::meta::MatchConfig,
+    /// 启动时的默认值（包括命令行选项）。不会被房间广播、归队或换主改写。
+    #[cfg(feature = "steam")]
+    startup_rules: MatchConfig,
     /// 房间设置编辑器是否打开（建房/房间内均可，`O` 切换）。仅 Steam 大厅路径使用。
     #[cfg(feature = "steam")]
     room_cfg_edit: bool,
@@ -1989,7 +2045,7 @@ impl Game {
                 sess.start_host_create(players.max(1) as u32, STEAM_LOBBY_CREATE_BEATS)
                     .map_err(ggez::GameError::from)?;
                 steam_sess = Some(sess);
-                steam_lobby_pending = Some(SteamLobbyPending::Host { players });
+                steam_lobby_pending = Some(SteamLobbyPending::Host { players, from_menu: false });
                 player_count = players.max(1) as u32;
             }
             #[cfg(feature = "steam")]
@@ -1997,13 +2053,9 @@ impl Game {
                 // 同上：只发起加入，进房由 `update` 落地。
                 let mut sess = net_steam::session::SteamSession::init(APP_ID, STEAM_VIRTUAL_PORT)
                     .map_err(ggez::GameError::from)?;
-                match lobby_id {
-                    Some(id) => sess.start_join_by_id(id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS),
-                    None => sess.start_find_and_join(STEAM_LOBBY_FIND_BEATS),
-                }
-                .map_err(ggez::GameError::from)?;
+                steam_lobby_pending = Some(SteamLobbyPending::join(&mut sess, lobby_id)
+                    .map_err(ggez::GameError::from)?);
                 steam_sess = Some(sess);
-                steam_lobby_pending = Some(SteamLobbyPending::Join { lobby_id });
                 player_count = 2;
             }
             AppState::LanJoin { addr } => {
@@ -2102,6 +2154,16 @@ impl Game {
             local_settings.muted,
             audio_packs.len()
         );
+        #[cfg(feature = "steam")]
+        let startup_rules = MatchConfig {
+            game_mode: init_mode,
+            base_regen: init_regen,
+            team_count: if init_mode == 4 { 2 } else { 1 },
+            total_rounds: init_rounds,
+            gold_per_round: init_gold_per_round,
+            starting_gold: init_starting_gold,
+            ..Default::default()
+        };
         Ok(Game {
             world,
             meta,
@@ -2312,7 +2374,7 @@ impl Game {
             #[cfg(feature = "steam")]
             lobby_chat: Default::default(),
             #[cfg(feature = "steam")]
-            steam_room_locked: false,
+            steam_room_lock: Default::default(),
             #[cfg(feature = "steam")]
             steam_last_roster_len: 0,
             #[cfg(feature = "steam")]
@@ -2419,15 +2481,9 @@ impl Game {
             // Steam 建房/对局统一真值源：初始化时带上命令行设定（`--mode`/`--regen` 等），
             // 建房时 `steam_create_confirm` 直接采用本配置。
             #[cfg(feature = "steam")]
-            match_cfg: game_core::meta::MatchConfig {
-                game_mode: init_mode,
-                base_regen: init_regen,
-                team_count: if init_mode == 4 { 2 } else { 1 },
-                total_rounds: init_rounds,
-                gold_per_round: init_gold_per_round,
-                starting_gold: init_starting_gold,
-                ..Default::default()
-            },
+            match_cfg: startup_rules.clone(),
+            #[cfg(feature = "steam")]
+            startup_rules,
             #[cfg(not(feature = "steam"))]
             match_cfg: game_core::meta::MatchConfig { game_mode: init_mode, ..Default::default() },
             #[cfg(feature = "steam")]
@@ -4943,10 +4999,10 @@ impl Game {
         canvas.draw(&dim, graphics::DrawParam::new());
         let cx = sw / 2.0;
         draw_text(canvas, ctx, "房间 - 等待所有人就绪", 40.0, layout::border_selected(), Point2 { x: cx, y: sh * 0.18 }, true)?;
-        // 房间名 + 人数 + 锁状态（host 读 matchmaking，client 用本地记录）。
+        // 只有房主显示等待室的锁状态。
         let (rname, rnote) = self.steam_current_room_info();
         let n_in = self.steam_roster.len();
-        let lock_txt = if self.steam_room_locked { i18n::t("[锁]") } else { i18n::t("[开]") };
+        let lock_txt = if self.steam_room_lock.locked { i18n::t("[锁]") } else { i18n::t("[开]") };
         let mut roomline = i18n::tf(
             "房间：{name}    人数 {n}    版本 v{v}",
             &[
@@ -5024,7 +5080,7 @@ impl Game {
         }
         // host 附加“房间设置”入口，显示在底部。（`E` 已退休，统一为 `O`。）
         if self.steam_host_ls.is_some() {
-            draw_text(canvas, ctx, "O 房间设置（含 L 锁定）    I 邀请好友    Q 退出房间", 19.0, Color::from_rgb(160, 200, 255), Point2 { x: cx, y: sh * 0.90 }, true)?;
+            draw_text(canvas, ctx, "O 房间设置    L 锁定/解锁等待室    I 邀请好友    Q 退出房间", 19.0, Color::from_rgb(160, 200, 255), Point2 { x: cx, y: sh * 0.90 }, true)?;
         } else {
             draw_text(canvas, ctx, "U 就绪/取消    O 查看设置    I 邀请好友    Q 退出房间", 19.0, Color::from_rgb(160, 200, 255), Point2 { x: cx, y: sh * 0.90 }, true)?;
         }
@@ -5135,15 +5191,6 @@ impl Game {
     /// 对局内 Esc 菜单的输入处理（开关/导航/确认/执行）。
     /// 返回 `true` = 已执行「返回主菜单」或「退出游戏」，调用方应立即 `return Ok(())`。
     fn escape_menu_update(&mut self, ctx: &mut Context, keys: &MatchMenuKeys) -> bool {
-        // 迁移中：Esc = 放弃本局回主菜单（迁移覆盖层提示），不走暂停菜单。
-        #[cfg(feature = "steam")]
-        if self.steam_migrating {
-            if keys.escape {
-                self.leave_match();
-                return true;
-            }
-            return false;
-        }
         // Esc：关闭已打开的菜单；未打开则打开。
         if keys.escape {
             if self.escape_menu {
@@ -5206,6 +5253,10 @@ impl Game {
                     // R7b：联机暂停/恢复——普通项（菜单已是两步，无需二次确认）。
                     #[cfg(feature = "steam")]
                     {
+                        if self.steam_migrating {
+                            self.escape_menu_confirm = None;
+                            return false;
+                        }
                         let paused = self.steam_paused_now();
                         let remaining = self.steam_pause_remaining_mine();
                         if self.net_diag && self.net_cfg != NetCfgSync::Idle {
@@ -5260,6 +5311,12 @@ impl Game {
             }
             if chat_used {
                 return MatchInput::Overlay;
+            }
+            if let Some(input) = keys.migration_input(self.steam_migrating, self.escape_menu) {
+                if input == MatchInput::LeftMatch {
+                    self.leave_match();
+                }
+                return input;
             }
         }
 
@@ -5719,7 +5776,9 @@ impl Game {
                     // R7b：文案随当前状态切换（暂停中→恢复）。
                     #[cfg(feature = "steam")]
                     {
-                        if self.steam_paused_now() {
+                        if self.steam_migrating {
+                            i18n::t("房主交接中，暂停不可用")
+                        } else if self.steam_paused_now() {
                             i18n::t("恢复本局")
                         } else {
                             i18n::t("暂停本局")
@@ -5745,7 +5804,7 @@ impl Game {
         let warn: Option<String> = {
             #[cfg(feature = "steam")]
             {
-                if matches!(self.app, AppState::SteamHost { .. }) {
+                if self.steam_host_ls.is_some() {
                     Some(i18n::t("你是房主：离开后其他人会接管本局；你可在主菜单重新加入").to_string())
                 } else if self.steam_active() {
                     Some(i18n::t("离开后你可在主菜单重新加入本局").to_string())
@@ -5765,7 +5824,7 @@ impl Game {
             }
         };
         #[cfg(feature = "steam")]
-        let steam_multiplayer_hint = self.steam_active() && !self.steam_paused_now();
+        let steam_multiplayer_hint = self.steam_active() && !self.steam_migrating && !self.steam_paused_now();
         #[cfg(not(feature = "steam"))]
         let steam_multiplayer_hint = false;
         let hint = if self.escape_menu_confirm == Some(leave_idx) {
@@ -5866,7 +5925,12 @@ impl Game {
         };
         let spinner = ["|", "/", "-", "\\"][(self.frame as usize / 8) % 4];
         draw_text(canvas, ctx, &format!("{spinner} {status}"), 34.0, Color::from_rgb(255, 200, 120), Point2 { x: cx, y: sh * 0.42 }, true)?;
-        draw_text(canvas, ctx, "Esc 返回主菜单（放弃本局）", 20.0, Color::from_rgb(150, 200, 255), Point2 { x: cx, y: sh * 0.42 + 60.0 }, true)?;
+        let hint = if self.unified_active() {
+            "Esc 返回主菜单，有归队提示时可按 Y 重试"
+        } else {
+            "Esc 返回主菜单（放弃本局）"
+        };
+        draw_text(canvas, ctx, hint, 20.0, Color::from_rgb(150, 200, 255), Point2 { x: cx, y: sh * 0.42 + 60.0 }, true)?;
         Ok(())
     }
 
@@ -7523,19 +7587,24 @@ impl event::EventHandler for Game {
             .unwrap_or_else(|| audio_pack::scene_for(is_menu, self.pre_game_config, finished));
         self.audio.update(dt as f32, scene);
         #[cfg(feature = "steam")]
-        {
-            // 每帧泵一次 Steam 回调：保证创意工坊「创建物品/上传」回调在任何界面都能推进
-            // （不依赖主菜单分支里的 `steam_poll_join_requests`）。
-            if let Some(t) = self.steam_transport() {
-                t.run_callbacks();
+        let join_request = {
+            if is_menu && self.steam_lobby_pending.is_none() && self.steam_transport().is_none() {
+                self.steam_ensure_session();
             }
+            // 所有界面共用一次回调分发。加入请求只活在本次 update 内，
+            // 连接中、取消、房间、对局等分支返回时都不会把点击带到下一帧。
+            let join = self.steam_transport().and_then(|t| {
+                t.run_callbacks();
+                t.take_join_request()
+            });
             self.poll_workshop_publish();
             // 键位/显示偏好云同步：会话可用后仅做一次（云端较新则覆盖本地）。
             if !self.cloud_settings_synced && self.steam_transport().is_some() {
                 self.sync_settings_from_cloud();
                 self.cloud_settings_synced = true;
             }
-        }
+            join
+        };
 
         // S12：进行中的大厅操作（建厅/加入）是帧驱动异步，由 `update` 每帧 `run_callbacks` 后 `tick_lobby` 推进。
         // 连接期间跳过其余菜单/房间输入（也不应被认为已进房），只泵回调 + 推进，完成后才落地进房。
@@ -7582,17 +7651,18 @@ impl event::EventHandler for Game {
         #[cfg(feature = "steam")]
         let room_now = ctx.time.time_since_start();
         #[cfg(feature = "steam")]
-        let waiting_during_match = self.steam_in_lobby && self.steam_check_nonparticipant_handoff(room_now);
+        if self.steam_in_lobby {
+            if let Some(reason) = self.steam_waiting_room_error(room_now) {
+                eprintln!("[steam-admission] late roster, leaving lobby={:?} reason={reason}", self.steam_lobby_id);
+                self.steam_leave_room();
+                self.menu_hint = i18n::t(reason).to_string();
+                return Ok(());
+            }
+        }
         #[cfg(feature = "unified-ffa")]
         if self.steam_rejoin_handshaking && self.unified_away.is_some() {
             self.poll_unified_return(ctx);
             return Ok(());
-        }
-        #[cfg(feature = "steam")]
-        if waiting_during_match {
-            // An active match has its own HostLockstep. A waiting member must
-            // never promote itself into the pre-game host for that lobby.
-            self.steam_room_clock.heard(room_now);
         }
         #[cfg(feature = "steam")]
         if self.steam_room_clock.waiting() {
@@ -7627,72 +7697,33 @@ impl event::EventHandler for Game {
         // Steam 房间/就绪阶段：进房间就绪界面（每帧仍要跑大厅心跳/上行/就绪）。
         #[cfg(feature = "steam")]
         if self.steam_in_lobby {
-            return self.steam_lobby_update(ctx, dt, waiting_during_match);
+            return self.steam_lobby_update(ctx, dt);
         }
 
         // 主菜单：方向键 ↑/↓ 选中 + 回车确认 + 数字快捷；局域网（S3 完成前）保留命令行提示。
         if self.app == AppState::MainMenu {
-            // 好友从 Steam 好友列表点「加入游戏」→ 回调进房（需先有会话；Steam 没跑则静默跳过）。
             #[cfg(feature = "steam")]
             {
-                self.steam_ensure_session();
-                self.steam_poll_join_requests(ctx);
-                // H4：对“提示中的上一局”做大厅探活（节流；不在列表 → 标 ended 并撤下提示）。
-                self.steam_rejoin_probe_tick(room_now);
-                // 会话就绪后读取 Steam 语言并应用（`Auto` 偏好时生效；手动固定不受影响）。
-                self.steam_sync_language();
-                // 被邀请进房后本帧不再处理菜单输入。
                 if self.steam_in_lobby || self.steam_cli_ls.is_some() || self.steam_host_ls.is_some() {
                     self.accumulator = 0.0;
                     return Ok(());
                 }
+                if let Some(req) = join_request {
+                    // 查房同步失败也独占本帧，不能让同一次按键再触发建房或归队。
+                    self.steam_enter_from_invite(ctx, req);
+                    self.accumulator = 0.0;
+                    return Ok(());
+                }
+                // H4：对“提示中的上一局”做大厅探活（节流；不在列表 → 标 ended 并撤下提示）。
+                self.steam_rejoin_probe_tick(room_now);
+                // 会话就绪后读取 Steam 语言并应用（`Auto` 偏好时生效；手动固定不受影响）。
+                self.steam_sync_language();
             }
             use ggez::input::keyboard::Key;
             use winit::keyboard::NamedKey;
             use ggez::input::mouse::MouseButton;
             let just = |k: char| ctx.keyboard.is_logical_key_just_pressed(&Key::Character(k.to_string().into()));
             let just_named = |n: NamedKey| ctx.keyboard.is_logical_key_just_pressed(&Key::Named(n));
-            // R5c：上一局归队提示（**Y 加入**，Esc 忽略；不再用回车，避免与界面确认键冲突）。
-            #[cfg(feature = "steam")]
-            if let Some(rj) = self.steam_rejoin_prompt.clone() {
-                if just('y') || just('Y') {
-                    #[cfg(feature = "unified-ffa")]
-                    if self.unified_away.is_some()
-                        && !rj.is_fresh(unix_now(), self.local_settings.rejoin_window.secs())
-                    {
-                        self.refresh_rejoin_prompt();
-                        return Ok(());
-                    }
-                    // 冷却：避免连按 Y 造成 `JoinLobby` 突发（Steam 对大厅加入有速率限制，
-                    // 连发可能适得其反 → 直接被拒）。
-                    let now = ctx.time.time_since_start().as_secs_f64();
-                    if now < self.steam_rejoin_retry_at {
-                        let secs = (self.steam_rejoin_retry_at - now).ceil() as u32;
-                        self.menu_hint = i18n::tf("请稍候 {n} 秒再试", &[("n", secs.to_string())]);
-                        self.accumulator = 0.0;
-                        return Ok(());
-                    }
-                    let lobby = rj.lobby_id;
-                    self.steam_rejoin_prompt = None;
-                    self.steam_rejoin_target = Some(rj);
-                    self.steam_join_lobby_id = Some(lobby);
-                    self.steam_lobby_menu = false;
-                    self.steam_lobby_create = false;
-                    self.steam_lobby_list = false;
-                    self.steam_ensure_session();
-                    self.enter_steam_mode(ctx, false, 2, None, None);
-                    self.accumulator = 0.0;
-                    return Ok(());
-                } else if just_named(NamedKey::Delete) {
-                    // H1/H2：用户忽略 → 标“已结束”（不删历史，也不再提示）。用 Delete 而非 Esc（防空误触）。
-                    rejoin::mark_ended(&rejoin::default_path(), rj.lobby_id);
-                    #[cfg(feature = "unified-ffa")]
-                    self.forget_unified_return(rj.lobby_id);
-                    self.steam_rejoin_prompt = None;
-                    self.accumulator = 0.0;
-                    return Ok(());
-                }
-            }
             // 本机设置界面（主菜单 4 号入口）独占输入。
             if self.settings_open {
                 self.settings_update(ctx);
@@ -7764,6 +7795,48 @@ impl event::EventHandler for Game {
                 }
                 self.accumulator = 0.0;
                 return Ok(());
+            }
+            // 归队提示只在主菜单卡片页可见。子界面（含改键和建房输入）
+            // 已经消费本帧输入并返回，Y / Delete 不会再误操作上一局。
+            #[cfg(feature = "steam")]
+            if let Some(rj) = self.steam_rejoin_prompt.clone() {
+                if just('y') || just('Y') {
+                    #[cfg(feature = "unified-ffa")]
+                    if self.unified_away.is_some()
+                        && !rj.is_fresh(unix_now(), self.local_settings.rejoin_window.secs())
+                    {
+                        self.refresh_rejoin_prompt();
+                        return Ok(());
+                    }
+                    // 冷却：避免连按 Y 造成 `JoinLobby` 突发（Steam 对大厅加入有速率限制，
+                    // 连发可能适得其反 → 直接被拒）。
+                    let now = ctx.time.time_since_start().as_secs_f64();
+                    if now < self.steam_rejoin_retry_at {
+                        let secs = (self.steam_rejoin_retry_at - now).ceil() as u32;
+                        self.menu_hint = i18n::tf("请稍候 {n} 秒再试", &[("n", secs.to_string())]);
+                        self.accumulator = 0.0;
+                        return Ok(());
+                    }
+                    let lobby = rj.lobby_id;
+                    self.steam_rejoin_prompt = None;
+                    self.steam_rejoin_target = Some(rj);
+                    self.steam_join_lobby_id = Some(lobby);
+                    self.steam_lobby_menu = false;
+                    self.steam_lobby_create = false;
+                    self.steam_lobby_list = false;
+                    self.steam_ensure_session();
+                    self.enter_steam_mode(ctx, false, 2, None, None);
+                    self.accumulator = 0.0;
+                    return Ok(());
+                } else if just_named(NamedKey::Delete) {
+                    // H1/H2：用户忽略 → 标“已结束”（不删历史，也不再提示）。用 Delete 而非 Esc（防空误触）。
+                    rejoin::mark_ended(&rejoin::default_path(), rj.lobby_id);
+                    #[cfg(feature = "unified-ffa")]
+                    self.forget_unified_return(rj.lobby_id);
+                    self.steam_rejoin_prompt = None;
+                    self.accumulator = 0.0;
+                    return Ok(());
+                }
             }
             // 方向键移动选中（在 Steam 大厅子菜单里不干扰，只影响主菜单选中）。
             if !in_lobby_menu {
@@ -9000,6 +9073,18 @@ impl event::EventHandler for Game {
             }
         }
         if self.editing_text() { return Ok(()); }
+        #[cfg(feature = "steam")]
+        if !repeated && self.room_cfg_edit && !self.ime_composing
+            && (self.steam_in_lobby || self.steam_lobby_create)
+            && !self.steam_room_clock.waiting() && self.steam_lobby_pending.is_none()
+            && !mods.control_key() && !mods.alt_key() && !mods.super_key()
+        {
+            steam::room_edit::navigate(
+                &mut self.room_cfg_group,
+                &mut self.room_cfg_row,
+                &input.event.logical_key,
+            );
+        }
         eprintln!("[input] key_down focused logical={:?} physical={:?} repeated={repeated}", input.event.logical_key, input.event.physical_key);
         Ok(())
     }
@@ -9310,7 +9395,7 @@ impl Game {
             self.steam_local_ready = false;
             self.clear_room_ready_view();
             self.steam_roster = Vec::new();
-            self.steam_room_locked = false;
+            self.steam_room_lock = Default::default();
             self.steam_lobby_menu = false;
             self.steam_lobby_create = false;
             self.steam_lobby_list = false;
@@ -9574,8 +9659,15 @@ impl Game {
         };
         let mm = t.matchmaking();
         let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
-        let members: Vec<net_steam::lobby::SteamID> = mm.lobby_members(lobby).iter().map(|s| net_steam::lobby::SteamID(s.raw())).collect();
-        let table = net_steam::lobby::LobbyPlayerTable::new(net_steam::lobby::SteamID(host_id), members);
+        self.steam_room_lock.inherit(mm.lobby_data(lobby, steam::WAITING_LOCK_KEY).as_deref());
+        let members = net_steam::session::lobby_member_ids(t, lid);
+        let Some(table) = steam::room_edit::waiting_table(host_id, self.steam_my_id, members) else { return };
+        self.steam_install_room_roster(&table);
+    }
+
+    #[cfg(feature = "steam")]
+    fn steam_install_room_roster(&mut self, table: &net_steam::lobby::LobbyPlayerTable) {
+        let Some(t) = self.steam_transport() else { return };
         let fr = t.friends();
         let mut roster = Vec::with_capacity(table.total_players());
         for (slot, id) in table.identities_in_order() {
@@ -9640,7 +9732,7 @@ impl Game {
         eprintln!("[steam] leave room -> main menu");
         self.steam_lobby_id = None;
         self.lobby_chat = Default::default();
-        self.steam_room_locked = false;
+        self.steam_room_lock = Default::default();
         // H1：退房**不再清除**归队历史（保留历史，可随时再连回）；仅“对局正常结束”标 ended。
         self.reset_to_main_menu(true);
     }
@@ -9734,65 +9826,127 @@ impl Game {
         }
         // owner 必须已经是个“仍在成员表里的在线成员”（否则仍是旧 host / 无效）。
         let members = net_steam::session::lobby_member_ids(t, lid);
-        if !members.contains(&owner) || !members.contains(&self.steam_my_id) {
+        let Some(table) = steam::room_edit::waiting_table(owner, self.steam_my_id, members) else {
             return false;
-        }
+        };
         let my_host_id = match self.steam_cli_ls.as_ref().map(|c| c.host_peer()) {
             Some(net::transport::Peer::Steam { id, .. }) => id,
             _ => 0,
         };
+        // A late frame from the previous host must go through opening validation
+        // before retarget_host / into_transport can discard its evidence.
+        let mut buf = [0u8; 256 * 1024];
+        let Some(cli) = self.steam_cli_ls.as_mut() else { return false };
+        let Ok(resumed) = cli.poll_room_activity(&mut buf) else { return false };
         if owner == my_host_id {
-            let mut buf = [0u8; 256 * 1024];
-            let resumed = self.steam_cli_ls.as_mut().is_some_and(|cli| {
-                cli.poll_room_activity(&mut buf).unwrap_or(false)
-            });
             if resumed {
                 eprintln!("[steam-client] lobby heartbeat resumed from owner={owner} after {waited:.3}s");
             }
             return resumed;
         }
-        // Steam 已确认更换房主。保留我自己的准备选择，不继承旧房主的锁定或倒计时。
+        #[cfg(feature = "unified-ffa")]
+        if cli.pending_len() > 0 {
+            return true;
+        }
+        // 保留自己的准备选择和 Steam 等待室锁，撤销旧房主的开局倒计时。
         #[cfg(feature = "unified-ffa")]
         if self.steam_was_all_ready || self.steam_manual_ms > 0 {
             self.unified_gate.cancelled = true;
         }
         self.clear_room_ready_view();
         if owner == self.steam_my_id {
-            return self.steam_lobby_become_host(waited);
+            return self.steam_lobby_become_host(waited, &table);
         }
         // 移交给别的成员 → 重定向到新 owner。
         if let Some(cli) = self.steam_cli_ls.as_mut() {
             cli.retarget_host(net::transport::Peer::Steam { id: owner, conn: None });
         }
+        self.steam_install_room_roster(&table);
         eprintln!("[steam-client] A: Steam 已移交 owner={owner} → 重定向到新 host（等待 {waited:.1}s；旧host={my_host_id}）");
         true
     }
 
     /// A：在大厅阶段从 client 切换为 host（Steam 把 owner 移交给了我）。
     #[cfg(feature = "steam")]
-    fn steam_lobby_become_host(&mut self, waited: f64) -> bool {
+    fn steam_lobby_become_host(&mut self, waited: f64, table: &net_steam::lobby::LobbyPlayerTable) -> bool {
+        let Some(id) = self.steam_lobby_id else { return false };
+        // 切换后只读本机配置，必须在此之前收下迟到的规则。
+        self.steam_sync_room_rules();
         let Some(cli) = self.steam_cli_ls.take() else { return false };
-        let transport = cli.into_transport();
-        let n = steam::room_edit::room_capacity(self.room_meta.player_limit, self.steam_roster.len());
-        let mut host = net::lockstep::HostLockstep::new(transport, n, true);
-        let ids: Vec<Option<u64>> = self
-            .steam_roster
-            .iter()
-            .map(|(_, _, id)| *id)
-            .filter(|id| *id != self.steam_my_id)
-            .map(Some)
-            .collect();
-        host.set_client_identities(&ids);
-        self.steam_host_ls = Some(host);
-        self.steam_cli_ls = None;
-        self.steam_my_index = 0;
+        self.steam_inherit_waiting_room(cli.into_transport(), id, table);
         eprintln!("[steam-client] A: Steam 已把 owner 移交给我 → 接管大厅 host（等待 {waited:.1}s）");
+        true
+    }
+
+    /// 入房时已是 owner 和进入等待室后接管走同一路径。不能按新建房间发布本机偏好。
+    #[cfg(feature = "steam")]
+    fn steam_inherit_waiting_room(
+        &mut self,
+        transport: net_steam::SteamTransport,
+        id: u64,
+        table: &net_steam::lobby::LobbyPlayerTable,
+    ) -> usize {
+        steam::room_edit::read_room_meta(&mut self.room_meta, &transport, id);
+        let lobby = net_steam::steamworks::LobbyId::from_raw(id);
+        let value = transport.matchmaking().lobby_data(lobby, steam::WAITING_LOCK_KEY);
+        self.steam_room_lock.inherit(value.as_deref());
+        eprintln!("[steam-room] inherited waiting lock={} lobby={id}", self.steam_room_lock.locked);
+        // 容量和首份槽位绑定必须使用确认新房主时的同一份名单。显示缓存可能仍含旧房主。
+        let n = steam::room_edit::room_capacity(self.room_meta.player_limit, table.total_players());
+        self.steam_host_ls = Some(net::lockstep::HostLockstep::new(transport, n, true));
+        self.steam_cli_ls = None;
+        self.app = AppState::SteamHost { players: n as u8 };
+        self.steam_my_index = 0;
+        self.steam_install_room_roster(table);
+        eprintln!("[steam-room] handoff members={} capacity={n}", table.total_players());
+        n
+    }
+
+    /// 房主用自己的配置，客户端用当前大厅元数据。迟到的首份规则同样会撤销临时准备。
+    #[cfg(feature = "steam")]
+    fn steam_sync_room_rules(&mut self) -> bool {
+        let now = if self.steam_host_ls.is_some() {
+            Some(self.match_cfg.to_meta_string())
+        } else {
+            // client：直接查大厅元数据的「设置串」键（与 host 共用同一键）。
+            self.steam_cli_ls.as_ref().and_then(|cli| {
+                let lid = self.steam_lobby_id?;
+                cli.transport_ref().matchmaking().lobby_data(
+                    net_steam::steamworks::LobbyId::from_raw(lid),
+                    net_steam::session::ROOM_SETTINGS_KEY,
+                )
+            })
+        };
+        let was_ready = self.steam_local_ready;
+        let Some(cfg) = self.room_rules.refresh(now, &mut self.steam_local_ready) else { return false };
+        if cfg != self.match_cfg {
+            self.match_cfg = cfg;
+            self.sync_room_rule_fields();
+            self.world.configure_regen(self.match_cfg.base_regen);
+            self.world
+                .configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
+            self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
+            self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
+            // **客户端也要更新 meta.config**：否则房间面板/对局信息读的是旧快照，
+            // 表现为"客户端看不到房主的设置"（房主那边 publish 时会整份替换）。
+            self.meta.config = self.match_cfg.clone();
+            eprintln!(
+                "[cfg] 已应用 host 设置：{} 轮 · 初始金 {} · 每轮金 {} · 模式 {}",
+                self.match_cfg.total_rounds,
+                self.match_cfg.starting_gold,
+                self.match_cfg.gold_per_round,
+                game_core::meta::MatchState::mode_name(self.match_cfg.game_mode)
+            );
+        }
+        if was_ready {
+            eprintln!("[cfg] 房间设置已变更 → 取消本端准备");
+        }
         true
     }
 
     /// Steam 房间/就绪阶段（每帧）：client 每帧上行「就绪+在场」合包；host poll 收各端、全员就绪倒数计时进配置。
     #[cfg(feature = "steam")]
-    fn steam_lobby_update(&mut self, ctx: &Context, dt: f64, waiting_during_match: bool) -> GameResult {
+    fn steam_lobby_update(&mut self, ctx: &Context, dt: f64) -> GameResult {
         use ggez::input::mouse::MouseButton;
         let room_now = ctx.time.time_since_start();
         // Never turn a single slow frame into four missed membership observations.
@@ -9832,6 +9986,14 @@ impl Game {
         // Q：退出房间（leave_lobby + 回主菜单）。面板展开时 Q 只收起面板（由面板处理），避免误退出。
         let q_pressed = self.char_just(ctx, "q");
         if !chat_used && q_pressed && !panel_open && !self.room_cfg_edit {
+            // LeaveLobby may reach the host after frame zero. Revoke our own
+            // seat's ready vote on the existing P2P path while it is still bound.
+            // A committed opening keeps its slots and handles Leave as usual.
+            if let Some(cli) = self.steam_cli_ls.as_mut() {
+                if let Err(e) = cli.send_leave(self.steam_my_id) {
+                    eprintln!("[steam-client] waiting-room leave send failed: {e:?}");
+                }
+            }
             self.steam_leave_room();
             self.accumulator = 0.0;
             return Ok(());
@@ -9852,9 +10014,15 @@ impl Game {
                 if let Some(ls) = self.steam_host_ls.as_ref() {
                     let mm = ls.transport_ref().matchmaking();
                     let lobby = net_steam::steamworks::LobbyId::from_raw(lid);
-                    self.steam_room_locked = !self.steam_room_locked;
-                    mm.set_lobby_joinable(lobby, !self.steam_room_locked);
-                    eprintln!("[steam-room] 房间锁 -> {}", if self.steam_room_locked { "已锁定" } else { "可加入" });
+                    if let Some(value) = self.steam_room_lock.toggle(|allow| mm.set_lobby_joinable(lobby, allow)) {
+                        if !mm.set_lobby_data(lobby, steam::WAITING_LOCK_KEY, value) {
+                            eprintln!("[steam-room] failed to publish waiting lock lobby={lid}");
+                        }
+                        eprintln!("[steam-room] 房间锁 -> {}", if self.steam_room_lock.locked { "已锁定" } else { "可加入" });
+                    } else {
+                        self.steam_toast = (i18n::t("无法更改等待室锁定状态").to_string(), room_now.as_secs_f64() + 4.0);
+                        eprintln!("[steam-room] failed to change lock lobby={lid}");
+                    }
                 }
             }
         }
@@ -9894,64 +10062,14 @@ impl Game {
         // client：每帧从大厅元数据回读房名/备注/人数上限，供只读设置编辑器（`O`）显示房主设置。
         self.steam_sync_room_meta();
 
-        // ── 房间设置变更 → 取消全员准备（第 5 步）──
-        // 依据：设置整串（`MatchConfig::to_meta_string`）是否变化。host 读自己的配置，
-        // client 读大厅元数据。规则与 P2P 准备可能先后到达，统一帧版把准备绑定到已应用的规则。
-        // 进房时即建立基线。迟到的首份完整规则也要撤销基于临时值的准备。
-        {
-            let now = if self.steam_host_ls.is_some() {
-                Some(self.match_cfg.to_meta_string())
-            } else {
-                // client：直接查大厅元数据的「设置串」键（与 host 共用同一键）。
-                self.steam_cli_ls.as_ref().and_then(|cli| {
-                    let lid = self.steam_lobby_id?;
-                    cli.transport_ref().matchmaking().lobby_data(
-                        net_steam::steamworks::LobbyId::from_raw(lid),
-                        net_steam::session::ROOM_SETTINGS_KEY,
-                    )
-                })
-            };
-            if let Some(cfg) = now.and_then(|s| self.room_rules.update(s)) {
-                if cfg != self.match_cfg {
-                    self.match_cfg = cfg;
-                    self.sync_room_rule_fields();
-                    self.world.configure_regen(self.match_cfg.base_regen);
-                    self.world
-                        .configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
-                    self.world.configure_mults(self.match_cfg.damage_mult, self.match_cfg.knockback_mult, self.match_cfg.lava_damage_mult);
-                    self.world.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
-                    // **客户端也要更新 meta.config**：否则房间面板/对局信息读的是旧快照，
-                    // 表现为"客户端看不到房主的设置"（房主那边 publish 时会整份替换）。
-                    self.meta.config = self.match_cfg.clone();
-                    eprintln!(
-                        "[cfg] 已应用 host 设置：{} 轮 · 初始金 {} · 每轮金 {} · 模式 {}",
-                        self.match_cfg.total_rounds,
-                        self.match_cfg.starting_gold,
-                        self.match_cfg.gold_per_round,
-                        game_core::meta::MatchState::mode_name(self.match_cfg.game_mode)
-                    );
-                }
-                if self.steam_local_ready {
-                    self.steam_local_ready = false;
-                    eprintln!("[cfg] 房间设置已变更 → 取消本端准备");
-                }
-            }
-        }
+        // 同一帧的 U / 点击 / 回车针对上一屏，不能把“取消准备”翻转为同意刚收到的新规则。
+        let rules_changed = self.steam_sync_room_rules();
+        let can_confirm = !rules_changed && !chat_used && !panel_open && !self.room_cfg_edit;
 
-        if !chat_used && ready_pressed && !locked && !panel_open && !self.room_cfg_edit {
-            self.steam_local_ready = !self.steam_local_ready;
-            if !self.steam_local_ready {
-                // 本端取消就绪：立即重置本地倒计时（不依赖 host 快照回传，避免“取消后重准备不重新数 5 秒”）。
-                self.steam_was_all_ready = false;
-                self.steam_countdown = 0.0;
-            }
-            eprintln!("[steam-lobby] local ready = {}", self.steam_local_ready);
-        } else if !chat_used && ready_pressed && locked {
-            eprintln!("[steam-lobby] ignoring ready-cancel during locked countdown");
-        }
         // 鼠标点击主操作按钮：等效键盘 U（就绪/取消）或房主回车（开始倒计时）。
         let mut manual_click = false;
-        if !chat_used && !panel_open {
+        let mut ready_click = false;
+        if can_confirm {
             let (sw, sh) = ui::view_size(ctx);
             let cx = sw / 2.0;
             let (_, rnote) = self.steam_current_room_info();
@@ -9959,23 +10077,25 @@ impl Game {
             let by = flow_y + 48.0;
             let btn_rect = graphics::Rect::new(cx - 280.0, by - 24.0, 560.0, 48.0);
             let host_start_action = self.steam_host_ls.is_some() && self.steam_manual_start_pending && !self.steam_manual_countdown;
-            if ctx.mouse.button_just_pressed(MouseButton::Left) && !self.room_cfg_edit && btn_rect.contains(ui::mouse_design(ctx)) && (host_start_action || !locked) {
-                if host_start_action {
-                    manual_click = true;
-                } else {
-                    self.steam_local_ready = !self.steam_local_ready;
-                    if !self.steam_local_ready {
-                        self.steam_was_all_ready = false;
-                        self.steam_countdown = 0.0;
-                    }
-                    eprintln!("[steam-lobby] local ready = {} (mouse click)", self.steam_local_ready);
-                    self.accumulator = 0.0;
-                    return Ok(());
-                }
+            if ctx.mouse.button_just_pressed(MouseButton::Left) && btn_rect.contains(ui::mouse_design(ctx)) {
+                manual_click = host_start_action;
+                ready_click = !host_start_action;
             }
         }
+        // 同一帧只切换一次，鼠标取消也要在这一帧继续发送准备状态。
+        if can_confirm && (ready_pressed || ready_click) && !locked {
+            self.steam_local_ready = !self.steam_local_ready;
+            if !self.steam_local_ready {
+                self.steam_was_all_ready = false;
+                self.steam_countdown = 0.0;
+            }
+            let source = if ready_click { " (mouse click)" } else { "" };
+            eprintln!("[steam-lobby] local ready = {}{source}", self.steam_local_ready);
+        } else if !chat_used && ready_pressed && locked {
+            eprintln!("[steam-lobby] ignoring ready-cancel during locked countdown");
+        }
         let mut entered_config = false;
-        if let Some(cli) = self.steam_cli_ls.as_mut().filter(|_| !waiting_during_match) {
+        if let Some(cli) = self.steam_cli_ls.as_mut() {
             #[cfg(feature = "unified-ffa")]
             let was_counting = self.steam_was_all_ready || self.steam_manual_ms > 0;
             // client：房间阶段用「就绪+在场+配好」合包持续上行（`RoomState`），走已证实可靠的输入在场通道。
@@ -9997,12 +10117,14 @@ impl Game {
             // host 离开检测：每帧先累计“沉默”帧数；收不到 host 广播（RosterReady 心跳）累计，收到即清零。
             // 单次排空读 host 房间入包：StartConfig（进配置）与 RosterReady（界面）一次分类，绝不互吞。
             let mut rcv = [0u8; 256 * 1024];
+            let mut interrupted = false;
             if let Ok((got_cfg, roster)) = cli.recv_room_inbox(&mut rcv) {
                 if got_cfg {
                     eprintln!("[steam-client] host says all ready -> config menu");
                     entered_config = true;
                 }
                 if let Some((entries, manual_ms)) = roster {
+                    interrupted = cli.take_roster_interruption();
                     self.steam_room_clock.heard(room_now);
                     self.steam_roster_ready = entries.clone();
                     // 持久记录 host 广播的手动倒计时剩余毫秒（仅收到新快照时更新，避免没收到包的帧回退闪烁）。
@@ -10018,9 +10140,20 @@ impl Game {
             if !entered_config && cli.pending_len() > 0 {
                 return self.poll_unified_opening(ctx, &mut rcv);
             }
-            let previous = self.steam_was_all_ready.then_some(self.steam_countdown);
+            if !entered_config && self.steam_room_clock.awaiting_opening()
+                && self.steam_room_clock.opening_timed_out(room_now)
+            {
+                eprintln!("[steam-admission] published match without opening lobby={:?}", self.steam_lobby_id);
+                self.steam_leave_room();
+                self.menu_hint = i18n::t("等待房主开局超时").to_string();
+                return Ok(());
+            }
             let unified = cfg!(feature = "unified-ffa")
                 && self.match_cfg.game_mode == 1 && self.match_cfg.team_count == 1;
+            (self.steam_roster_all_ready, self.steam_manual_ms) = steam::room_edit::client_countdown_sources(
+                unified, self.steam_local_ready, self.steam_roster_all_ready, self.steam_manual_ms,
+            );
+            let previous = (self.steam_was_all_ready && !(unified && interrupted)).then_some(self.steam_countdown);
             let remaining = steam::room_edit::client_full_countdown(
                 previous, self.steam_roster_all_ready, unified, dt,
             );
@@ -10051,7 +10184,7 @@ impl Game {
             #[cfg(not(feature = "unified-ffa"))]
             host.poll(&mut rcv);
             use winit::keyboard::{Key, NamedKey};
-            let confirm = !chat_used && !panel_open && !self.room_cfg_edit
+            let confirm = can_confirm
                 && (manual_click
                     || ctx.keyboard.is_logical_key_just_pressed(&Key::Named(NamedKey::Enter))
                     || ctx.keyboard.is_logical_key_just_pressed(&Key::Character("\r".into())));
@@ -10137,7 +10270,7 @@ impl Game {
                 }
             }
         }
-        if !waiting_during_match && !entered_config && self.steam_cli_ls.is_some()
+        if !entered_config && self.steam_cli_ls.is_some()
             && self.steam_room_clock.begin_wait_if_silent(room_now)
         {
             eprintln!("[steam-client] waiting for room owner after {:.3}s without heartbeat",
@@ -10185,6 +10318,8 @@ impl Game {
         match sel {
             0 => {
                 eprintln!("[menu] Steam -> create-lobby setup");
+                // 每次打开都从本机规则开始，不读上个房间或已取消的草稿。
+                self.match_cfg = self.local_settings.new_room_rules(&self.startup_rules);
                 // 进入建房设置：默认房间名用「昵称的房间」（若昵称已知）。所有可改项都在
                 // 统一设置编辑器里改（`match_cfg` + `room_meta`），这里只初始化默认值。
                 let disp = self.steam_my_display_name.clone();
@@ -10311,26 +10446,10 @@ impl Game {
                 // 中文/任意 IME 文本由 `on_text_input` 在事件层写入 `room_cfg_input`（已在本 buf 里），
                 // 故本帧已收到 IME 提交时不再走下面的 ASCII 白名单，避免同一按键重复插入（C8）。
                 let is_text_row = id.target() == settings_ui::SettingTarget::Meta;
-                let charset = if is_text_row {
-                    " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.(),;:!?'\"-_#@%&*+=/"
-                } else {
-                    "0123456789.-"
-                };
                 if !self.ime_composing
                     && !ime_commit_suppresses_ascii(self.frame, self.last_ime_commit_frame)
                 {
-                    for c in charset.chars() {
-                        let cs = c.to_string();
-                        let pressed = ctx
-                            .keyboard
-                            .is_logical_key_just_pressed(&Key::Character(cs.clone().into()))
-                            || ctx
-                                .keyboard
-                                .is_logical_key_just_pressed(&Key::Character(cs.to_uppercase().into()));
-                        if pressed && buf.chars().count() < TEXT_FIELD_MAX_CHARS {
-                            buf.push(c);
-                        }
-                    }
+                    append_room_keys(&mut buf, &ctx.keyboard, is_text_row);
                 }
                 self.room_cfg_input = Some(buf); // 仍在输入态
                 return true;
@@ -10363,21 +10482,9 @@ impl Game {
             return false;
         }
 
-        // ── 普通态 ──
-        for g in settings_ui::Group::ALL {
-            if just(&g.hotkey().to_string()) {
-                self.room_cfg_group = g;
-                self.room_cfg_row = 0;
-            }
-        }
+        // 页签及上下选行在 key_down_event 中按事件顺序处理，此处不能再移动一次。
         let n_rows = settings_ui::SettingId::rows(self.room_cfg_group).len();
         if n_rows > 0 {
-            if just_named(NamedKey::ArrowUp) {
-                self.room_cfg_row = (self.room_cfg_row + n_rows - 1) % n_rows;
-            }
-            if just_named(NamedKey::ArrowDown) {
-                self.room_cfg_row = (self.room_cfg_row + 1) % n_rows;
-            }
             let id = settings_ui::SettingId::rows(self.room_cfg_group)[self.room_cfg_row.min(n_rows - 1)];
             // 人数上限：**创建模式下可改**（正是选人数的时候）；房间内只读。
             // （创建模式下“回车=建房”已在函数开头处理，故这里只管 ←→ 与关闭。）
@@ -10515,10 +10622,21 @@ impl Game {
     #[cfg(feature = "steam")]
     fn save_room_cfg(&mut self) {
         let hosted = self.editable_lobby();
+        let previous = self.match_cfg.clone();
         if self.room_edits.save(hosted, &mut self.match_cfg, &mut self.room_meta) {
             self.publish_room_cfg();
+            if self.match_cfg != previous {
+                self.remember_host_rules();
+            }
         }
         self.discard_room_cfg();
+    }
+
+    #[cfg(feature = "steam")]
+    fn remember_host_rules(&mut self) {
+        if self.room_rules.remember(&mut self.local_settings, &self.match_cfg) {
+            local_settings::save(&self.local_settings_path, &self.local_settings);
+        }
     }
 
     /// 关闭面板不能回写查看期间已经过期的房间规则。
@@ -10720,7 +10838,8 @@ impl Game {
             match self.steam_sess.as_mut().map(|sess| sess.tick_lobby_list()) {
                 Some(LobbyListProgress::Done(Ok(mut list))) => {
                     self.steam_search = RoomSearch::Complete;
-                    list.retain(|lobby| lobby.version == Some(game_core::PROTOCOL_VERSION));
+                    list.retain(|lobby| lobby.version == Some(game_core::PROTOCOL_VERSION)
+                        && self.steam_join_admission(lobby.id).is_ok());
                     list.sort_by_key(|l| (l.members >= l.limit, l.members));
                     self.steam_list_all = list;
                     self.steam_apply_list_filter();
@@ -10813,72 +10932,93 @@ impl Game {
     /// `room_name`/`room_note` 参数已废弃（落地时改读 `self.room_meta`，见 `finish_enter_steam_mode`）。
     #[cfg(feature = "steam")]
     fn enter_steam_mode(&mut self, ctx: &mut Context, is_host: bool, players: u8, _room_name: Option<&str>, _room_note: Option<&str>) {
-        let kind = if is_host {
-            SteamLobbyPending::Host { players }
-        } else {
-            // client：若从房间列表选中了具体大厅，优先按其加入（取走 steam_join_lobby_id）。
-            SteamLobbyPending::Join { lobby_id: self.steam_join_lobby_id.take() }
-        };
-        if !self.steam_begin_lobby(kind) {
-            // 会话缺失/发起失败 → 退回大厅主界面，等待用户重试。
-            eprintln!("[steam-menu] enter_steam_mode: 无法发起大厅操作（会话缺失？）");
-            self.steam_lobby_error = Some(i18n::t("Steam 不可用").to_string());
-            if self.steam_rejoin_target.take().is_some() {
-                self.refresh_rejoin_prompt();
+        let started = self.steam_sess.as_mut()
+            .ok_or_else(|| std::io::Error::other(i18n::t("Steam 不可用").to_string()))
+            .and_then(|sess| {
+                if is_host {
+                    sess.start_host_create(players.max(1) as u32, STEAM_LOBBY_CREATE_BEATS)?;
+                    Ok(SteamLobbyPending::Host { players, from_menu: true })
+                } else {
+                    SteamLobbyPending::join(sess, self.steam_join_lobby_id.take())
+                }
+            });
+        match started {
+            Ok(kind) => {
+                self.steam_lobby_pending = Some(kind);
+                self.steam_lobby_error = None;
+                self.steam_lobby_pending_since = Some(ctx.time.time_since_start().as_secs_f64());
             }
-            self.app = AppState::MainMenu;
-            self.steam_lobby_menu = true;
-            self.steam_lobby_create = false;
-            self.steam_lobby_list = false;
-            self.steam_lobby_pending = None;
-            self.steam_lobby_pending_since = None;
-        } else {
-            // 新一轮发起：清掉上次的失败提示，记录进入「连接中」的时刻。
-            self.steam_lobby_error = None;
-            self.steam_lobby_pending_since = Some(ctx.time.time_since_start().as_secs_f64());
+            Err(err) => self.steam_cancel_entry(err.to_string()),
         }
     }
 
-    /// 发起一个 Steam 大厅操作（S12 异步）：`start_*` 注册 steamworks 回调后立即返回，
-    /// 后续由 `update` 每帧 `tick_lobby` 推进（必须在 `run_callbacks` 之后）。`steam_sess` 须已初始化；成功返回 true。
     #[cfg(feature = "steam")]
-    fn steam_begin_lobby(&mut self, kind: SteamLobbyPending) -> bool {
-        let Some(mut sess) = self.steam_sess.take() else {
-            return false;
-        };
-        let r = match &kind {
-            SteamLobbyPending::Host { players } => {
-                sess.start_host_create((*players).max(1) as u32, STEAM_LOBBY_CREATE_BEATS)
-            }
-            SteamLobbyPending::Join { lobby_id } => match lobby_id {
-                // 指定大厅 id 直接加入：单阶段，单次 5s、最多 3 次（超时自动重试）。
-                Some(id) => {
-                    // 归队前先确认本端**不在**该厅：“幽灵成员”会占着名额 → 加入被判满员而失败。
-                    // 仅当确实仍在名单里才 leave（不在厅时 leave 是 no-op；避免多余退厅与加入的竞态）。
-                    let lobby = net_steam::steamworks::LobbyId::from_raw(*id);
-                    let me = sess.transport.steam_id();
-                    let mm = sess.transport.matchmaking();
-                    if mm.lobby_members(lobby).iter().any(|s| s.raw() == me) {
-                        eprintln!("[steam] 归队前发现本端仍在厅内（幽灵成员）→ 先退厅再重入");
-                        mm.leave_lobby(lobby);
-                    }
-                    sess.start_join_by_id(*id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS)
-                }
-                // 按 matchkey 和版本搜索+加入，两阶段共用 8 秒预算。
-                None => sess.start_find_and_join(STEAM_LOBBY_FIND_BEATS),
-            },
-        };
-        match r {
-            Ok(()) => {
-                self.steam_sess = Some(sess);
-                self.steam_lobby_pending = Some(kind);
-                true
-            }
-            Err(e) => {
-                eprintln!("[steam] begin lobby failed: {e:?}");
-                self.steam_sess = Some(sess);
-                false
-            }
+    fn steam_cancel_entry(&mut self, message: String) {
+        eprintln!("[steam-menu] {message}");
+        self.steam_lobby_error = Some(message);
+        if self.steam_rejoin_target.take().is_some() {
+            self.refresh_rejoin_prompt();
+        }
+        self.app = AppState::MainMenu;
+        self.steam_lobby_menu = true;
+        self.steam_lobby_create = false;
+        self.steam_lobby_list = false;
+        self.steam_in_lobby = false;
+        self.steam_lobby_pending = None;
+        self.steam_lobby_pending_since = None;
+    }
+
+    #[cfg(feature = "steam")]
+    fn steam_join_admission(&self, id: u64) -> Result<Option<&rejoin::RejoinSession>, &'static str> {
+        let sess = self.steam_sess.as_ref().ok_or("Steam 不可用")?;
+        let lobby = net_steam::steamworks::LobbyId::from_raw(id);
+        let raw = sess.transport.matchmaking().lobby_data(lobby, net_steam::session::MATCH_ROSTER_KEY);
+        let me = sess.transport.steam_id();
+        let now = unix_now();
+        let max_age = self.local_settings.rejoin_window.secs();
+        let ticket = self.steam_rejoin_target.as_ref().filter(|h| h.lobby_id == id);
+        #[cfg(feature = "unified-ffa")]
+        let ticket = ticket.or_else(|| self.unified_away.as_ref()?.history_for_join(id, me, now, max_age));
+        // 使用同一份已校验的记录启动握手，避免归队时限恰好到期后落入普通房间。
+        steam::allows_room_entry(raw.as_deref(), id, me, ticket, now, max_age)
+            .then_some(ticket)
+            .ok_or("对局已开始，仅限原玩家归队")
+    }
+
+    /// 查询期间不占 Steam 席位。房间列表和邀请都可能早于开局，不能只查本地旧缓存。
+    #[cfg(feature = "steam")]
+    fn steam_poll_entry_check(&mut self, id: u64, since: std::time::Instant) {
+        let reply = self.steam_sess.as_ref().and_then(|s| s.take_lobby_data_updates()
+            .into_iter().rev().find(|(lid, _)| *lid == id));
+        if reply.is_none() && since.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        if !matches!(reply, Some((_, true))) {
+            eprintln!("[steam-admission] cannot verify lobby={id} reply={reply:?}");
+            self.steam_cancel_entry(i18n::t("无法确认房间状态，请刷新后重试").to_string());
+            return;
+        }
+        #[cfg(feature = "unified-ffa")]
+        if matches!(self.app, AppState::SteamJoin { .. }) {
+            // 启动直连没有经过主菜单，先恢复本账号的归队凭据。
+            self.load_unified_checkpoint();
+        }
+        if let Err(message) = self.steam_join_admission(id) {
+            eprintln!("[steam-admission] reject before JoinLobby lobby={id}");
+            self.steam_cancel_entry(i18n::t(message).to_string());
+            return;
+        }
+        let Some(sess) = self.steam_sess.as_mut() else { return };
+        let lobby = net_steam::steamworks::LobbyId::from_raw(id);
+        let me = sess.transport.steam_id();
+        let mm = sess.transport.matchmaking();
+        if mm.lobby_members(lobby).iter().any(|s| s.raw() == me) {
+            eprintln!("[steam] 归队前发现本端仍在厅内（幽灵成员）→ 先退厅再重入");
+            mm.leave_lobby(lobby);
+        }
+        match sess.start_join_by_id(id, STEAM_LOBBY_JOIN_BEATS, STEAM_LOBBY_JOIN_ATTEMPTS) {
+            Ok(()) => self.steam_lobby_pending = Some(SteamLobbyPending::Join { inspect: None }),
+            Err(err) => self.steam_cancel_entry(err.to_string()),
         }
     }
 
@@ -10886,8 +11026,9 @@ impl Game {
     /// 完成（返回 `Done`）即落地进房或退回菜单。在 `update` 顶部、`steam_in_lobby` 检查之前调用。
     #[cfg(feature = "steam")]
     fn steam_poll_lobby_pending(&mut self, ctx: &mut Context) {
-        if let Some(sess) = self.steam_sess.as_ref() {
-            sess.run_callbacks();
+        if let Some(SteamLobbyPending::Join { inspect: Some((id, since)) }) = self.steam_lobby_pending {
+            self.steam_poll_entry_check(id, since);
+            return;
         }
         let prog = match self.steam_sess.as_mut() {
             Some(sess) => sess.tick_lobby(),
@@ -10963,8 +11104,28 @@ impl Game {
         let Some(kind) = self.steam_lobby_pending.take() else {
             return;
         };
-        // R5c：本次进房是否为「归队」（从主菜单「重新加入上一局」发起）。
-        let rejoin = self.steam_rejoin_target.take();
+        let created_from_menu = matches!(kind, SteamLobbyPending::Host { from_menu: true, .. });
+        // 再检查实际加入的房号，覆盖开局与 JoinLobby 交错、自动匹配等情况。
+        let rejoin = if matches!(kind, SteamLobbyPending::Join { .. }) {
+            #[cfg(feature = "unified-ffa")]
+            if matches!(self.app, AppState::SteamJoin { .. }) {
+                self.load_unified_checkpoint();
+            }
+            match self.steam_join_admission(lobby.raw()) {
+                Ok(ticket) => ticket.cloned(),
+                Err(message) => {
+                    eprintln!("[steam-admission] reject at LobbyEnter lobby={}", lobby.raw());
+                    if let Some(sess) = self.steam_sess.as_mut() {
+                        sess.reject_lobby();
+                    }
+                    self.steam_cancel_entry(i18n::t(message).to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.steam_rejoin_target = None;
         self.steam_replay_chat_advertised = false;
         let seed = 20260812u64;
         let res = (|| -> std::io::Result<()> {
@@ -10976,7 +11137,7 @@ impl Game {
                 .ok_or_else(|| std::io::Error::other("steam 会话丢失"))?;
             let n: usize;
             match kind {
-                SteamLobbyPending::Host { players } => {
+                SteamLobbyPending::Host { players, .. } => {
                     sess.host_set_room_info(
                         Some(self.room_meta.name.as_str()),
                         Some(self.room_meta.note.as_str()),
@@ -11023,7 +11184,7 @@ impl Game {
                     self.steam_cli_ls = None;
                     self.app = AppState::SteamHost { players };
                 }
-                SteamLobbyPending::Join { lobby_id: _ } => {
+                SteamLobbyPending::Join { .. } => {
                     // 版本校验：不同 `PROTOCOL_VERSION` 的房一律拒绝（避免协议/模拟不兼容导致 desync）。
                     // 旧房未写版本 = None → 视为不兼容（改前构建没有该元数据）。
                     let host_ver = sess.lobby_version();
@@ -11036,20 +11197,17 @@ impl Game {
                         eprintln!("[steam-join] {msg}");
                         return Err(std::io::Error::other(msg));
                     }
+                    // finalize_lobby 在实际入房后调用 GetLobbyOwner，不沿用搜索列表里的旧房主。
+                    use steam::room_edit::JoinRole;
                     let lobby_owner = sess.host_steam_id().unwrap_or(0);
-                    let host_id = if let Some(history) = rejoin.as_ref() {
-                        let members = net_steam::session::lobby_member_ids(&sess.transport, lobby.raw());
-                        let Some(target) = history.recovery_host(lobby_owner, &members) else {
-                            return Err(std::io::Error::other(i18n::t("无法确定新主机，已返回主菜单").to_string()));
-                        };
-                        eprintln!("[steam-rejoin] lobby_owner={lobby_owner} recovery_host={target}");
-                        target
-                    } else {
-                        lobby_owner
+                    let members = net_steam::session::lobby_member_ids(&sess.transport, lobby.raw());
+                    let Some(role) = steam::room_edit::join_role(
+                        lobby_owner, sess.transport.steam_id(), members, rejoin.as_ref(),
+                    ) else {
+                        return Err(std::io::Error::other(i18n::t("无法确定新主机，已返回主菜单").to_string()));
                     };
                     sess.prepare_transport()?;
                     self.steam_my_id = sess.transport.steam_id();
-                    let total = sess.table.as_ref().map(|t| t.total_players()).unwrap_or(2);
                     // 首读可能缺失或不完整。只用当前房间的单键值和默认值临时展示。
                     let fallback = MatchConfig {
                         total_rounds: sess.lobby_rounds().unwrap_or(STEAM_DEFAULT_ROUNDS),
@@ -11066,26 +11224,39 @@ impl Game {
                     } else {
                         eprintln!("[cfg] 未读到完整设置串，暂用本房间单项设置和默认值");
                     }
-                    let my_slot = sess.my_slot();
-                    self.steam_my_index = my_slot;
-                    let fr = sess.transport.friends();
-                    let mut roster = Vec::new();
-                    for (slot, id) in sess.identities() {
-                        let name = fr.get_friend(net_steam::steamworks::SteamId::from_raw(id)).name();
-                        roster.push((slot, name, id));
+                    if matches!(role, JoinRole::Inherit(_))
+                        && (!self.room_rules.has_rules() || !sess.transport.servers_online())
+                    {
+                        return Err(std::io::Error::other(i18n::t("无法确认房间状态，请刷新后重试").to_string()));
                     }
-                    self.steam_roster = roster;
-                    let transport = self.steam_sess.take()
-                        .ok_or_else(|| std::io::Error::other("steam 会话丢失"))?.into_transport();
+                    let sess = self.steam_sess.take().ok_or_else(|| std::io::Error::other("steam 会话丢失"))?;
                     self.sync_room_rule_fields();
-                    self.steam_cli_ls = Some(net::lockstep::ClientLockstep::new(
-                        transport,
-                        my_slot,
-                        net::transport::Peer::Steam { id: host_id, conn: None },
-                    ));
-                    self.steam_host_ls = None;
-                    self.app = AppState::SteamJoin { lobby_id: None };
-                    n = total.max(2);
+                    match role {
+                        JoinRole::Inherit(table) => {
+                            self.room_meta.player_limit = table.total_players().max(2) as u32;
+                            n = self.steam_inherit_waiting_room(sess.into_transport(), lobby.raw(), &table);
+                            eprintln!("[steam-room] inherited waiting room at LobbyEnter lobby={}", lobby.raw());
+                        }
+                        JoinRole::Follow(host_id) => {
+                            if rejoin.is_some() {
+                                eprintln!("[steam-rejoin] lobby_owner={lobby_owner} recovery_host={host_id}");
+                            }
+                            self.steam_my_index = sess.my_slot();
+                            let fr = sess.transport.friends();
+                            self.steam_roster = sess.identities().into_iter().map(|(slot, id)| {
+                                let name = fr.get_friend(net_steam::steamworks::SteamId::from_raw(id)).name();
+                                (slot, name, id)
+                            }).collect();
+                            n = self.steam_roster.len().max(2);
+                            self.steam_cli_ls = Some(net::lockstep::ClientLockstep::new(
+                                sess.into_transport(),
+                                self.steam_my_index,
+                                net::transport::Peer::Steam { id: host_id, conn: None },
+                            ));
+                            self.steam_host_ls = None;
+                            self.app = AppState::SteamJoin { lobby_id: None };
+                        }
+                    }
                 }
             }
             // Establish a per-room fallback. Clients refresh the actual limit
@@ -11125,8 +11296,13 @@ impl Game {
             return;
         }
         // 进入房间/就绪界面（无需再手动输入房间号）。
+        if created_from_menu {
+            self.remember_host_rules();
+        }
         self.steam_lobby_error = None;
         self.steam_lobby_id = Some(lobby.raw());
+        // 客户端进房第一帧也不能沿用本地建房草稿。房主保留自己创建的内容。
+        self.steam_sync_room_meta();
         self.steam_room_clock = steam::room_time::RoomClock::enter(ctx.time.time_since_start());
         self.steam_rejoin_probe = Default::default();
         self.steam_lobby_pending_since = None;
@@ -11172,6 +11348,7 @@ impl Game {
         self.steam_toast = (String::new(), 0.0);
         if let Some(rj) = rejoin.as_ref() {
             // R5c：归队——跳过就绪界面，直接进入「归队握手」（等 host 快照重建 world+meta）。
+            self.steam_rejoin_prompt = None;
             self.steam_in_lobby = false;
             self.steam_rejoin_handshaking = true;
             self.steam_rejoin_ticks = 0;
@@ -11490,7 +11667,14 @@ impl Game {
         Ok(())
     }
 
-        /// 主菜单：标题 + 三个入口（单机试验场 / 局域网 / Steam 大厅）；按 3 进入 Steam 大厅选择子菜单。
+    fn close_settings_panels(&mut self) {
+        self.settings_open = false;
+        self.audition_scene = None;
+        self.workshop_open = false;
+        self.keybinds_open = false;
+        self.keybinds_capture = false;
+    }
+
     /// 设置界面键鼠输入：↑↓ 选择、←→ 调值、回车/点击 调整、Esc/Q/返回 关闭。自动保存。
     fn settings_update(&mut self, ctx: &Context) {
         use ggez::input::keyboard::Key;
@@ -11522,10 +11706,7 @@ impl Game {
         }
 
         if back || q || pressed(NamedKey::Escape) {
-            self.settings_open = false;
-            self.audition_scene = None;
-            self.workshop_open = false;
-            self.keybinds_open = false;
+            self.close_settings_panels();
             self.audio.play(audio::AudioCue::UiCancel);
             return;
         }
@@ -11711,6 +11892,9 @@ impl Game {
             Some(SetRow::RecordReplayChat) => {
                 self.local_settings.set_record_replay_chat(!self.local_settings.record_replay_chat);
             }
+            Some(SetRow::RememberRoomRules) => {
+                self.local_settings.set_remember_room_rules(!self.local_settings.remember_room_rules);
+            }
             Some(SetRow::Keybinds) => {
                 self.keybinds_open = true;
                 self.keybinds_sel = 0;
@@ -11755,6 +11939,7 @@ impl Game {
                     | SetRow::RejoinWindow
                     | SetRow::RecordReplay
                     | SetRow::RecordReplayChat
+                    | SetRow::RememberRoomRules
                     | SetRow::SfxPack
                     | SetRow::MusicPack
                     | SetRow::IconPack
@@ -11790,6 +11975,7 @@ impl Game {
                     | SetRow::RejoinWindow
                     | SetRow::RecordReplay
                     | SetRow::RecordReplayChat
+                    | SetRow::RememberRoomRules
                     | SetRow::SfxPack
                     | SetRow::MusicPack
                     | SetRow::IconPack
@@ -11908,6 +12094,9 @@ impl Game {
 
     fn settings_detail_text(&self) -> Option<String> {
         match SETTINGS_ROWS.get(self.settings_row).map(|row| row.0) {
+            Some(SetRow::RememberRoomRules) => return Some(i18n::t(
+                "仅在本机保存自己创建的房间规则，关闭后清除"
+            ).to_owned()),
             Some(SetRow::RecordReplay) => return Some(i18n::t(if cfg!(feature = "unified-ffa") {
                 "在本机保存 Steam 自由混战录像，房主和玩家均可使用"
             } else { "作为 Steam 自由混战房主时保存录像" }).to_owned()),
@@ -12671,6 +12860,9 @@ impl Game {
                 local_settings::RejoinWindow::Unlimited => "不限",
             })
             .to_string(),
+            Some(SetRow::RememberRoomRules) => {
+                i18n::t(if self.local_settings.remember_room_rules { "开" } else { "关" }).to_owned()
+            }
             Some(SetRow::RecordReplay) | Some(SetRow::RecordReplayChat) => {
                 let chat_row = SETTINGS_ROWS[row].0 == SetRow::RecordReplayChat;
                 #[cfg(feature = "steam")]
@@ -13274,15 +13466,15 @@ impl Game {
         );
         self.menu_hint.clear();
         let (mut w, m) = solo_world_and_meta_with_settings(self.local_settings.training_bots, &self.local_settings);
-        // 单机路径同样应用房间设置（与建房/入房共用同一份 `MatchConfig`）。
-        w.configure_shrink(self.match_cfg.shrink_delay_secs, self.match_cfg.shrink_total_secs);
-        w.configure_regen(self.match_cfg.base_regen);
-        w.configure_mults(
-            self.match_cfg.damage_mult,
-            self.match_cfg.knockback_mult,
-            self.match_cfg.lava_damage_mult,
-        );
-        w.configure_terrain(self.match_cfg.pillar_mode, self.match_cfg.ice_mode);
+        // 训练场只用启动时的规则与训练设置，不受联机房间或个人建房偏好影响。
+        #[cfg(feature = "steam")]
+        let cfg = &self.startup_rules;
+        #[cfg(not(feature = "steam"))]
+        let cfg = &self.match_cfg;
+        w.configure_shrink(cfg.shrink_delay_secs, cfg.shrink_total_secs);
+        w.configure_regen(cfg.base_regen);
+        w.configure_mults(cfg.damage_mult, cfg.knockback_mult, cfg.lava_damage_mult);
+        w.configure_terrain(cfg.pillar_mode, cfg.ice_mode);
         apply_training_settings(&mut w, &self.local_settings);
         self.world = w;
         self.meta = m;
@@ -14492,7 +14684,7 @@ fn parse_app_from_args(args: &[String]) -> AppState {
             // connect 串启动它（`+connect_lobby <id>`）——这里解析出来直接进那个大厅。
             #[cfg(feature = "steam")]
             "+connect_lobby" if i + 1 < args.len() => {
-                if let Ok(id) = args[i + 1].parse::<u64>() {
+                if let Some(id) = net_steam::lobby::parse_connect_lobby_id(&args[i + 1]) {
                     app = AppState::SteamJoin { lobby_id: Some(id) };
                 }
                 i += 2;
@@ -15099,6 +15291,31 @@ mod tests {
             Ok(())
         });
         assert_eq!(last_sent, cfg);
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn room_text_accepts_each_letter_once_with_its_original_case() {
+        use ggez::input::keyboard::{Key, KeyboardContext};
+        use winit::keyboard::NamedKey;
+        for letter in ["y", "Y", "Q", "T"] {
+            let mut keys = KeyboardContext::new();
+            keys.pressed_logical_keys.insert(Key::Character(letter.into()));
+            let mut note = String::from("房间");
+            super::append_room_keys(&mut note, &keys, true);
+            assert_eq!(note, format!("房间{letter}"));
+            let mut number = String::from("12");
+            super::append_room_keys(&mut number, &keys, false);
+            assert_eq!(number, "12");
+        }
+        let mut keys = KeyboardContext::new();
+        keys.pressed_logical_keys.insert(Key::Named(NamedKey::Space));
+        let mut text = String::new();
+        super::append_room_keys(&mut text, &keys, true);
+        assert_eq!(text, " ");
+        keys.pressed_logical_keys.insert(Key::Character(" ".into()));
+        super::append_room_keys(&mut text, &keys, true);
+        assert_eq!(text, "  ");
     }
 
     #[test]
@@ -16525,10 +16742,9 @@ mod tests {
             AppState::SteamJoin { lobby_id: Some(109775241105637376) }
         );
         // id 非法 → 不误进房间（留在主菜单）。
-        assert_eq!(
-            parse_app_from_args(&s(&["exe", "+connect_lobby", "not-a-number"])),
-            AppState::MainMenu
-        );
+        for bad in ["not-a-number", "0", "+42", "42 43"] {
+            assert_eq!(parse_app_from_args(&s(&["exe", "+connect_lobby", bad])), AppState::MainMenu);
+        }
         // 缺参数 → 主菜单（不能死循环 / 不能误解析后面的参数）。
         assert_eq!(parse_app_from_args(&s(&["exe", "+connect_lobby"])), AppState::MainMenu);
     }
@@ -16657,6 +16873,20 @@ mod tests {
         assert_eq!(super::next_escape_selection(3, 1, n), 0, "从末项下移应回绕到首");
         assert_eq!(super::next_escape_selection(1, 1, n), 2);
         assert_eq!(super::next_escape_selection(0, 1, 0), 0, "空列表不 panic");
+    }
+
+    #[cfg(feature = "steam")]
+    #[test]
+    fn visible_escape_menu_keeps_cancel_and_confirm_during_migration() {
+        use super::{MatchInput, MatchMenuKeys};
+        let enter = MatchMenuKeys { enter: true, ..Default::default() };
+        let cancel = MatchMenuKeys { escape: true, ..Default::default() };
+        for keys in [&enter, &cancel] {
+            assert!(keys.migration_input(true, true).is_none(), "route to the visible menu");
+            assert!(keys.migration_input(false, false).is_none());
+        }
+        assert!(matches!(enter.migration_input(true, false), Some(MatchInput::Overlay)));
+        assert!(matches!(cancel.migration_input(true, false), Some(MatchInput::LeftMatch)));
     }
 
     /// R7a：暂停确认框按键解析：Esc/再次按暂停键=取消（优先），回车=确认，其余忽略。

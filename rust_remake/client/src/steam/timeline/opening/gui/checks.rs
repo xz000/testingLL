@@ -12,7 +12,7 @@ struct Sample {
 }
 
 pub(super) struct Checks {
-    match_id: u64,
+    pub(super) match_id: u64,
     waiting: VecDeque<Sample>,
     reported: bool,
 }

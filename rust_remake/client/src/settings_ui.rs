@@ -337,6 +337,26 @@ pub fn value(cfg: &MatchConfig, id: SettingId) -> f64 {
     }
 }
 
+/// 本地存档也可能损坏。按建房编辑器的实际范围整份校验，避免载入非法倍率或计时。
+pub(crate) fn valid_room_preset(cfg: &MatchConfig) -> bool {
+    if !(1..=2).contains(&cfg.team_count) || cfg.win_score != MatchConfig::default().win_score {
+        return false;
+    }
+    Group::ALL.iter().flat_map(|&g| SettingId::rows(g)).all(|&id| {
+        let v = value(cfg, id);
+        if let Some((min, max, _)) = id.num_range() {
+            (min..=max).contains(&v)
+        } else if let Some((min, max, _)) = id.int_range() {
+            (f64::from(min)..=f64::from(max)).contains(&v)
+        } else if let Some(tiers) = id.enum_tiers() {
+            let base = if id == SettingId::GameMode { 1.0 } else { 0.0 };
+            (base..base + tiers.len() as f64).contains(&v)
+        } else {
+            true
+        }
+    })
+}
+
 /// 写入值（已按类型取整/钳制由调用方 `nudge` 保证）。
 fn set(cfg: &mut MatchConfig, id: SettingId, v: f64) {
     use SettingId::*;

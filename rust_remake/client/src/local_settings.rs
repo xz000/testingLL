@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::i18n::LangPref;
+use game_core::meta::MatchConfig;
 
 /// 本地设置。音量内部用 `0.0..=1.0`（UI 展示为 0–100）。
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +77,9 @@ pub struct LocalSettings {
     pub rejoin_window: RejoinWindow,
     pub record_replay: bool,
     pub record_replay_chat: bool,
+    // 本机自建房间的规则。参与别人的房间时不能用收到的设置覆盖它。
+    pub remember_room_rules: bool,
+    pub(crate) saved_room_rules: Option<MatchConfig>,
     /// 本机最近一次修改跨机偏好的时间（Unix 秒）。
     pub cloud_preferences_updated_at: i64,
 }
@@ -355,6 +359,8 @@ impl Default for LocalSettings {
             rejoin_window: RejoinWindow::H12,
             record_replay: false,
             record_replay_chat: false,
+            remember_room_rules: false,
+            saved_room_rules: None,
             cloud_preferences_updated_at: 0,
         }
     }
@@ -369,6 +375,34 @@ fn clamp01(v: f32) -> f32 {
 }
 
 impl LocalSettings {
+    pub fn set_remember_room_rules(&mut self, enabled: bool) {
+        self.remember_room_rules = enabled;
+        if !enabled {
+            self.saved_room_rules = None;
+        }
+    }
+
+    #[cfg(any(feature = "steam", test))]
+    pub fn new_room_rules(&self, defaults: &MatchConfig) -> MatchConfig {
+        if self.remember_room_rules {
+            if let Some(saved) = &self.saved_room_rules {
+                return saved.clone();
+            }
+        }
+        defaults.clone()
+    }
+
+    #[cfg(any(feature = "steam", test))]
+    pub fn remember_own_rules(&mut self, rules: &MatchConfig) -> bool {
+        if !self.remember_room_rules || self.saved_room_rules.as_ref() == Some(rules)
+            || !crate::settings_ui::valid_room_preset(rules)
+        {
+            return false;
+        }
+        self.saved_room_rules = Some(rules.clone());
+        true
+    }
+
     pub fn mark_cloud_preferences_changed(&mut self) {
         self.cloud_preferences_updated_at =
             unix_seconds(std::time::SystemTime::now()).max(self.cloud_preferences_updated_at);
@@ -950,6 +984,11 @@ pub fn parse(text: &str) -> LocalSettings {
             "rejoin_window" => s.rejoin_window = RejoinWindow::from_code(v),
             "record_replay" => s.record_replay = matches!(v, "1" | "true"),
             "record_replay_chat" => s.record_replay_chat = matches!(v, "1" | "true"),
+            "remember_room_rules" => s.remember_room_rules = matches!(v, "1" | "true"),
+            "saved_room_rules" => {
+                s.saved_room_rules = MatchConfig::from_meta_string(v)
+                    .filter(|cfg| cfg.to_meta_string() == v && crate::settings_ui::valid_room_preset(cfg));
+            }
             "cloud_preferences_updated_at" => {
                 s.cloud_preferences_updated_at = v.parse::<i64>().unwrap_or(0).max(0);
             }
@@ -968,6 +1007,9 @@ pub fn parse(text: &str) -> LocalSettings {
         }
     }
     s.record_replay |= s.record_replay_chat;
+    if !s.remember_room_rules {
+        s.saved_room_rules = None;
+    }
     s
 }
 
@@ -1018,6 +1060,12 @@ pub fn serialize(s: &LocalSettings) -> String {
         u8::from(s.record_replay_chat),
         s.cloud_preferences_updated_at,
     ));
+    if s.remember_room_rules {
+        out.push_str("remember_room_rules=1\n");
+        if let Some(cfg) = &s.saved_room_rules {
+            out.push_str(&format!("saved_room_rules={}\n", cfg.to_meta_string()));
+        }
+    }
     for (id, fid) in &s.published {
         out.push_str(&format!("published.{id}={fid}\n"));
     }
@@ -1310,6 +1358,8 @@ mod tests {
             rejoin_window: RejoinWindow::H24,
             record_replay: true,
             record_replay_chat: true,
+            remember_room_rules: true,
+            saved_room_rules: Some(MatchConfig::default()),
             cloud_preferences_updated_at: 123,
         };
         let back = parse(&serialize(&s));
@@ -1653,5 +1703,47 @@ mod tests {
     fn missing_file_loads_defaults() {
         let p = std::path::Path::new("definitely_missing_settings_xyz.txt");
         assert_eq!(load(p), LocalSettings::default());
+    }
+
+    #[test]
+    fn room_preset_requires_opt_in_and_forgets_when_disabled() {
+        let defaults = MatchConfig::default();
+        let rules = MatchConfig { ice_mode: 0, first_round_time_secs: 18.0, ..defaults.clone() };
+        for mut settings in [LocalSettings::default(), parse("record_replay=1\n")] {
+            assert!(!settings.remember_room_rules);
+            assert!(!settings.remember_own_rules(&rules));
+            assert_eq!(settings.new_room_rules(&defaults), defaults);
+            settings.set_remember_room_rules(true);
+            assert_eq!(settings.new_room_rules(&defaults), defaults);
+            assert!(settings.remember_own_rules(&rules));
+            let mut loaded = parse(&serialize(&settings));
+            assert_eq!(loaded.new_room_rules(&defaults), rules);
+            assert!(!loaded.remember_own_rules(&rules));
+            loaded.set_remember_room_rules(false);
+            assert!(!serialize(&loaded).contains("room_rules"));
+            loaded.set_remember_room_rules(true);
+            assert_eq!(loaded.new_room_rules(&defaults), defaults);
+        }
+    }
+
+    #[test]
+    fn room_preset_ignores_cloud_and_malformed_or_stale_values() {
+        let defaults = MatchConfig::default();
+        let custom = MatchConfig { starting_gold: 300, ..defaults.clone() }.to_meta_string();
+        let mut settings = parse(&format!("saved_room_rules={custom}\n"));
+        settings.set_remember_room_rules(true);
+        #[cfg(feature = "steam")]
+        assert!(!settings.apply_cloud_preferences(&format!("remember_room_rules=1\nsaved_room_rules={custom}")));
+        assert_eq!(settings.new_room_rules(&defaults), defaults);
+        for value in [
+            "0|1".into(), format!("{custom}|extra"),
+            MatchConfig { damage_mult: f64::NAN, ..defaults.clone() }.to_meta_string(),
+            MatchConfig { ice_mode: 3, ..defaults.clone() }.to_meta_string(),
+            MatchConfig { total_rounds: u32::MAX, ..defaults.clone() }.to_meta_string(),
+        ] {
+            let s = parse(&format!("saved_room_rules={value}\nremember_room_rules=1\n"));
+            assert!(s.remember_room_rules);
+            assert_eq!(s.new_room_rules(&defaults), defaults);
+        }
     }
 }

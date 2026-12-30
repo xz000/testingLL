@@ -31,6 +31,7 @@ pub(super) fn check_view(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn prepare_rejoin<T: Transport>(
     client: &mut ClientLockstep<T>,
     state: &Timeline,
@@ -169,18 +170,14 @@ fn split_snapshot(bytes: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
     Some((next, battle, data.get(18..18 + len)?, data.get(18 + len..)?))
 }
 
-// Reconstruct only the receiver's previous validation baseline. No transport,
-// live World, authority or permission to roll back is created from disk.
-pub(super) fn from_checkpoint(me: u64, bytes: &[u8]) -> Option<(Opening, Vec<u8>, Timeline)> {
-    let (seq, _, opening, _) = split_snapshot(bytes)?;
+// A fresh client has no progress to reconcile. Validate against the immutable
+// opening only. Never use this entry point for a running client's migration.
+#[cfg(feature = "unified-ffa")]
+pub(super) fn from_return(opening: &[u8], bytes: &[u8], seq: u64) -> Option<Timeline> {
     let record = Opening::decode(opening)?;
-    if !record.players.contains(&me) {
-        return None;
-    }
-    let mut baseline = Timeline::start(record.rules.clone(), record.players.len(), record.seed).ok()?;
+    let mut baseline = Timeline::start(record.rules, record.players.len(), record.seed).ok()?;
     baseline.apply(0, &[]).ok()?;
-    let state = baseline.decode_recovery(opening, bytes, seq)?;
-    (state.phase() != Phase::Finished).then(|| (record, opening.to_vec(), state))
+    baseline.decode_recovery(opening, bytes, seq)
 }
 
 impl Timeline {
@@ -272,6 +269,7 @@ impl Timeline {
         Some(t)
     }
 
+    #[cfg(test)]
     /// Caller supplies the already committed local seq-zero bytes. With the
     /// fixed opening roster, uplink and World slots must coincide, even when
     /// the elected host occupies a non-zero slot.
@@ -318,7 +316,8 @@ impl Timeline {
         if self.next_seq != host.next_seq() {
             return Err(FrameError::InvalidRecovery);
         }
-        host.poll_with_recovery_snapshot(buf, || self.recovery_bytes(opening));
+        let id = Opening::decode(opening).ok_or(FrameError::InvalidSetup)?.match_id;
+        host.poll_with_match_snapshot(buf, id, || self.recovery_bytes(opening));
         Ok(())
     }
 }

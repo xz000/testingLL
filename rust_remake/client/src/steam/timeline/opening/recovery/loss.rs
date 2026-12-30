@@ -355,8 +355,34 @@ pub(in crate::steam::timeline::opening) struct Follow {
 }
 
 impl Follow {
+    /// The peer has changed, but its snapshot is not installed yet. Steam
+    /// can change the owner before removing the former owner from the list.
+    pub fn snapshot_source_unconfirmed<T: Transport>(
+        &self,
+        c: &ClientLockstep<T>,
+        view: &LobbyView<'_>,
+    ) -> bool {
+        let me = self.record.players[self.slot as usize];
+        matches!(self.awaiting, Awaiting::Snapshot(_))
+            && c.host_peer() == peer(self.owner)
+            && c.transport_ref().local() == peer(me)
+            && view.lobby == self.record.lobby
+            && view.members.contains(&me)
+            && (view.owner != self.owner || !view.members.contains(&self.owner))
+    }
+
+    /// Steam may pick a member still waiting for a return snapshot. Until a
+    /// valid Takeover, the installed peer and its remaining frames are intact.
+    /// A different successor must pass the original election again.
+    pub fn can_reselect(&self, view: &LobbyView<'_>) -> bool {
+        matches!(self.awaiting, Awaiting::Takeover)
+            && view.owner != self.owner
+            && !view.members.contains(&self.previous_owner)
+            && view.valid_successor(&self.record, self.record.players[self.slot as usize], self.previous_owner)
+    }
+
     pub fn begin<T: Transport>(
-        c: &mut ClientLockstep<T>,
+        c: &ClientLockstep<T>,
         state: &Timeline,
         opening: &[u8],
         election: Election<'_>,
@@ -365,13 +391,6 @@ impl Follow {
         let view = election.view;
         if me == view.owner {
             return Err(FrameError::InvalidSlot);
-        }
-        let early = c.take_latest_takeover();
-        c.retarget_host(peer(view.owner));
-        if let Some((from, seq, ids)) = early {
-            if from == c.host_peer() && ids == record.players {
-                c.cache_takeover(from, seq, ids);
-            }
         }
         Ok(Self {
             record,
@@ -396,8 +415,12 @@ impl Follow {
         let me = self.record.players[self.slot as usize];
         // A verified relinquishment survives clearing the temporary marker.
         // Keep checking the owner, room, slot and peer up to the commit.
+        let pinned = match self.awaiting {
+            Awaiting::Takeover => self.previous_owner,
+            Awaiting::Snapshot(_) | Awaiting::Closed => self.owner,
+        };
         if view.owner != self.owner
-            || c.host_peer() != peer(self.owner)
+            || c.host_peer() != peer(pinned)
             || c.transport_ref().local() != peer(me)
             || !view.valid_successor(&self.record, me, self.previous_owner)
         {
@@ -428,6 +451,9 @@ impl Follow {
             if ids != self.record.players || !permitted_fork(state, seq) {
                 return Err(FrameError::InvalidRecovery);
             }
+            // This clears the old inbox, including pending frames and pause.
+            // Lobby ownership alone cannot justify discarding that state.
+            c.retarget_host(peer(self.owner));
             c.send_reconnect_req(me)
                 .map_err(|_| FrameError::Transport)?;
             self.awaiting = Awaiting::Snapshot(seq);
@@ -497,7 +523,7 @@ impl<'a, T: Transport> Waiting<'a, T> {
         view: LobbyView<'_>,
     ) -> Result<Self, FrameError> {
         let election = Election { view, leave: c.take_host_left(), returned: None, rejoining: None };
-        let follow = Follow::begin(&mut c, state, opening, election)?;
+        let follow = Follow::begin(&c, state, opening, election)?;
         Ok(Self {
             client: Some(c),
             state,

@@ -324,6 +324,37 @@ mod source_scan_tests {
         &scope[..end]
     }
 
+    #[test]
+    fn invite_consumed_before_any_lobby_or_match_early_return() {
+        let update = fn_body("fn update(&mut self, ctx: &mut Context)");
+        let pump = update.find(".run_callbacks()").unwrap();
+        let take = update.find(".take_join_request()").expect("对局期间也必须取走加入请求");
+        let pending = update.find("if self.steam_lobby_pending.is_some()").unwrap();
+        let room = update.find("if self.steam_in_lobby {").unwrap();
+        let menu = update.find("if self.app == AppState::MainMenu {").unwrap();
+        let join = update.find("self.steam_enter_from_invite(").unwrap();
+        assert!(pump < take && take < pending && pending < room && room < menu && menu < join);
+        assert!(join < update.find("self.steam_rejoin_probe_tick(").unwrap());
+        assert!(!fn_body("fn steam_poll_lobby_pending(").contains(".run_callbacks()"));
+    }
+
+    #[test]
+    fn invite_leaves_editing_before_checking_room_and_never_confirms_draft() {
+        let steam = include_str!("steam.rs");
+        let enter = steam.split_once("fn steam_enter_from_invite(").unwrap().1;
+        let before_check = enter.split_once("self.enter_steam_mode(ctx, false,").unwrap().0;
+        for action in [
+            "self.discard_room_cfg()", "self.create_confirm_pending = false",
+            "self.close_settings_panels()", "self.training_open = false",
+            "self.steam_lobby_create = false", "self.steam_lobby_list = false",
+            "self.steam_join_lobby_id = Some(req.lobby)",
+        ] {
+            assert!(before_check.contains(action), "{action}");
+        }
+        assert!(!before_check.contains("self.steam_create_confirm("));
+        assert!(fn_body("fn close_settings_panels(").contains("self.keybinds_capture = false"));
+    }
+
     /// 回归①（`O` 开→立刻关）+ 段 3：创建模式输入已收编到统一编辑器。
     ///
     /// 旧的两列键盘表单与"外层 `O` 切换"已删除；`steam_lobby_create_update` 只做
@@ -472,6 +503,25 @@ mod source_scan_tests {
             SRC.contains("&& !self.room_cfg_edit"),
             "至少应有一处把编辑器守卫作为组合条件的一部分"
         );
+    }
+
+    // Y and Delete belong to the visible home prompt. In a room draft or
+    // key binding dialog they must never rejoin or discard the old match.
+    #[test]
+    fn hidden_rejoin_prompt_cannot_take_submenu_input() {
+        let update = fn_body("fn update(&mut self, ctx: &mut Context)");
+        let home = update.find("if let Some(rj) = self.steam_rejoin_prompt").expect("home prompt");
+        for route in [
+            "self.settings_update(ctx)",
+            "self.training_update(ctx)",
+            "self.steam_lobby_create_update(ctx)",
+            "self.steam_lobby_list_update(ctx)",
+            "self.steam_lobby_act(i)",
+        ] {
+            let first = update.find(route).expect("submenu input");
+            assert!(first < home && update[first..home].contains("return Ok(());"),
+                "{route} must consume input before Y/Delete");
+        }
     }
 
     /// 回归④（大厅子界面文字重叠）：清屏必须发生在菜单内容**之后**、子界面绘制**之前**。

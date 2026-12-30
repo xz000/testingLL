@@ -40,6 +40,24 @@ fn heartbeat_at_deadline_wins_and_same_owner_can_resume() {
 }
 
 #[test]
+fn late_match_publication_preempts_election_and_cannot_extend_its_deadline() {
+    let mut clock = RoomClock::enter(s(1));
+    clock.heard(s(5));
+    assert!(clock.begin_wait_if_silent(s(9)));
+    clock.note_match(s(10));
+    assert!(!clock.waiting());
+    clock.heard(s(12));
+    clock.note_match(s(13));
+    assert!(!clock.opening_timed_out(s(13)));
+    assert!(clock.opening_timed_out(s(14)));
+    assert!(!clock.begin_wait_if_silent(s(17)));
+    let mut fresh = RoomClock::enter(s(17));
+    assert!(!fresh.awaiting_opening());
+    fresh.heard(s(19));
+    assert!(fresh.begin_wait_if_silent(s(23)));
+}
+
+#[test]
 fn membership_requires_four_spaced_consecutive_absences() {
     let mut c = RoomClock::enter(s(1));
     assert!(!c.removed(s(1), || panic!("too early")));
